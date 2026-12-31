@@ -1,0 +1,46 @@
+/// Points and rectangles in layout coordinates. Doubles, as hyprutils' Vector2D and CBox.
+namespace hypoland.geom
+
+@derive(Copy, Eq, Show)
+pub struct Point {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub w: f64 = 0.0
+    pub h: f64 = 0.0
+}
+
+/// A rectangle whose size is never negative (`CBox::noNegativeSize`).
+pub fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
+    Rect { x: x, y: y, w: if w < 0.0 { 0.0 } else { w }, h: if h < 0.0 { 0.0 } else { h } }
+}
+
+pub fn Rect.middle(r: Rect) -> Point {
+    Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }
+}
+
+/// Squared distance from a point to the rectangle, 0 inside it.
+pub fn Rect.distance_sq(r: Rect, p: Point) -> f64 {
+    let dx = outside(p.x, r.x, r.x + r.w)
+    let dy = outside(p.y, r.y, r.y + r.h)
+    dx * dx + dy * dy
+}
+
+priv fn outside(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo - v } else if v > hi { v - hi } else { 0.0 }
+}
+
+/// Whole pixels, as `CBox::round`: the far edges stay where they were.
+pub fn Rect.rounded(r: Rect) -> Rect {
+    let x = std.f64.round(r.x)
+    let y = std.f64.round(r.y)
+    rect(x, y, std.f64.round(r.x + r.w - x), std.f64.round(r.y + r.h - y))
+}
+
+/// Whether two edges are the same one, give or take rounding.
+pub fn sticks(a: f64, b: f64) -> bool { a - b < 2.0 && b - a < 2.0 }

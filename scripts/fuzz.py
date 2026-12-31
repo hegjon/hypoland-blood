@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""Sends the built binary well-formed messages with random contents, from many clients in turn.
+It must cut them off or bear with them, but never end, hang or leak descriptors.
+
+    scripts/fuzz.py [--clients 2000] [--seed 0]
+"""
+import argparse
+import os
+import pathlib
+import random
+import re
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+SEARCH = [pathlib.Path("/usr/share/wayland"), pathlib.Path("/usr/share/wayland-protocols"), ROOT / "build/protocols"]
+FILES = ["wayland", "xdg-shell", "xdg-output-unstable-v1", "xdg-decoration-unstable-v1", "viewporter", "wlr-screencopy-unstable-v1"]
+NUMBERS = [0, 1, 2, 3, 4, 7, 16, 64, 100, 255, 256, 4096, 65536, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0xFFFFFF00]
+
+
+def protocols():
+    found = {}
+    for name in FILES:
+        path = next((p for base in SEARCH for p in sorted(base.rglob(name + ".xml"))), None)
+        if not path:
+            print(f"without {name}: no XML here")
+            continue
+        for node in ET.parse(path).getroot().findall("interface"):
+            found[node.get("name")] = [
+                (r.get("name"), [(a.get("type"), a.get("interface"), a.get("name")) for a in r.findall("arg")])
+                for r in node.findall("request")
+            ]
+    return found
+
+
+class Client:
+    def __init__(self, path, rng, interfaces):
+        self.rng, self.interfaces = rng, interfaces
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(2)
+        self.sock.connect(path)
+        self.objects = {1: "wl_display"}
+        self.next = 2
+        self.memory = os.memfd_create("fuzz")
+        os.ftruncate(self.memory, 65536)
+
+    def new(self, interface):
+        self.objects[self.next] = interface
+        self.next += 1
+        return self.next - 1
+
+    def send(self, obj, op, body=b"", fds=()):
+        data = struct.pack("<II", obj, (8 + len(body)) << 16 | op) + body
+        if fds:
+            socket.send_fds(self.sock, [data], list(fds))
+        else:
+            self.sock.sendall(data)
+
+    def bind_all(self):
+        registry = self.new("wl_registry")
+        self.send(1, 1, struct.pack("<I", registry))
+        got = b""
+        while b"wp_viewporter" not in got:
+            got += self.sock.recv(65536)
+        at = 0
+        while at + 8 <= len(got):
+            obj, word = struct.unpack_from("<II", got, at)
+            if obj == registry:
+                name, n = struct.unpack_from("<II", got, at + 8)
+                text = got[at + 16:at + 16 + n - 1].decode()
+                version, = struct.unpack_from("<I", got, at + 16 + (n + 3) // 4 * 4)
+                body = struct.pack("<II", name, n) + text.encode().ljust((n + 3) // 4 * 4, b"\0")
+                if text in self.interfaces:
+                    self.send(registry, 0, body + struct.pack("<II", version, self.new(text)))
+            at += word >> 16
+
+    def number(self):
+        r = self.rng
+        return r.choice(NUMBERS) if r.random() < 0.3 else r.randrange(0, 512)
+
+    def request(self):
+        r = self.rng
+        obj = r.choice(list(self.objects))
+        requests = self.interfaces.get(self.objects[obj], [])
+        if not requests:
+            return False
+        op = r.randrange(len(requests))
+        name, args = requests[op]
+        # mostly sense, or the connection is over before anything interesting has happened
+        wild = r.random() < 0.004
+        if not wild and (self.objects[obj] == "wl_registry" or name == "get_release"):
+            return False
+        if name in ("destroy", "release") and r.random() < 0.7:
+            return False
+        have = set(self.objects.values())
+        if not wild and any(kind == "object" and interface not in have and arg != "source" for kind, interface, arg in args):
+            return False
+        body, fds = b"", []
+        for kind, interface, arg in args:
+            if kind == "new_id" and interface:
+                body += struct.pack("<I", self.number() if wild else self.new(interface))
+            elif kind == "object":
+                same = [i for i, t in self.objects.items() if t == interface]
+                body += struct.pack("<I", r.choice(same) if same and not wild else self.number())
+            elif kind == "string":
+                s = bytes(r.randrange(256) for _ in range(r.randrange(20))) + b"\0"
+                body += struct.pack("<I", len(s)) + s.ljust((len(s) + 3) // 4 * 4, b"\0")
+            elif kind == "array":
+                body += struct.pack("<I", 4) + b"abcd"
+            elif kind == "fd":
+                fds.append(self.memory)
+            elif arg == "format":
+                body += struct.pack("<I", self.number() if wild else r.randrange(2))
+            elif arg == "stride":
+                body += struct.pack("<I", self.number() if wild else 1024)
+            elif arg in ("transform", "offset") and not wild:
+                body += struct.pack("<I", 0)
+            elif arg in ("width", "height") and not wild:
+                body += struct.pack("<I", r.choice([1, 2, 16, 64, 64, 200, 0x7FFFFFFF] if name != "create_buffer" else [1, 16, 63, 64]))
+            elif name == "resize" and not wild:
+                body += struct.pack("<I", 1 << 30)
+            elif arg == "size":
+                body += struct.pack("<I", r.choice([65536, 65536, 65536, 1 << 30]))
+            elif kind == "fixed":
+                body += struct.pack("<I", self.number() * 256 & 0xFFFFFFFF)
+            else:
+                body += struct.pack("<I", self.number())
+        self.send(obj, op, body, fds)
+        if name in ("destroy", "release") and not wild:
+            del self.objects[obj]
+        return True
+
+    def reason(self):
+        """The text of the error the server ended the connection with."""
+        got = b""
+        try:
+            while chunk := self.sock.recv(65536):
+                got += chunk
+        except OSError:
+            pass
+        at = 0
+        while at + 8 <= len(got):
+            obj, word = struct.unpack_from("<II", got, at)
+            if (obj, word & 0xFFFF) == (1, 0):
+                n, = struct.unpack_from("<I", got, at + 16)
+                text = got[at + 20:at + 20 + n - 1].decode(errors="replace")
+                return re.sub(r"-?\d+", "N", f"{self.objects.get(struct.unpack_from('<I', got, at + 8)[0])}: {text}")
+            at += word >> 16
+        return "unknown"
+
+    def close(self):
+        self.sock.close()
+        os.close(self.memory)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--clients", type=int, default=2000)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--reasons", type=int, default=0, help="how many of the errors to list")
+    o = p.parse_args()
+    run = pathlib.Path(tempfile.mkdtemp(prefix="hl-"))
+    log = open(run / "log", "w")
+    env = dict(os.environ, XDG_RUNTIME_DIR=str(run))
+    server = subprocess.Popen([ROOT / "build/hypoland", "--size", "640x480"], env=env, stderr=log)
+    path = str(run / "wayland-1")
+    while not os.path.exists(path):
+        time.sleep(0.02)
+    time.sleep(0.1)
+    interfaces = protocols()
+    fds = lambda: len(os.listdir(f"/proc/{server.pid}/fd"))
+    before, sent, cut, why = fds(), 0, 0, {}
+    for seed in range(o.seed, o.seed + o.clients):
+        rng = random.Random(seed)
+        try:
+            c = Client(path, rng, interfaces)
+            c.bind_all()
+            for _ in range(rng.randrange(1, 800)):
+                sent += c.request()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError) as e:
+            cut += 1
+            reason = c.reason()
+            why[reason] = why.get(reason, 0) + 1
+            if isinstance(e, TimeoutError):
+                print(f"seed {seed}: the server does not answer")
+        finally:
+            c.close()
+        if server.poll() is not None:
+            time.sleep(0.1)
+            sys.exit(f"seed {seed}: the server ended with {server.returncode}\n{(run / 'log').read_text()[-1500:]}")
+    time.sleep(0.5)
+    if server.poll() is not None:
+        sys.exit(f"the server ended with {server.returncode}\n{(run / 'log').read_text()[-1500:]}")
+    after = fds()
+    rss = next(l for l in open(f"/proc/{server.pid}/status") if l.startswith("VmRSS")).split()[1]
+    server.send_signal(signal.SIGTERM)
+    print(f"{o.clients} clients, {sent} requests, {cut} cut off; descriptors {before} -> {after}; {int(rss) // 1024} MB; exit {server.wait(5)}")
+    for reason, n in sorted(why.items(), key=lambda x: -x[1])[:o.reasons]:
+        print(f"  {n:5} {reason}")
+    sys.exit(after != before)
+
+
+main()

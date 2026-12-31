@@ -1,0 +1,363 @@
+/// The hyprctl socket: `src/ipc/s1`. Replies have the C++'s text, field for field.
+namespace hypoland.ipc
+
+const VERSION: str = "0.1.0"
+const OK: str = "ok"
+
+@derive(Copy, Eq)
+priv enum Format { Text, Json }
+
+/// Answers what was written to the socket.
+pub fn answer(mut s: hypoland.server.Server, request: str) -> str needs { hypoland.Sys } {
+    if !std.text.starts_with(request, "[[BATCH]]") { return single(mut s, request) }
+    let replies: Vec<str> = []
+    let part: Vec<u8> = []
+    let i = 9u64
+    while i <= request.len() {
+        if i == request.len() || request.byte(i) == ';' {
+            replies.push(single(mut s, std.text.trim(std.text.from_utf8_lossy(part))))
+            part.clear()
+        } else {
+            let escaped = request.byte(i) == '\\' && i + 1 < request.len()
+            if escaped && (request.byte(i + 1) == '\\' || request.byte(i + 1) == ';') { i += 1 }
+            part.push(request.byte(i))
+        }
+        i += 1
+    }
+    std.text.join(replies, "\n\n\n")
+}
+
+priv fn single(mut s: hypoland.server.Server, request: str) -> str needs { hypoland.Sys } {
+    // flags stand before a slash, unless a space comes first
+    let f = Format.Text
+    let command = request.clone()
+    for i in 0..request.len() {
+        let c = request.byte(i)
+        if c == ' ' { break }
+        if c == '/' {
+            for k in 0..i {
+                if request.byte(k) == 'j' { f = Format.Json }
+            }
+            command = "${request[i + 1..]}"
+            break
+        }
+    }
+    match command {
+        "clients" => return clients(s, f)
+        "activewindow" => return active_window(s, f)
+        "workspaces" => return workspaces(s, f)
+        "activeworkspace" => return if s.workspace_index(s.active) is .Some(i) { workspace(s, i, f) } else { "internal error" }
+        "version" => return version(f)
+        "cursorpos" => return pointer(s, f)
+        _ => {}
+    }
+    if std.text.starts_with(command, "monitors") { return monitor(s, f) }
+    if std.text.starts_with(command, "eval ") {
+        let errors = hypoland.config.apply(mut s.config, "${command[5..]}")
+        s.arrange()
+        return if errors.is_empty() { OK } else { "error: ${std.text.join(errors, "\n")}" }
+    }
+    if std.text.starts_with(command, "dispatch ") { return dispatch(mut s, "${command[9..]}") }
+    "unknown request"
+}
+
+/// The inside of a JSON string.
+priv fn esc(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, s)
+    let v = out.into_vec()
+    std.text.from_utf8_lossy(v[1..v.len() - 1])
+}
+
+priv fn hex(x: u64) -> str { std.text.fmt_hex_u64(x, 1) }
+
+priv fn version(f: Format) -> str {
+    match f {
+        .Text => "Hypoland $VERSION, the port to Blood\n"
+        .Json => "{\n    \"version\": \"$VERSION\",\n    \"hypolandVersion\": \"$VERSION\",\n    \"flags\": [\"blood\"]\n}"
+    }
+}
+
+priv fn pointer(s: hypoland.server.Server, f: Format) -> str {
+    let (x, y) = (s.pointer.x.to_i64(), s.pointer.y.to_i64())
+    match f {
+        .Text => "$x, $y"
+        .Json => "\n{\n    \"x\": $x,\n    \"y\": $y\n}\n"
+    }
+}
+
+priv fn clients(s: hypoland.server.Server, f: Format) -> str {
+    let all: Vec<str> = []
+    for i in 0..s.windows.len() { all.push(window(s, i, f)) }
+    match f {
+        .Text => std.text.join(all, "")
+        .Json => "[${std.text.join(all, ",")}]"
+    }
+}
+
+priv fn active_window(s: hypoland.server.Server, f: Format) -> str {
+    if s.focused() is .Some(id) {
+        if s.window_index(id) is .Some(i) { return window(s, i, f) }
+    }
+    match f {
+        .Text => "Invalid"
+        .Json => "{}"
+    }
+}
+
+priv fn window(s: hypoland.server.Server, i: u64, f: Format) -> str {
+    let id = hex(s.windows[i].id)
+    let surface = s.windows[i].surface
+    let r = s.windows[i].rect
+    let (x, y, w, h) = (r.x.to_i64(), r.y.to_i64(), r.w.to_i64(), r.h.to_i64())
+    let ws = s.windows[i].workspace
+    let pid = s.clients[s.surfaces[surface].client].pid
+    let title = s.surfaces[surface].title.clone()
+    let class = s.surfaces[surface].app_id.clone()
+    let title0 = s.windows[i].initial_title.clone()
+    let class0 = s.windows[i].initial_class.clone()
+    let recent = 0u64
+    for k in 0..s.history.len() {
+        if s.history[k] == s.windows[i].id { recent = s.history.len() - k - 1 }
+    }
+    if f == Format.Text {
+        return std.text.join([
+            "Window $id -> $title:", "mapped: 1", "hidden: 0", "visible: 1", "acceptsInput: 1", "at: $x,$y", "size: $w,$h"
+            "workspace: $ws ($ws)", "floating: 0", "monitor: 0", "class: $class", "title: $title", "initialClass: $class0"
+            "initialTitle: $title0", "pid: $pid", "xwayland: 0", "pinned: 0", "pinFullscreened: 0", "fullscreen: 0"
+            "fullscreenClient: 0", "fullscreenHandler: ", "allowedOverFullscreen: 0", "grouped: 0", "tags: ", "swallowing: 0"
+            "focusHistoryID: $recent", "inhibitingIdle: 0", "xdgTag: ", "xdgDescription: ", "contentType: none"
+            "tearingHint: 0", "stableID: $id\n\n"
+        ], "\n\t")
+    }
+    object([
+        "\"address\": \"0x$id\"", "\"mapped\": true", "\"hidden\": false", "\"visible\": true", "\"acceptsInput\": true"
+        "\"at\": [$x, $y]", "\"size\": [$w, $h]", "\"workspace\": {\n        \"id\": $ws,\n        \"name\": \"$ws\"\n    }"
+        "\"floating\": false", "\"monitor\": 0", "\"class\": \"${esc(class)}\"", "\"title\": \"${esc(title)}\""
+        "\"initialClass\": \"${esc(class0)}\"", "\"initialTitle\": \"${esc(title0)}\"", "\"pid\": $pid", "\"xwayland\": false"
+        "\"pinned\": false", "\"pinFullscreened\": false", "\"fullscreen\": 0", "\"fullscreenClient\": 0"
+        "\"fullscreenHandler\": \"\"", "\"allowedOverFullscreen\": false", "\"grouped\": []", "\"tags\": []"
+        "\"swallowing\": \"0x0\"", "\"focusHistoryID\": $recent", "\"inhibitingIdle\": false", "\"xdgTag\": \"\""
+        "\"xdgDescription\": \"\"", "\"contentType\": \"none\"", "\"tearingHint\": false", "\"stableId\": \"$id\""
+    ])
+}
+
+priv fn object(fields: Vec<str>) -> str { "{\n    ${std.text.join(fields, ",\n    ")}\n}" }
+
+priv fn workspaces(s: hypoland.server.Server, f: Format) -> str {
+    let all: Vec<str> = []
+    for i in 0..s.workspaces.len() { all.push(workspace(s, i, f)) }
+    match f {
+        .Text => std.text.join(all, "")
+        .Json => "[${std.text.join(all, ",")}]"
+    }
+}
+
+priv fn workspace(s: hypoland.server.Server, i: u64, f: Format) -> str {
+    let id = s.workspaces[i].id
+    let count = 0u64
+    for w in s.windows {
+        if w.workspace == id { count += 1 }
+    }
+    let last = s.last_on(id) ?? 0
+    let title = if s.window_index(last) is .Some(k) { s.surfaces[s.windows[k].surface].title.clone() } else { "" }
+    let name = hypoland.server.OUTPUT_NAME
+    match f {
+        .Text => std.text.join([
+            "workspace ID $id ($id) on monitor $name:", "monitorID: 0", "windows: $count", "hasfullscreen: 0"
+            "lastwindow: 0x${hex(last)}", "lastwindowtitle: $title", "ispersistent: 0", "tiledLayout: dwindle\n\n"
+        ], "\n\t")
+        .Json => object([
+            "\"id\": $id", "\"name\": \"$id\"", "\"monitor\": \"$name\"", "\"monitorID\": 0", "\"windows\": $count"
+            "\"hasfullscreen\": false", "\"lastwindow\": \"0x${hex(last)}\"", "\"lastwindowtitle\": \"${esc(title)}\""
+            "\"ispersistent\": false", "\"tiledLayout\": \"dwindle\""
+        ])
+    }
+}
+
+priv fn monitor(s: hypoland.server.Server, f: Format) -> str {
+    let name = hypoland.server.OUTPUT_NAME
+    let (w, h, ws) = (s.frame.w, s.frame.h, s.active)
+    match f {
+        .Text => std.text.join([
+            "Monitor $name (ID 0):", "${w}x$h@60.00000 at 0x0", "description: Hypoland headless output", "make: Hypoland"
+            "model: headless", "physical size (mm): 0x0", "serial: ", "active workspace: $ws ($ws)", "special workspace: 0 ()"
+            "reserved: 0 0 0 0", "scale: 1", "transform: 0", "focused: yes", "dpmsStatus: 1", "vrr: false"
+            "disabled: false", "currentFormat: XRGB8888", "mirrorOf: none", "availableModes: ${w}x$h@60.00Hz\n\n"
+        ], "\n\t")
+        .Json => "[${object([
+            "\"id\": 0", "\"name\": \"$name\"", "\"description\": \"Hypoland headless output\"", "\"make\": \"Hypoland\""
+            "\"model\": \"headless\"", "\"serial\": \"\"", "\"width\": $w", "\"height\": $h", "\"physicalWidth\": 0"
+            "\"physicalHeight\": 0", "\"refreshRate\": 60.00000", "\"x\": 0", "\"y\": 0"
+            "\"activeWorkspace\": {\n        \"id\": $ws,\n        \"name\": \"$ws\"\n    }"
+            "\"specialWorkspace\": {\n        \"id\": 0,\n        \"name\": \"\"\n    }", "\"reserved\": [0, 0, 0, 0]"
+            "\"scale\": 1", "\"transform\": 0", "\"focused\": true", "\"dpmsStatus\": true", "\"vrr\": false"
+            "\"disabled\": false", "\"currentFormat\": \"XRGB8888\"", "\"mirrorOf\": \"none\""
+            "\"availableModes\": [\"${w}x$h@60.00Hz\"]"
+        ])}]"
+    }
+}
+
+priv fn dispatch(mut s: hypoland.server.Server, code: str) -> str needs { hypoland.Sys } {
+    let c = hypoland.call.parse(code) catch { hypoland.call.CallError { message } => return "error: $message" }
+    let window = target(s, c)
+    match c.name {
+        "hl.dsp.exit" => {
+            s.quit = true
+            OK
+        }
+        "hl.dsp.no_op" => OK
+        "hl.dsp.exec_cmd" => exec(c.arg(0))
+        "hl.dsp.layout" => layout(mut s, c.arg(0))
+        "hl.dsp.focus" => focus(mut s, c)
+        "hl.dsp.cursor.move" => {
+            let x = std.num.parse_f64(c.get("x") ?? "") catch { _ => return "error: hl.cursor.move: 'x' and 'y' are required" }
+            let y = std.num.parse_f64(c.get("y") ?? "") catch { _ => return "error: hl.cursor.move: 'x' and 'y' are required" }
+            s.pointer = hypoland.geom.Point {
+                x: std.num.clamp(x, 0.0, s.frame.w.to_f64() - 1.0)
+                y: std.num.clamp(y, 0.0, s.frame.h.to_f64() - 1.0)
+            }
+            OK
+        }
+        "hl.dsp.window.close" => {
+            if window is .Some(id) { s.close_window(id) }
+            OK
+        }
+        "hl.dsp.window.move" => {
+            if c.get("direction") is .Some(d) {
+                let .Some(dir) = direction(d) else { return bad_direction("hl.window.move", d) }
+                if window is .Some(id) {
+                    s.move_window(id, dir)
+                    s.warp(id)
+                }
+                return OK
+            }
+            let .Some(text) = c.get("workspace") else { return "error: hl.window.move: unrecognized arguments" }
+            let .Some(to) = workspace_id(s, text) else { return "error: invalid workspace \"$text\"" }
+            if window is .Some(id) { s.send_to(id, to, c.get("follow") != .Some("false")) }
+            OK
+        }
+        "hl.dsp.window.swap" => {
+            let d = c.get("direction") ?? ""
+            let .Some(dir) = direction(d) else { return bad_direction("hl.window.swap", d) }
+            let .Some(id) = window else { return OK }
+            let .Some(other) = s.toward(id, dir) else { return "info: No window to swap with in that direction" }
+            s.swap(id, other)
+            s.warp(id)
+            OK
+        }
+        _ => "error: ${c.name} is not ported"
+    }
+}
+
+/// The window a dispatcher is for: `window = "address:0x1"`, or the focused one.
+priv fn target(s: hypoland.server.Server, c: hypoland.call.Call) -> Option<u64> {
+    let .Some(sel) = c.get("window") else { return s.focused() }
+    select(s, sel)
+}
+
+/// `address:`, `class:` and `title:` selectors. The C++ matches the last two as regular expressions.
+priv fn select(s: hypoland.server.Server, sel: str) -> Option<u64> {
+    for w in s.windows {
+        let hit = "address:0x${hex(w.id)}" == sel || "class:${s.surfaces[w.surface].app_id}" == sel
+            || "title:${s.surfaces[w.surface].title}" == sel
+        if hit { return .Some(w.id) }
+    }
+    .None
+}
+
+/// `3`, or relative: `+1`, `-1`, `e+1`.
+priv fn workspace_id(s: hypoland.server.Server, text: str) -> Option<i64> {
+    let from = if std.text.starts_with(text, "e") { 1u64 } else { 0u64 }
+    let sign = if from < text.len() { text.byte(from) } else { 0u8 }
+    let relative = sign == '+' || sign == '-'
+    if relative { from += 1 }
+    let n = std.text.parse_i64("${text[from..]}") catch { _ => return .None }
+    let id = if !relative { n } else if sign == '+' { s.active + n } else { std.num.max(s.active - n, 1) }
+    if id < 1 || id > 0x7fffffff { .None } else { .Some(id) }
+}
+
+priv fn direction(d: str) -> Option<hypoland.dwindle.Dir> {
+    match d {
+        "left" | "l" => .Some(.Left)
+        "right" | "r" => .Some(.Right)
+        "up" | "u" | "t" => .Some(.Up)
+        "down" | "d" | "b" => .Some(.Down)
+        _ => .None
+    }
+}
+
+priv fn bad_direction(who: str, d: str) -> str {
+    "error: $who: invalid direction \"$d\" (expected left/right/up/down)"
+}
+
+priv fn focus(mut s: hypoland.server.Server, c: hypoland.call.Call) -> str {
+    if c.get("direction") is .Some(d) {
+        let .Some(dir) = direction(d) else { return bad_direction("hl.focus", d) }
+        if s.focused() is .Some(id) {
+            let next = s.toward(id, dir)
+            if next.is_none() { next = s.across(id, dir) }
+            if next is .Some(other) {
+                s.focus(other)
+                s.warp(other)
+            }
+        }
+        return OK
+    }
+    if c.get("workspace") is .Some(text) {
+        let .Some(id) = workspace_id(s, text) else { return "error: invalid workspace \"$text\"" }
+        s.show_workspace(id)
+        return OK
+    }
+    if c.get("window") is .Some(sel) {
+        let .Some(id) = select(s, sel) else { return "error: no window matches \"$sel\"" }
+        s.focus(id)
+        s.warp(id)
+        return OK
+    }
+    "error: hl.focus: unrecognized arguments. Expected one of: direction, workspace, window"
+}
+
+priv fn exec(command: str) -> str needs { hypoland.Sys } {
+    provide { std.mem.Arena } {
+        let line = std.ffi.CStr.from_str(command) catch { _ => return "error: the command has a NUL" }
+        let _ = hypoland.Sys.spawn(line) catch { _ => return "error: cannot start a process" }
+    }
+    OK
+}
+
+/// `dwindle`'s layout messages.
+priv fn layout(mut s: hypoland.server.Server, message: str) -> str {
+    let words = std.text.split(message, " ")
+    let one = if words.len() > 1 { words[1].clone() } else { "" }
+    let two = if words.len() > 2 { words[2].clone() } else { "" }
+    let .Some(w) = s.workspace_index(s.active) else { return "error: no workspace" }
+    let id = s.focused() ?? 0
+    let o = s.config.dwindle
+    let done = match words[0] {
+        "togglesplit" => s.workspaces[w].tree.toggle_split(id, o)
+        "swapsplit" => s.workspaces[w].tree.swap_split(id, o)
+        "rotatesplit" => {
+            let angle = std.text.parse_i64(if one.is_empty() { "90" } else { one }) catch { _ => return "error: Invalid angle argument" }
+            let _ = s.workspaces[w].tree.rotate_split(id, angle, o)
+            true
+        }
+        "movetoroot" => s.workspaces[w].tree.move_to_root(if one.is_empty() { id } else { select(s, one) ?? id }, two != "unstable", o)
+        "preselect" => {
+            if one.is_empty() { return "error: No direction for preselect" }
+            s.workspaces[w].tree.preselect = direction("${one[0..1]}")
+            true
+        }
+        "splitratio" => {
+            let plus = std.text.starts_with(one, "+")
+            let ratio = std.num.parse_f64(if plus { "${one[1..]}" } else { one }) catch {
+                _ => return "error: failed to parse \"$one\" as a delta"
+            }
+            s.workspaces[w].tree.split_ratio(id, ratio.to_f32(), std.text.starts_with(two, "exact"), o)
+        }
+        _ => return "error: Unknown dwindle layoutmsg: $message"
+    }
+    s.arrange()
+    let harmless = id == 0 && (words[0] == "togglesplit" || words[0] == "swapsplit")
+    if done || harmless { OK } else { "warning: can't ${words[0]} in the current workspace" }
+}

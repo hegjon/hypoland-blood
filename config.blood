@@ -1,0 +1,105 @@
+/// Hypoland's options, set with `hl.config({ general = { gaps_in = 5 } })`: only literal values, and
+/// only the options below.
+namespace hypoland.config
+
+/// Applies the calls of a config file or of `hyprctl eval`. Every wrong option is reported, and the
+/// right ones still count.
+pub fn apply(mut c: hypoland.server.Config, text: str) -> Vec<str> {
+    let errors: Vec<str> = []
+    let calls = hypoland.call.parse_all(text) catch {
+        hypoland.call.CallError { message } => return [message]
+    }
+    for call in calls {
+        if call.name != "hl.config" {
+            errors.push("${call.name} is not ported")
+            continue
+        }
+        for f in call.fields {
+            if !set(mut c, f.key, f.value) { errors.push("${f.key}: no such option, or not a value for it: ${f.value}") }
+        }
+    }
+    errors
+}
+
+priv fn set(mut c: hypoland.server.Config, key: str, value: str) -> bool {
+    match key {
+        "general.gaps_in" => number(value, 0.0, 500.0, |x| c.gaps_in = x)
+        "general.gaps_out" => number(value, 0.0, 500.0, |x| c.gaps_out = x)
+        "general.border_size" => number(value, 0.0, 20.0, |x| c.border_size = x.to_i64())
+        "general.col.active_border" => color(value, |x| c.active_border = x)
+        "general.col.inactive_border" => color(value, |x| c.inactive_border = x)
+        "general.layout" => value == "dwindle"
+        "misc.background_color" => color(value, |x| c.background = x)
+        "dwindle.preserve_split" => boolean(value, |x| c.dwindle.preserve_split = x)
+        "dwindle.smart_split" => boolean(value, |x| c.dwindle.smart_split = x)
+        "dwindle.smart_resizing" => boolean(value, |x| c.dwindle.smart_resizing = x)
+        "dwindle.permanent_direction_override" => boolean(value, |x| c.dwindle.permanent_direction_override = x)
+        "dwindle.split_bias" => number(value, 0.0, 1.0, |x| c.dwindle.split_bias = x >= 1.0)
+        "dwindle.force_split" => number(value, 0.0, 2.0, |x| c.dwindle.force_split = x.to_i64())
+        "dwindle.split_width_multiplier" => number(value, 0.1, 3.0, |x| c.dwindle.split_width_multiplier = x.to_f32())
+        "dwindle.default_split_ratio" => number(value, 0.1, 1.9, |x| c.dwindle.default_split_ratio = x.to_f32())
+        _ => false
+    }
+}
+
+priv fn number(value: str, lo: f64, hi: f64, put: |f64|) -> bool {
+    let x = std.num.parse_f64(value) catch { _ => return false }
+    if !(x >= lo && x <= hi) { return false }
+    put(x)
+    true
+}
+
+priv fn boolean(value: str, put: |bool|) -> bool {
+    match value {
+        "true" => put(true)
+        "false" => put(false)
+        _ => return false
+    }
+    true
+}
+
+/// `rgb(rrggbb)`, `rgba(rrggbbaa)` or `0xaarrggbb`, as premultiplied ARGB.
+priv fn color(value: str, put: |u32|) -> bool {
+    let argb = 0u32
+    if std.text.starts_with(value, "rgba(") && value.len() == 14 && value.byte(13) == ')' {
+        let .Some(x) = hex("${value[5..13]}") else { return false }
+        argb = (x >> 8) | ((x & 255) << 24)
+    } else if std.text.starts_with(value, "rgb(") && value.len() == 11 && value.byte(10) == ')' {
+        let .Some(x) = hex("${value[4..10]}") else { return false }
+        argb = x | 0xff000000
+    } else if std.text.starts_with(value, "0x") && value.len() == 10 {
+        let .Some(x) = hex("${value[2..]}") else { return false }
+        argb = x
+    } else {
+        return false
+    }
+    let a = argb >> 24
+    let r = ((argb >> 16) & 255) * a / 255
+    let g = ((argb >> 8) & 255) * a / 255
+    let b = (argb & 255) * a / 255
+    put((a << 24) | (r << 16) | (g << 8) | b)
+    true
+}
+
+priv fn hex(digits: str) -> Option<u32> {
+    let x = 0u32
+    for i in 0..digits.len() {
+        let c = digits.byte(i)
+        let d = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else {
+            return .None
+        }
+        x = (x << 4) | d.to_u32()
+    }
+    .Some(x)
+}
+
+test "options are set and wrong ones reported" {
+    let c = hypoland.server.Config {}
+    let errors = apply(mut c, "hl.config({ general = { gaps_in = 3, border_size = 2, col = { active_border = 'rgba(ff000080)' } }, dwindle = { preserve_split = true, force_split = 7, nope = 1 } })")
+    assert c.gaps_in == 3.0 && c.border_size == 2 && c.dwindle.preserve_split
+    assert c.active_border == 0x80800000
+    assert c.dwindle.force_split == 0
+    assert errors.len() == 2
+    assert apply(mut c, "hl.bind('SUPER + Q', 'x')").len() == 1
+    assert apply(mut c, "hl.config({").len() == 1
+}

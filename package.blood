@@ -1,0 +1,10 @@
+Package {
+    name: "hypoland"
+    version: "0.1.0"
+    entry: "hypoland.main"
+    ffi: Ffi {
+        symbols: ["hl_*"]
+        common: Link { c_sources: ["c/sock.c", "c/sys.c"] }
+    }
+    toolchain: "0.0.28"
+}

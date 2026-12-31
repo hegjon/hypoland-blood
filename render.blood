@@ -1,0 +1,146 @@
+/// Software rendering into one ARGB image with premultiplied alpha.
+/// Stands in for `src/render`, which draws with OpenGL.
+namespace hypoland.render
+
+pub struct Image {
+    pub w: i64
+    pub h: i64
+    pub px: Vec<u32>
+}
+
+/// Half-open: `x1` and `y1` are outside.
+@derive(Copy, Eq, Show)
+pub struct Clip {
+    pub x0: i64
+    pub y0: i64
+    pub x1: i64
+    pub y1: i64
+}
+
+/// A buffer, and how it is shown: the part of it to take, and the size to give that.
+@derive(Copy)
+pub struct Source {
+    pub w: i64
+    pub h: i64
+    pub part: hypoland.geom.Rect
+    pub to_w: i64
+    pub to_h: i64
+    /// The alpha channel is to be ignored.
+    pub opaque: bool = false
+}
+
+/// A whole buffer with `scale` pixels to each of the surface's.
+pub fn whole(w: i64, h: i64, scale: i64) -> Source {
+    Source {
+        w: w, h: h, part: hypoland.geom.rect(0.0, 0.0, w.to_f64(), h.to_f64()), to_w: w / scale, to_h: h / scale
+    }
+}
+
+pub fn Image.new(w: i64, h: i64) -> Image {
+    Image { w: w, h: h, px: Vec.filled((w * h).to_u64(), 0xff000000u32) }
+}
+
+pub fn Image.clip(i: Image) -> Clip { Clip { x0: 0, y0: 0, x1: i.w, y1: i.h } }
+
+pub fn Clip.and(a: Clip, b: Clip) -> Clip {
+    Clip {
+        x0: std.num.max(a.x0, b.x0)
+        y0: std.num.max(a.y0, b.y0)
+        x1: std.num.min(a.x1, b.x1)
+        y1: std.num.min(a.y1, b.y1)
+    }
+}
+
+pub fn clip_of(r: hypoland.geom.Rect) -> Clip {
+    Clip { x0: r.x.to_i64(), y0: r.y.to_i64(), x1: (r.x + r.w).to_i64(), y1: (r.y + r.h).to_i64() }
+}
+
+pub fn Image.fill(mut i: Image, area: Clip, color: u32) {
+    let c = area.and(i.clip())
+    for y in c.y0..c.y1 {
+        for x in c.x0..c.x1 { i.px[(y * i.w + x).to_u64()] = color }
+    }
+}
+
+/// A frame of `size` pixels around `r`.
+pub fn Image.border(mut i: Image, r: Clip, size: i64, color: u32) {
+    i.fill(Clip { x0: r.x0 - size, y0: r.y0 - size, x1: r.x1 + size, y1: r.y0 }, color)
+    i.fill(Clip { x0: r.x0 - size, y0: r.y1, x1: r.x1 + size, y1: r.y1 + size }, color)
+    i.fill(Clip { x0: r.x0 - size, y0: r.y0, x1: r.x0, y1: r.y1 }, color)
+    i.fill(Clip { x0: r.x1, y0: r.y0, x1: r.x1 + size, y1: r.y1 }, color)
+}
+
+/// Draws a buffer with its top left corner at `x`, `y`.
+pub fn Image.draw(mut i: Image, px: [u32], src: Source, x: i64, y: i64, clip: Clip) {
+    if src.to_w <= 0 || src.to_h <= 0 { return }
+    let all = Clip { x0: x, y0: y, x1: x + src.to_w, y1: y + src.to_h }
+    let c = all.and(clip).and(i.clip())
+    // the nearest pixel, in 16.16 fixed point from the middle of the first one
+    let step_x = (src.part.w * 65536.0 / src.to_w.to_f64()).to_i64()
+    let step_y = (src.part.h * 65536.0 / src.to_h.to_f64()).to_i64()
+    let from_x = (src.part.x * 65536.0).to_i64() + step_x / 2
+    let from_y = (src.part.y * 65536.0).to_i64() + step_y / 2
+    for ty in c.y0..c.y1 {
+        let from = std.num.clamp((from_y + step_y * (ty - y)) >> 16, 0, src.h - 1) * src.w
+        for tx in c.x0..c.x1 {
+            let p = px[(from + std.num.clamp((from_x + step_x * (tx - x)) >> 16, 0, src.w - 1)).to_u64()]
+            let to = (ty * i.w + tx).to_u64()
+            i.px[to] = if src.opaque { p | 0xff000000 } else { over(p, i.px[to]) }
+        }
+    }
+}
+
+/// `s` over `d`. Saturates, since a client may send colours brighter than their alpha allows.
+pub fn over(s: u32, d: u32) -> u32 {
+    let a = s >> 24
+    if a == 255 { return s }
+    if s == 0 { return d }
+    let left = 255 - a
+    (channel(s, d, 24, left) << 24) | (channel(s, d, 16, left) << 16) | (channel(s, d, 8, left) << 8) | channel(s, d, 0, left)
+}
+
+priv fn channel(s: u32, d: u32, shift: u32, left: u32) -> u32 {
+    std.num.min(((s >> shift) & 255) + (((d >> shift) & 255) * left + 127) / 255, 255)
+}
+
+test "opaque replaces, transparent keeps, half mixes" {
+    assert over(0xff102030, 0xffffffff) == 0xff102030
+    assert over(0, 0xff123456) == 0xff123456
+    assert over(0x80800000, 0xff0000ff) == 0xff80007f
+}
+
+test "a colour brighter than its alpha does not spill over" {
+    assert over(0x01ffffff, 0xffffffff) == 0xffffffff
+}
+
+test "drawing outside the image is clipped" {
+    let i = Image.new(4, 4)
+    let px: Vec<u32> = Vec.filled(16, 0xffffffffu32)
+    let src = whole(4, 4, 1)
+    i.draw(px, src, -2, -2, i.clip())
+    i.draw(px, src, 100, 3, i.clip())
+    assert i.px[0] == 0xffffffff
+    assert i.px[5] == 0xffffffff
+    assert i.px[2] == 0xff000000
+    assert i.px[15] == 0xff000000
+}
+
+test "a buffer at scale 2 covers half the pixels" {
+    let i = Image.new(4, 4)
+    let px: Vec<u32> = Vec.filled(16, 0x00ffffffu32)
+    let src = whole(4, 4, 2)
+    src.opaque = true
+    i.draw(px, src, 0, 0, i.clip())
+    assert i.px[5] == 0xffffffff
+    assert i.px[2] == 0xff000000
+}
+
+test "a part of a buffer is stretched" {
+    let i = Image.new(4, 4)
+    let px: Vec<u32> = [0xff000001, 0xff000002, 0xff000003, 0xff000004]
+    let src = Source { w: 4, h: 1, part: hypoland.geom.rect(1.0, 0.0, 2.0, 1.0), to_w: 4, to_h: 2 }
+    i.draw(px, src, 0, 0, i.clip())
+    let row: Vec<u32> = [0xff000002, 0xff000002, 0xff000003, 0xff000003]
+    assert i.px[0..4] == row && i.px[4..8] == row
+    assert i.px[8] == 0xff000000
+}

@@ -1,0 +1,131 @@
+/// The Wayland wire format: a header of object, size and opcode, then arguments in 32-bit words.
+/// File descriptors travel beside the bytes, see `sock.blood`.
+namespace hypoland.wire
+
+pub const HEADER: u64 = 8
+
+@derive(Copy, Eq, Show)
+pub enum WireError { Truncated, BadSize, BadString, BadOpcode, NoFd }
+
+/// Descriptors a client has sent and no request has taken yet, oldest first.
+pub struct Fds {
+    pub queue: Vec<i32>
+    pub taken: u64 = 0
+}
+
+pub fn Fds.take(mut f: Fds) -> i32 fails { WireError } {
+    if f.taken == f.queue.len() { fail .NoFd }
+    let fd = f.queue[f.taken]
+    f.taken += 1
+    if f.taken == f.queue.len() {
+        f.queue.clear()
+        f.taken = 0
+    }
+    fd
+}
+
+pub fn waiting(f: Fds) -> bool { f.taken < f.queue.len() }
+
+/// What is waiting to be sent to a client.
+pub struct Out {
+    pub bytes: Vec<u8>
+    pub fds: Vec<i32>
+}
+
+@derive(Copy, Eq, Show)
+pub struct Header {
+    pub object: u32
+    pub opcode: u32
+    /// Of the whole message, header included.
+    pub size: u64
+}
+
+/// The header of the message at the start of `d`, or nothing until all of the message is there.
+pub fn next(d: [u8]) -> Option<Header> fails { WireError } {
+    let r = std.bytes.Reader.new(d)
+    let .Some(object) = r.u32_le() else { return .None }
+    let .Some(word) = r.u32_le() else { return .None }
+    let size = (word >> 16).to_u64()
+    if size < HEADER || size % 4 != 0 { fail .BadSize }
+    if d.len() < size { return .None }
+    .Some(Header { object: object, opcode: word & 0xffff, size: size })
+}
+
+pub fn get_u32(mut r: std.bytes.Reader) -> u32 fails { WireError } {
+    let .Some(v) = r.u32_le() else { fail .Truncated }
+    v
+}
+
+pub fn get_i32(mut r: std.bytes.Reader) -> i32 fails { WireError } {
+    signed(get_u32(mut r)?)
+}
+
+/// 24.8 fixed point.
+pub fn get_fixed(mut r: std.bytes.Reader) -> f64 fails { WireError } {
+    get_i32(mut r)?.to_f64() / 256.0
+}
+
+/// A string with its length and a NUL, padded to a word. A length of 0 is a null string.
+pub fn get_str(mut r: std.bytes.Reader) -> Option<str> fails { WireError } {
+    let n = get_u32(mut r)?.to_u64()
+    if n == 0 { return .None }
+    let .Some(d) = r.take(n) else { fail .Truncated }
+    if d[n - 1] != 0 { fail .BadString }
+    let s = std.text.from_utf8_lossy(d[0..n - 1])
+    if r.skip(padding(n)).is_none() { fail .Truncated }
+    .Some(s)
+}
+
+/// A string that must not be null.
+pub fn get_text(mut r: std.bytes.Reader) -> str fails { WireError } {
+    let .Some(s) = get_str(mut r)? else { fail .BadString }
+    s
+}
+
+pub fn get_array(mut r: std.bytes.Reader) -> Vec<u8> fails { WireError } {
+    let n = get_u32(mut r)?.to_u64()
+    let .Some(d) = r.take(n) else { fail .Truncated }
+    let v = d.to_vec()
+    if r.skip(padding(n)).is_none() { fail .Truncated }
+    v
+}
+
+/// Starts a message and returns where it is, for `finish`.
+pub fn begin(mut out: Vec<u8>, object: u32) -> u64 {
+    let at = out.len()
+    out.push_u32_le(object)
+    out.push_u32_le(0)
+    at
+}
+
+pub fn finish(mut out: Vec<u8>, at: u64, opcode: u32) {
+    let size = (out.len() - at).to_u32()
+    out.put_u32_le(at + 4, (size << 16) | opcode)
+}
+
+pub fn put_i32(mut out: Vec<u8>, v: i32) { out.push_u32_le(unsigned(v)) }
+
+pub fn put_fixed(mut out: Vec<u8>, v: f64) { put_i32(mut out, (v * 256.0).to_i32()) }
+
+pub fn put_str(mut out: Vec<u8>, s: str) {
+    let n = s.len() + 1
+    out.push_u32_le(n.to_u32())
+    out.push_bytes(s)
+    for _ in 0..1 + padding(n) { out.push(0) }
+}
+
+pub fn put_array(mut out: Vec<u8>, d: [u8]) {
+    out.push_u32_le(d.len().to_u32())
+    out.push_bytes(d)
+    for _ in 0..padding(d.len()) { out.push(0) }
+}
+
+priv fn padding(n: u64) -> u64 { (4 - n % 4) % 4 }
+
+priv fn signed(v: u32) -> i32 {
+    if v < 0x80000000 { v.to_i32() } else { (v.to_i64() - 0x100000000).to_i32() }
+}
+
+priv fn unsigned(v: i32) -> u32 {
+    if v >= 0 { v.to_u32() } else { (v.to_i64() + 0x100000000).to_u32() }
+}

@@ -1,0 +1,146 @@
+namespace hypoland.dwindle
+
+priv fn screen() -> hypoland.geom.Rect { hypoland.geom.rect(0.0, 0.0, 1920.0, 1080.0) }
+
+/// Opens a window on another one, on its right or bottom half.
+priv fn open(mut t: Tree, window: u64, on: u64, o: Options) -> bool {
+    let at = if on == 0 { On.Nothing } else { On.Window { id: on } }
+    t.add(New {
+        window: window
+        on: at
+        mouse: hypoland.geom.Point { x: 5000.0, y: 5000.0 }
+        screen: hypoland.geom.Point { x: 1920.0, y: 1080.0 }
+    }, screen(), o)
+}
+
+priv fn is_at(t: Tree, window: u64, x: f64, y: f64, w: f64, h: f64) -> bool {
+    t.rect_of(window) == .Some(hypoland.geom.rect(x, y, w, h))
+}
+
+priv fn three(o: Options) -> Tree {
+    let t = Tree.new()
+    let _ = open(mut t, 1, 0, o)
+    let _ = open(mut t, 2, 1, o)
+    let _ = open(mut t, 3, 2, o)
+    t
+}
+
+test "the first window fills the work area" {
+    let t = Tree.new()
+    assert open(mut t, 1, 0, Options {})
+    assert is_at(t, 1, 0.0, 0.0, 1920.0, 1080.0)
+}
+
+test "windows split the longer side" {
+    let t = three(Options {})
+    assert is_at(t, 1, 0.0, 0.0, 960.0, 1080.0)
+    assert is_at(t, 2, 960.0, 0.0, 960.0, 540.0)
+    assert is_at(t, 3, 960.0, 540.0, 960.0, 540.0)
+}
+
+test "the pointer picks the side" {
+    let t = Tree.new()
+    let _ = open(mut t, 1, 0, Options {})
+    let _ = t.add(New {
+        window: 2
+        on: On.Window { id: 1 }
+        mouse: hypoland.geom.Point { x: 10.0, y: 10.0 }
+        screen: hypoland.geom.Point { x: 1920.0, y: 1080.0 }
+    }, screen(), Options {})
+    assert is_at(t, 2, 0.0, 0.0, 960.0, 1080.0)
+    assert is_at(t, 1, 960.0, 0.0, 960.0, 1080.0)
+}
+
+test "a closed window's sibling takes its space" {
+    let t = three(Options {})
+    assert t.remove(1, screen(), Options {})
+    assert is_at(t, 2, 0.0, 0.0, 960.0, 1080.0)
+    assert is_at(t, 3, 960.0, 0.0, 960.0, 1080.0)
+    assert t.remove(3, screen(), Options {})
+    assert is_at(t, 2, 0.0, 0.0, 1920.0, 1080.0)
+    assert t.remove(2, screen(), Options {})
+    assert t.order.is_empty()
+    assert !t.remove(2, screen(), Options {})
+}
+
+test "slots are reused" {
+    let t = three(Options {})
+    let slots = t.nodes.len()
+    let _ = t.remove(3, screen(), Options {})
+    let _ = open(mut t, 4, 2, Options {})
+    assert t.nodes.len() == slots
+    assert is_at(t, 4, 960.0, 540.0, 960.0, 540.0)
+}
+
+test "a window with a smaller maximum size has to float" {
+    let t = Tree.new()
+    let fits = t.add(New {
+        window: 1
+        mouse: hypoland.geom.Point {}
+        screen: hypoland.geom.Point { x: 1920.0, y: 1080.0 }
+        max: .Some(hypoland.geom.Point { x: 400.0, y: 300.0 })
+    }, screen(), Options {})
+    assert !fits
+    assert t.order.is_empty()
+}
+
+test "preselect holds with preserve_split" {
+    let o = Options { preserve_split: true }
+    let t = Tree.new()
+    let _ = open(mut t, 1, 0, o)
+    t.preselect = .Some(.Up)
+    let _ = open(mut t, 2, 1, o)
+    assert is_at(t, 2, 0.0, 0.0, 1920.0, 540.0)
+    assert is_at(t, 1, 0.0, 540.0, 1920.0, 540.0)
+    assert t.preselect.is_none()
+}
+
+test "togglesplit needs preserve_split to last" {
+    let keep = Options { preserve_split: true }
+    let t = three(keep)
+    assert t.toggle_split(3, keep)
+    assert is_at(t, 3, 1440.0, 0.0, 480.0, 1080.0)
+    let u = three(Options {})
+    assert u.toggle_split(3, Options {})
+    assert is_at(u, 3, 960.0, 540.0, 960.0, 540.0)
+}
+
+test "a quarter turn four times is no turn" {
+    let o = Options { preserve_split: true }
+    let t = three(o)
+    for _ in 0..4 { assert t.rotate_split(3, 90, o) }
+    assert is_at(t, 2, 960.0, 0.0, 960.0, 540.0)
+    assert is_at(t, 3, 960.0, 540.0, 960.0, 540.0)
+    assert t.rotate_split(3, -180, o)
+    assert is_at(t, 3, 960.0, 0.0, 960.0, 540.0)
+}
+
+test "splitratio is clamped" {
+    let t = three(Options {})
+    assert t.split_ratio(1, 0.5, false, Options {})
+    assert is_at(t, 1, 0.0, 0.0, 1440.0, 1080.0)
+    assert t.split_ratio(1, 1.0, true, Options {})
+    assert is_at(t, 1, 0.0, 0.0, 960.0, 1080.0)
+    assert t.split_ratio(1, 9.0, true, Options {})
+    let .Some(r) = t.rect_of(1) else { return }
+    assert r.w > 1823.9 && r.w < 1824.1
+}
+
+test "movetoroot swaps with the other half" {
+    let t = three(Options {})
+    assert t.move_to_root(3, true, Options {})
+    assert is_at(t, 3, 960.0, 0.0, 960.0, 1080.0)
+    assert is_at(t, 2, 0.0, 0.0, 960.0, 540.0)
+    assert is_at(t, 1, 0.0, 540.0, 960.0, 540.0)
+    assert !t.move_to_root(3, true, Options {})
+}
+
+test "resizing moves the border between two windows" {
+    let t = three(Options {})
+    t.resize(1, hypoland.geom.Point { x: 96.0, y: 50.0 }, Edges {}, screen(), Options {})
+    let .Some(a) = t.rect_of(1) else { return }
+    let .Some(b) = t.rect_of(2) else { return }
+    assert a.w > 1055.9 && a.w < 1056.1
+    assert a.h == 1080.0
+    assert a.w + b.w == 1920.0
+}

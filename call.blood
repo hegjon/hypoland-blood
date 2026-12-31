@@ -1,0 +1,179 @@
+/// Calls as in Hypoland's config and hyprctl: `hl.dsp.window.move({ workspace = 2, follow = false })`.
+/// Hypoland runs them as Lua. There is no Lua here, so this reads calls with literal arguments only.
+namespace hypoland.call
+
+@derive(Show)
+pub struct CallError { pub message: str }
+
+pub struct Call {
+    pub name: str
+    /// The arguments that are not tables, and the tables' fields. Numbers and booleans are as
+    /// written, and a field of a table in a table is `outer.inner`.
+    pub args: Vec<str>
+    pub fields: Vec<Field>
+}
+
+pub struct Field {
+    pub key: str
+    pub value: str
+}
+
+pub fn Call.get(c: Call, key: str) -> Option<str> {
+    for f in c.fields {
+        if f.key == key { return .Some(f.value.clone()) }
+    }
+    .None
+}
+
+pub fn Call.arg(c: Call, i: u64) -> str { if i < c.args.len() { c.args[i].clone() } else { "" } }
+
+/// One call and nothing else.
+pub fn parse(s: str) -> Call fails { CallError } {
+    let at = 0u64
+    let c = next(s, mut at)?
+    space(s, mut at)
+    if at != s.len() { fail unexpected(s, at) }
+    c
+}
+
+/// A file of calls.
+pub fn parse_all(s: str) -> Vec<Call> fails { CallError } {
+    let at = 0u64
+    let all: Vec<Call> = []
+    space(s, mut at)
+    while at < s.len() {
+        all.push(next(s, mut at)?)
+        let _ = eat(s, mut at, ";")
+        space(s, mut at)
+    }
+    all
+}
+
+priv fn next(s: str, mut at: u64) -> Call fails { CallError } {
+    let name = word(s, mut at)
+    if name.is_empty() { fail CallError { message: "expected a dispatcher" } }
+    let c = Call { name: name, args: [], fields: [] }
+    expect(s, mut at, "(")?
+    while !eat(s, mut at, ")") {
+        if eat(s, mut at, "{") {
+            table(s, mut at, "", mut c.fields, 0)?
+        } else {
+            c.args.push(value(s, mut at)?)
+        }
+        if !eat(s, mut at, ",") {
+            expect(s, mut at, ")")?
+            break
+        }
+    }
+    c
+}
+
+/// The rest of a table whose brace is read.
+priv fn table(s: str, mut at: u64, prefix: str, mut fields: Vec<Field>, depth: u64) fails { CallError } {
+    if depth > 16 { fail CallError { message: "too many tables in tables" } }
+    while !eat(s, mut at, "}") {
+        let key = word(s, mut at)
+        if key.is_empty() { fail unexpected(s, at) }
+        expect(s, mut at, "=")?
+        if eat(s, mut at, "{") {
+            table(s, mut at, "$prefix$key.", mut fields, depth + 1)?
+        } else {
+            let v = value(s, mut at)?
+            fields.push(Field { key: "$prefix$key", value: v })
+        }
+        if !eat(s, mut at, ",") && !eat(s, mut at, ";") {
+            expect(s, mut at, "}")?
+            return
+        }
+    }
+}
+
+priv fn unexpected(s: str, at: u64) -> CallError {
+    CallError { message: if at < s.len() { "unexpected symbol at position ${at + 1}" } else { "unexpected end" } }
+}
+
+/// Skips blanks and comments.
+priv fn space(s: str, mut at: u64) {
+    while at < s.len() {
+        let c = s.byte(at)
+        if c == '-' && at + 1 < s.len() && s.byte(at + 1) == '-' {
+            while at < s.len() && s.byte(at) != '\n' { at += 1 }
+        } else if c == ' ' || c == '\n' || c == '\t' || c == '\r' {
+            at += 1
+        } else {
+            return
+        }
+    }
+}
+
+priv fn eat(s: str, mut at: u64, what: str) -> bool {
+    space(s, mut at)
+    if at < s.len() && s.byte(at) == what.byte(0) {
+        at += 1
+        return true
+    }
+    false
+}
+
+priv fn expect(s: str, mut at: u64, what: str) fails { CallError } {
+    if !eat(s, mut at, what) { fail unexpected(s, at) }
+}
+
+priv fn in_word(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-' || c == '+'
+}
+
+/// A name, number or boolean.
+priv fn word(s: str, mut at: u64) -> str {
+    space(s, mut at)
+    let from = at
+    while at < s.len() && in_word(s.byte(at)) { at += 1 }
+    "${s[from..at]}"
+}
+
+priv fn value(s: str, mut at: u64) -> str fails { CallError } {
+    space(s, mut at)
+    if at >= s.len() { fail unexpected(s, at) }
+    let quote = s.byte(at)
+    if quote != '"' && quote != '\'' {
+        let w = word(s, mut at)
+        if w.is_empty() { fail unexpected(s, at) }
+        return w
+    }
+    at += 1
+    let out: Vec<u8> = []
+    while at < s.len() && s.byte(at) != quote {
+        if s.byte(at) == '\\' && at + 1 < s.len() { at += 1 }
+        out.push(s.byte(at))
+        at += 1
+    }
+    if at >= s.len() { fail unexpected(s, at) }
+    at += 1
+    std.text.from_utf8_lossy(out)
+}
+
+test "calls with a table, strings and nothing" {
+    let c = parse("hl.dsp.window.move({ workspace = 2, follow = false })")?
+    assert c.name == "hl.dsp.window.move"
+    assert c.get("workspace") == .Some("2")
+    assert c.get("follow") == .Some("false")
+    assert c.get("direction") == .None
+    let e = parse("hl.dsp.exec_cmd('foot -e \\'top\\'')")?
+    assert e.arg(0) == "foot -e 'top'"
+    assert parse(" hl.dsp.exit() ")?.args.is_empty()
+}
+
+test "a config file" {
+    let all = parse_all("-- gaps\nhl.config({\n  general = { gaps_in = 3, col = { active_border = \"rgb(ff0000)\" } }, -- in\n  a = -1,\n})\nhl.dsp.exit()\n")?
+    assert all.len() == 2
+    assert all[0].get("general.gaps_in") == .Some("3")
+    assert all[0].get("general.col.active_border") == .Some("rgb(ff0000)")
+    assert all[0].get("a") == .Some("-1")
+    assert parse_all("  -- nothing\n")?.is_empty()
+}
+
+test "what is not a call is refused" {
+    for bad in ["", "workspace 2", "f(", "f({a})", "f(\"x)", "f() g()", "f({a = })"] {
+        assert (try parse(bad)) is .Err(_)
+    }
+}

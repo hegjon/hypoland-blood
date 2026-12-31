@@ -1,0 +1,449 @@
+/// Dwindle tiling: a binary tree in which every new window splits an existing one.
+/// Port of `src/layout/algorithm/tiled/dwindle/DwindleAlgorithm.cpp`.
+///
+/// The C++ nodes point at each other with shared and weak pointers. Here they are slots in one
+/// `Vec`, and `order` keeps the C++ list order, which decides ties and what "first" means.
+namespace hypoland.dwindle
+
+@derive(Copy, Eq, Show)
+pub enum Dir { Up, Right, Down, Left }
+
+/// The `dwindle:*` options.
+@derive(Copy)
+pub struct Options {
+    pub preserve_split: bool = false
+    pub smart_split: bool = false
+    pub smart_resizing: bool = true
+    pub precise_mouse_move: bool = false
+    pub permanent_direction_override: bool = false
+    pub split_bias: bool = false
+    pub force_split: i64 = 0
+    pub split_width_multiplier: f32 = 1.0
+    pub default_split_ratio: f32 = 1.0
+}
+
+/// Which node a new window splits. The caller knows the focus and the pointer, the tree does not.
+@derive(Copy, Eq, Show)
+pub enum On { Nothing, First, Window { id: u64 } }
+
+@derive(Copy)
+pub struct New {
+    pub window: u64
+    pub on: On = On.Nothing
+    pub mouse: hypoland.geom.Point
+    pub screen: hypoland.geom.Point
+    pub max: Option<hypoland.geom.Point> = Option.None
+    /// The window is being dropped at a point: that point picks the side, whatever `force_split` says.
+    pub dropped: bool = false
+}
+
+@derive(Copy)
+pub struct Edges {
+    pub left: bool = false
+    pub right: bool = false
+    pub top: bool = false
+    pub bottom: bool = false
+}
+
+@derive(Copy)
+pub struct Node {
+    /// 0 for a split.
+    pub window: u64
+    pub parent: Option<u64>
+    pub first: u64
+    pub second: u64
+    pub rect: hypoland.geom.Rect
+    pub split_top: bool
+    pub ratio: f32
+}
+
+pub struct Tree {
+    pub nodes: Vec<Node>
+    pub order: Vec<u64>
+    pub free: Vec<u64>
+    pub preselect: Option<Dir>
+}
+
+pub fn Tree.new() -> Tree {
+    Tree { nodes: [], order: [], free: [], preselect: .None }
+}
+
+pub fn Tree.node_of(t: Tree, window: u64) -> Option<u64> {
+    for i in t.order {
+        if t.nodes[i].window == window { return .Some(i) }
+    }
+    .None
+}
+
+/// Where a window is laid out, in whole pixels.
+pub fn Tree.rect_of(t: Tree, window: u64) -> Option<hypoland.geom.Rect> {
+    let .Some(i) = t.node_of(window) else { return .None }
+    .Some(t.nodes[i].rect.rounded())
+}
+
+/// The window nearest to a point.
+pub fn Tree.closest(t: Tree, p: hypoland.geom.Point, skip: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let nearest = 0.0
+    for i in t.order {
+        let n = t.nodes[i]
+        if n.window == 0 || n.window == skip { continue }
+        let d = n.rect.distance_sq(p)
+        if best.is_none() || d < nearest {
+            best = .Some(n.window)
+            nearest = d
+        }
+    }
+    best
+}
+
+/// The window at a point.
+pub fn Tree.at(t: Tree, p: hypoland.geom.Point) -> Option<u64> {
+    for i in t.order {
+        let r = t.nodes[i].rect.rounded()
+        if t.nodes[i].window != 0 && p.x >= r.x && p.y >= r.y && p.x < r.x + r.w && p.y < r.y + r.h {
+            return .Some(t.nodes[i].window)
+        }
+    }
+    .None
+}
+
+/// Adds a window. False when the space is larger than the window's maximum size: it has to float.
+pub fn Tree.add(mut t: Tree, n: New, area: hypoland.geom.Rect, o: Options) -> bool {
+    let at: Option<u64> = match n.on {
+        .Nothing => .None
+        .First => if t.order.is_empty() { .None } else { .Some(t.order[0]) }
+        .Window { id } => t.node_of(id)
+    }
+    if n.max is .Some(max) {
+        let room = if at is .Some(i) {
+            hypoland.geom.Point { x: t.nodes[i].rect.w, y: t.nodes[i].rect.h }
+        } else {
+            n.screen
+        }
+        if max.x < room.x || max.y < room.y { return false }
+    }
+    if at.is_none() { at = t.any_leaf() }
+
+    let leaf = t.alloc(Node {
+        window: n.window, parent: .None, first: 0, second: 0, rect: area, split_top: false, ratio: 1.0
+    })
+    let .Some(old) = at else { return true }
+
+    let box = t.nodes[old].rect
+    let mult = o.split_width_multiplier.to_f64()
+    let side_by_side = box.w > box.h * mult
+    let split_top = !side_by_side
+    let new_first = false
+    let forced: Option<bool> = .None
+
+    if t.preselect is .Some(dir) {
+        forced = .Some(dir is .Up | .Down)
+        new_first = dir is .Up | .Left
+        if !o.permanent_direction_override { t.preselect = .None }
+    } else if o.smart_split || (o.precise_mouse_move && n.dropped) {
+        let mid = box.middle()
+        let dx = n.mouse.x - mid.x
+        let dy = n.mouse.y - mid.y
+        let slope = dy / dx
+        if (if slope < 0.0 { 0.0 - slope } else { slope }) < box.h / box.w {
+            split_top = false
+            new_first = !(dx > 0.0)
+        } else {
+            split_top = true
+            new_first = !(dy > 0.0)
+        }
+    } else if o.force_split == 0 || n.dropped {
+        let mid = box.middle()
+        new_first = if side_by_side { n.mouse.x < mid.x } else { n.mouse.y < mid.y }
+    } else {
+        new_first = o.force_split == 1
+    }
+
+    let ratio = std.num.clamp(o.default_split_ratio, 0.1, 1.9)
+    if o.split_bias && new_first { ratio = 2.0 - ratio }
+
+    let above = t.nodes[old].parent
+    let split = t.alloc(Node {
+        window: 0
+        parent: above
+        first: if new_first { leaf } else { old }
+        second: if new_first { old } else { leaf }
+        rect: box
+        split_top: split_top
+        ratio: ratio
+    })
+    if above is .Some(p) { t.replace_child(p, old, split) }
+    t.nodes[old].parent = .Some(split)
+    t.nodes[leaf].parent = .Some(split)
+
+    t.recalc(split, o, forced)
+    t.arrange(area, o)
+    true
+}
+
+/// Removes a window; its sibling takes over the space of both.
+pub fn Tree.remove(mut t: Tree, window: u64, area: hypoland.geom.Rect, o: Options) -> bool {
+    let .Some(i) = t.node_of(window) else { return false }
+    let .Some(p) = t.nodes[i].parent else {
+        t.release(i)
+        return true
+    }
+    let sibling = t.sibling(p, i)
+    let above = t.nodes[p].parent
+    t.nodes[sibling].parent = above
+    if above is .Some(g) { t.replace_child(g, p, sibling) }
+    t.release(p)
+    t.release(i)
+    t.arrange(area, o)
+    true
+}
+
+/// Lays the whole tree out in the work area.
+pub fn Tree.arrange(mut t: Tree, area: hypoland.geom.Rect, o: Options) {
+    let .Some(root) = t.root() else { return }
+    t.nodes[root].rect = area
+    t.recalc(root, o, .None)
+}
+
+pub fn Tree.swap_windows(mut t: Tree, a: u64, b: u64) {
+    let i = t.node_of(a)
+    let j = t.node_of(b)
+    if i is .Some(x) { t.nodes[x].window = b }
+    if j is .Some(y) { t.nodes[y].window = a }
+}
+
+/// Whether a window's other half in a direction is a single window.
+pub fn Tree.faces_sibling(t: Tree, window: u64, dir: Dir) -> bool {
+    let .Some(i) = t.node_of(window) else { return false }
+    let .Some(p) = t.nodes[i].parent else { return false }
+    let is_first = t.nodes[p].first == i
+    if t.nodes[t.sibling(p, i)].window == 0 { return false }
+    match dir {
+        .Up => t.nodes[p].split_top && !is_first
+        .Down => t.nodes[p].split_top && is_first
+        .Left => !t.nodes[p].split_top && !is_first
+        .Right => !t.nodes[p].split_top && is_first
+    }
+}
+
+pub fn Tree.toggle_split(mut t: Tree, window: u64, o: Options) -> bool {
+    let .Some(p) = t.parent_of(window) else { return false }
+    t.nodes[p].split_top = !t.nodes[p].split_top
+    t.recalc(p, o, .None)
+    true
+}
+
+pub fn Tree.swap_split(mut t: Tree, window: u64, o: Options) -> bool {
+    let .Some(p) = t.parent_of(window) else { return false }
+    t.swap_children(p)
+    t.recalc(p, o, .None)
+    true
+}
+
+/// Turns the split around a window by a multiple of 90 degrees.
+pub fn Tree.rotate_split(mut t: Tree, window: u64, angle: i64, o: Options) -> bool {
+    let .Some(p) = t.parent_of(window) else { return false }
+    let quarter = ((angle / 90) % 4 + 4) % 4
+    let top = t.nodes[p].split_top
+    if quarter == 2 || (quarter == 1 && top) || (quarter == 3 && !top) { t.swap_children(p) }
+    if quarter == 1 || quarter == 3 { t.nodes[p].split_top = !top }
+    t.recalc(p, o, .None)
+    true
+}
+
+/// Sets the ratio of the split around a window, or adds to it.
+pub fn Tree.split_ratio(mut t: Tree, window: u64, value: f32, exact: bool, o: Options) -> bool {
+    let .Some(p) = t.parent_of(window) else { return false }
+    t.nodes[p].ratio = std.num.clamp(if exact { value } else { t.nodes[p].ratio + value }, 0.1, 1.9)
+    t.recalc(p, o, .None)
+    true
+}
+
+/// Swaps a window with the other half of the screen. `stable` keeps it on its side.
+pub fn Tree.move_to_root(mut t: Tree, window: u64, stable: bool, o: Options) -> bool {
+    let .Some(x) = t.node_of(window) else { return false }
+    let .Some(p) = t.nodes[x].parent else { return false }
+    if t.nodes[p].parent.is_none() { return false }
+
+    let ancestor = x
+    let root = p
+    while t.nodes[root].parent is .Some(up) {
+        ancestor = root
+        root = up
+    }
+    let other = t.sibling(root, ancestor)
+    t.replace_child(p, x, other)
+    t.replace_child(root, other, x)
+    t.nodes[x].parent = .Some(root)
+    t.nodes[other].parent = .Some(p)
+    if stable { t.swap_children(root) }
+    t.recalc(root, o, .None)
+    true
+}
+
+/// Moves the borders of a window. `edges` are those being dragged, none for a keyboard resize.
+pub fn Tree.resize(mut t: Tree, window: u64, delta: hypoland.geom.Point, edges: Edges, area: hypoland.geom.Rect, o: Options) {
+    let .Some(i) = t.node_of(window) else { return }
+    let box = t.nodes[i].rect
+    let at_left = hypoland.geom.sticks(box.x, area.x)
+    let at_right = hypoland.geom.sticks(box.x + box.w, area.x + area.w)
+    let at_top = hypoland.geom.sticks(box.y, area.y)
+    let at_bottom = hypoland.geom.sticks(box.y + box.h, area.y + area.h)
+    let dx = if at_left && at_right { 0.0 } else { delta.x }
+    let dy = if at_top && at_bottom { 0.0 } else { delta.y }
+
+    if !o.smart_resizing {
+        t.resize_plain(i, dx, dy, o)
+        return
+    }
+
+    let none = !(edges.left || edges.right || edges.top || edges.bottom)
+    let left = edges.left || at_right
+    let top = edges.top || at_bottom
+    let right = edges.right || at_left
+    let bottom = edges.bottom || at_top
+
+    let v_outer: Option<u64> = .None
+    let v_inner: Option<u64> = .None
+    let h_outer: Option<u64> = .None
+    let h_inner: Option<u64> = .None
+    let cur = i
+    while t.nodes[cur].parent is .Some(p) {
+        let up = t.nodes[p]
+        let is_first = up.first == cur
+        if v_outer.is_none() && up.split_top && (none || (top && !is_first) || (bottom && is_first)) {
+            v_outer = .Some(cur)
+        } else if v_outer.is_none() && v_inner.is_none() && up.split_top {
+            v_inner = .Some(cur)
+        } else if h_outer.is_none() && !up.split_top && (none || (left && !is_first) || (right && is_first)) {
+            h_outer = .Some(cur)
+        } else if h_outer.is_none() && h_inner.is_none() && !up.split_top {
+            h_inner = .Some(cur)
+        }
+        if v_outer.is_some() && h_outer.is_some() { break }
+        cur = p
+    }
+    if h_outer is .Some(outer) { t.resize_axis(outer, h_inner, dx, false, o) }
+    if v_outer is .Some(outer) { t.resize_axis(outer, v_inner, dy, true, o) }
+}
+
+/// Moves the outer split, then gives the inner one a ratio that keeps the window's other border still.
+priv fn Tree.resize_axis(mut t: Tree, outer: u64, inner: Option<u64>, d: f64, vertical: bool, o: Options) {
+    let .Some(p) = t.nodes[outer].parent else { return }
+    t.nodes[p].ratio = ratio_of(t.nodes[p].ratio.to_f64() + d * 2.0 / extent(t.nodes[p].rect, vertical))
+    let .Some(n) = inner else {
+        t.recalc(p, o, .None)
+        return
+    }
+    let before = extent(t.nodes[n].rect, vertical)
+    t.recalc(p, o, .None)
+    let .Some(q) = t.nodes[n].parent else { return }
+    let whole = extent(t.nodes[q].rect, vertical)
+    t.nodes[q].ratio = if t.nodes[q].first == n {
+        ratio_of((before - d) / whole * 2.0)
+    } else {
+        ratio_of(2.0 - (before + d) / whole * 2.0)
+    }
+    t.recalc(q, o, .None)
+}
+
+/// `smart_resizing = false`: the nearest split of each direction moves.
+priv fn Tree.resize_plain(mut t: Tree, i: u64, dx: f64, dy: f64, o: Options) {
+    let .Some(p) = t.nodes[i].parent else { return }
+    let top = t.nodes[p].split_top
+    let other = t.nodes[p].parent
+    while other is .Some(q) {
+        if t.nodes[q].split_top != top { break }
+        other = t.nodes[q].parent
+    }
+    t.shift(p, if top { dy } else { dx }, top)
+    if other is .Some(q) { t.shift(q, if top { dx } else { dy }, !top) }
+    t.recalc(p, o, .None)
+    if other is .Some(q) { t.recalc(q, o, .None) }
+}
+
+priv fn Tree.shift(mut t: Tree, split: u64, d: f64, vertical: bool) {
+    let n = t.nodes[split]
+    t.nodes[split].ratio = ratio_of(n.ratio.to_f64() + d * (2.0 / extent(n.rect, vertical)))
+}
+
+/// Gives both halves of a split their rectangles, down to the windows. `forced` overrides the
+/// direction of this split only: true for top and bottom.
+priv fn Tree.recalc(mut t: Tree, i: u64, o: Options, forced: Option<bool>) {
+    let n = t.nodes[i]
+    if n.window != 0 { return }
+    let b = n.rect
+    let top = n.split_top
+    if !o.preserve_split && !o.smart_split && !o.precise_mouse_move {
+        top = b.h * o.split_width_multiplier.to_f64() > b.w
+    }
+    if forced is .Some(f) { top = f }
+    t.nodes[i].split_top = top
+
+    // the C++ keeps the first half's size in a float
+    if top {
+        let size = (b.h / 2.0 * n.ratio.to_f64()).to_f32().to_f64()
+        t.nodes[n.first].rect = hypoland.geom.rect(b.x, b.y, b.w, size)
+        t.nodes[n.second].rect = hypoland.geom.rect(b.x, b.y + size, b.w, b.h - size)
+    } else {
+        let size = (b.w / 2.0 * n.ratio.to_f64()).to_f32().to_f64()
+        t.nodes[n.first].rect = hypoland.geom.rect(b.x, b.y, size, b.h)
+        t.nodes[n.second].rect = hypoland.geom.rect(b.x + size, b.y, b.w - size, b.h)
+    }
+    t.recalc(n.first, o, .None)
+    t.recalc(n.second, o, .None)
+}
+
+priv fn Tree.root(t: Tree) -> Option<u64> {
+    for i in t.order {
+        if t.nodes[i].parent.is_none() { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Tree.any_leaf(t: Tree) -> Option<u64> {
+    for i in t.order {
+        if t.nodes[i].window != 0 { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Tree.parent_of(t: Tree, window: u64) -> Option<u64> {
+    let .Some(i) = t.node_of(window) else { return .None }
+    t.nodes[i].parent
+}
+
+priv fn Tree.sibling(t: Tree, parent: u64, child: u64) -> u64 {
+    if t.nodes[parent].first == child { t.nodes[parent].second } else { t.nodes[parent].first }
+}
+
+priv fn Tree.replace_child(mut t: Tree, parent: u64, old: u64, new: u64) {
+    if t.nodes[parent].first == old { t.nodes[parent].first = new } else { t.nodes[parent].second = new }
+}
+
+priv fn Tree.swap_children(mut t: Tree, i: u64) {
+    let first = t.nodes[i].first
+    t.nodes[i].first = t.nodes[i].second
+    t.nodes[i].second = first
+}
+
+priv fn Tree.alloc(mut t: Tree, n: Node) -> u64 {
+    let slot = t.free.pop() ?? t.nodes.len()
+    if slot == t.nodes.len() { t.nodes.push(n) } else { t.nodes[slot] = n }
+    t.order.push(slot)
+    slot
+}
+
+priv fn Tree.release(mut t: Tree, slot: u64) {
+    let kept: Vec<u64> = []
+    for i in t.order {
+        if i != slot { kept.push(i) }
+    }
+    t.order = kept
+    t.free.push(slot)
+}
+
+priv fn ratio_of(x: f64) -> f32 { std.num.clamp(x, 0.1, 1.9).to_f32() }
+
+priv fn extent(r: hypoland.geom.Rect, vertical: bool) -> f64 { if vertical { r.h } else { r.w } }

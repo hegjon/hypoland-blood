@@ -1,0 +1,54 @@
+namespace hypoland.wire
+
+test "a message survives the round trip" {
+    let out: Vec<u8> = []
+    let at = begin(mut out, 7)
+    out.push_u32_le(42)
+    put_i32(mut out, -5)
+    put_fixed(mut out, -1.5)
+    put_str(mut out, "foot")
+    put_array(mut out, [1, 2, 3])
+    finish(mut out, at, 3)
+
+    assert next(out)? == .Some(Header { object: 7, opcode: 3, size: out.len() })
+    let r = std.bytes.Reader.new(out[HEADER..])
+    assert get_u32(mut r)? == 42
+    assert get_i32(mut r)? == -5
+    assert get_fixed(mut r)? == -1.5
+    assert get_str(mut r)? == .Some("foot")
+    assert get_array(mut r)? == [1, 2, 3]
+    assert r.remaining() == 0
+}
+
+test "the bytes are those of libwayland" {
+    // wl_registry.global(1, "wl_shm", 2) from object 2
+    let out: Vec<u8> = []
+    let at = begin(mut out, 2)
+    out.push_u32_le(1)
+    put_str(mut out, "wl_shm")
+    out.push_u32_le(2)
+    finish(mut out, at, 0)
+    let want: Vec<u8> = [
+        2, 0, 0, 0, 0, 0, 28, 0, 1, 0, 0, 0, 7, 0, 0, 0, 0x77, 0x6c, 0x5f, 0x73, 0x68, 0x6d, 0, 0, 2, 0, 0, 0
+    ]
+    assert out == want
+}
+
+test "a partial message waits for the rest" {
+    let out: Vec<u8> = []
+    let at = begin(mut out, 1)
+    out.push_u32_le(9)
+    finish(mut out, at, 1)
+    for n in 0..out.len() { assert next(out[0..n])? == .None }
+}
+
+test "a client cannot make the reader run past a message" {
+    let short: Vec<u8> = [1, 0, 0, 0, 0, 0, 4, 0]
+    assert (try next(short)) == .Err(.BadSize)
+    let long: Vec<u8> = [0xff, 0xff, 0xff, 0xff, 1, 2, 3, 4]
+    let r = std.bytes.Reader.new(long)
+    assert (try get_str(mut r)) == .Err(.Truncated)
+    let open: Vec<u8> = [4, 0, 0, 0, 1, 2, 3, 4]
+    let q = std.bytes.Reader.new(open)
+    assert (try get_str(mut q)) == .Err(.BadString)
+}

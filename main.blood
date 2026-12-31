@@ -1,0 +1,293 @@
+/// The command line, the sockets and the event loop.
+namespace hypoland
+
+const USAGE: str = "usage: hypoland [--size WIDTHxHEIGHT] [--config FILE] [--exec COMMAND]"
+const WAYLAND: u64 = 0
+const IPC: u64 = 1
+const SIGNALS: u64 = 2
+/// Tokens from here on are clients.
+const CLIENTS: u64 = 16
+const FRAME_NS: u64 = 16666667
+/// A client that lets this much pile up is not reading.
+const OUT_LIMIT: u64 = 4194304
+
+@derive(Show)
+priv struct Fatal { message: str }
+
+priv struct Options {
+    w: i64 = 1920
+    h: i64 = 1080
+    config: str = ""
+    exec: str = ""
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Process } {
+    provide { Sys } {
+        try {
+            run(options(std.os.args())?)?
+            0
+        } catch {
+            Fatal { message } => {
+                std.sys.Stdio.eprintln("hypoland: $message")
+                1
+            }
+        }
+    }
+}
+
+priv fn options(args: Vec<str>) -> Options fails { Fatal } {
+    let o = Options {}
+    let i = 0u64
+    while i < args.len() {
+        if i + 1 >= args.len() { fail Fatal { message: USAGE } }
+        match args[i] {
+            "--exec" => o.exec = args[i + 1].clone()
+            "--config" => o.config = args[i + 1].clone()
+            "--size" => {
+                let parts = std.text.split(args[i + 1], "x")
+                if parts.len() != 2 { fail Fatal { message: USAGE } }
+                o.w = std.text.parse_i64(parts[0]) catch { _ => fail Fatal { message: USAGE } }
+                o.h = std.text.parse_i64(parts[1]) catch { _ => fail Fatal { message: USAGE } }
+                if o.w < 64 || o.h < 64 || o.w > 16384 || o.h > 16384 { fail Fatal { message: "sizes go from 64 to 16384" } }
+            }
+            _ => fail Fatal { message: USAGE }
+        }
+        i += 2
+    }
+    o
+}
+
+priv fn listen(path: str) -> i32 needs { Sys } fails { std.os.Errno, Fatal } {
+    provide { std.mem.Arena } {
+        let p = std.ffi.CStr.from_str(path) catch { _ => fail Fatal { message: "the path has a NUL" } }
+        Sys.listen(p)?
+    }
+}
+
+priv fn unlisten(path: str) needs { Sys } {
+    provide { std.mem.Arena } {
+        let p = std.ffi.CStr.from_str(path) catch { _ => return }
+        Sys.unlisten(p)
+    }
+}
+
+priv fn setenv(name: str, value: str) needs { Sys } fails { Fatal } {
+    provide { std.mem.Arena } {
+        try {
+            let _ = Sys.setenv(std.ffi.CStr.from_str(name)?, std.ffi.CStr.from_str(value)?)?
+        } catch { _ => fail Fatal { message: "cannot set $name" } }
+    }
+}
+
+priv fn spawn(command: str) needs { Sys } fails { Fatal } {
+    provide { std.mem.Arena } {
+        try {
+            let _ = Sys.spawn(std.ffi.CStr.from_str(command)?)?
+        } catch { _ => fail Fatal { message: "cannot run $command" } }
+    }
+}
+
+priv fn run(o: Options) needs { Sys, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Process }
+    fails { Fatal } {
+    let .Some(runtime) = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") else {
+        fail Fatal { message: "XDG_RUNTIME_DIR is not set" }
+    }
+
+    let config = hypoland.server.Config {}
+    if !o.config.is_empty() {
+        let text = std.sys.Fs.read_text(o.config) catch { _ => fail Fatal { message: "cannot read ${o.config}" } }
+        for e in hypoland.config.apply(mut config, text) { std.sys.Stdio.eprintln("${o.config}: $e") }
+    }
+
+    let display = ""
+    let wayland = -1i32
+    for n in 1..33 {
+        wayland = listen("$runtime/wayland-$n") catch {
+            std.os.Errno { code } => if code == std.os.EADDRINUSE { continue } else {
+                fail Fatal { message: "cannot listen in $runtime (errno $code)" }
+            }
+            Fatal { message } => fail Fatal { message: message }
+        }
+        display = "wayland-$n"
+        break
+    }
+    if wayland < 0 { fail Fatal { message: "wayland-1 to wayland-32 are all in use" } }
+    defer unlisten("$runtime/$display")
+
+    let pid = std.sys.Process.pid()
+    let instance = "blood_${std.sys.Clock.wall().ns / 1000000000}_$pid"
+    let dir = "$runtime/hypr/$instance"
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write("$dir/hyprland.lock", std.text.into_bytes("$pid\n$display\n").into_vec())?
+    } catch { _ => fail Fatal { message: "cannot create $dir" } }
+    defer remove_tree(dir)
+    let ipc = listen("$dir/.socket.sock") catch { _ => fail Fatal { message: "cannot listen in $dir" } }
+    let signals = Sys.signals() catch { _ => fail Fatal { message: "cannot catch signals" } }
+
+    setenv("WAYLAND_DISPLAY", display)?
+    setenv("HYPRLAND_INSTANCE_SIGNATURE", instance)?
+    setenv("XDG_CURRENT_DESKTOP", "Hyprland")?
+    std.sys.Stdio.eprintln("WAYLAND_DISPLAY=$display HYPRLAND_INSTANCE_SIGNATURE=$instance")
+    if !o.exec.is_empty() { spawn(o.exec)? }
+
+    let s = hypoland.server.Server.new(o.w, o.h, config)
+    serve(mut s, wayland, ipc, signals) catch { _ => fail Fatal { message: "the event loop failed" } }
+    for c in 0..s.clients.len() { drop_client(mut s, c) }
+}
+
+priv fn remove_tree(dir: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(dir) catch { _ => {} }
+}
+
+priv fn readable() -> std.sys.Interest { std.sys.Interest.of(.Readable) }
+
+priv fn serve(mut s: hypoland.server.Server, wayland: i32, ipc: i32, signals: i32)
+    needs { Sys, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    std.sys.Poll.register(mut p, wayland, std.sys.Token { raw: WAYLAND }, readable())?
+    std.sys.Poll.register(mut p, ipc, std.sys.Token { raw: IPC }, readable())?
+    std.sys.Poll.register(mut p, signals, std.sys.Token { raw: SIGNALS }, readable())?
+    let events: Vec<std.sys.PollEvent> = []
+    let buf: Vec<u8> = Vec.filled(65536, 0u8)
+    let start = std.sys.Clock.now()
+    let next_frame = start
+
+    while !s.quit {
+        let timeout: Option<u64> = .None
+        if s.wants_frame() {
+            let now = std.sys.Clock.now()
+            timeout = .Some(if next_frame > now { next_frame - now } else { 0 })
+        }
+        let _ = std.sys.Poll.wait(mut p, mut events, timeout)?
+        let ms = ((std.sys.Clock.now() - start) / 1000000 & 0xffffffff).to_u32()
+
+        // new clients last: they may get the slot, and so the token, of one that these events close
+        let accept_wayland = false
+        let accept_ipc = false
+        for e in events {
+            match e.token.raw {
+                WAYLAND => accept_wayland = true
+                IPC => accept_ipc = true
+                SIGNALS => s.quit = true
+                token => {
+                    let c = token - CLIENTS
+                    if e.writable { s.clients[c].blocked = false }
+                    if e.readable || e.hangup || e.error { read_client(mut s, c, mut buf, ms) }
+                }
+            }
+        }
+
+        let now = std.sys.Clock.now()
+        if s.wants_frame() && now >= next_frame {
+            s.send_frames(ms)
+            next_frame = now + FRAME_NS
+        }
+        for c in 0..s.clients.len() {
+            if !s.clients[c].alive { continue }
+            let was = s.clients[c].blocked
+            if !was { flush(mut s, c) }
+            if s.clients[c].closing && !s.clients[c].blocked {
+                // closing a descriptor takes it out of the poller, unless a child still has it
+                std.sys.Poll.deregister(mut p, s.clients[c].fd)?
+                drop_client(mut s, c)
+            } else {
+                let want = if s.clients[c].blocked { readable().with(.Writable) } else { readable() }
+                std.sys.Poll.modify(mut p, s.clients[c].fd, std.sys.Token { raw: CLIENTS + c }, want)?
+            }
+        }
+        if accept_wayland { accept(mut s, mut p, wayland, false)? }
+        if accept_ipc { accept(mut s, mut p, ipc, true)? }
+    }
+    std.sys.Poll.close(mut p)?
+}
+
+priv fn accept(mut s: hypoland.server.Server, mut p: std.sys.Poller, listener: i32, ipc: bool)
+    needs { Sys, std.sys.Poll } fails { std.sys.IoError } {
+    let fd = Sys.accept(listener) catch { _ => return }
+    let c = s.connect(fd, Sys.peer_pid(fd), ipc)
+    std.sys.Poll.register(mut p, fd, std.sys.Token { raw: CLIENTS + c }, readable())?
+}
+
+priv fn drop_client(mut s: hypoland.server.Server, c: u64) needs { Sys } {
+    if !s.clients[c].alive { return }
+    s.disconnect(c)
+    Sys.close(s.clients[c].fd)
+}
+
+/// Reads once and handles the whole messages; the poller comes back for the rest.
+priv fn read_client(mut s: hypoland.server.Server, c: u64, mut buf: Vec<u8>, ms: u32) needs { Sys } {
+    if !s.clients[c].alive || s.clients[c].closing { return }
+    let got: Vec<i32> = Vec.filled(28, 0i32)
+    let n_fds = 0u32
+    let n = Sys.recv(s.clients[c].fd, mut buf, mut got, mut n_fds) catch {
+        std.os.Errno { code } => {
+            if code != std.os.EAGAIN { hang_up(mut s, c) }
+            return
+        }
+    }
+    if n == 0 {
+        hang_up(mut s, c)
+        return
+    }
+    s.clients[c].input.push_bytes(buf[0..n.to_u64()])
+    for i in 0..n_fds.to_u64() { s.clients[c].fds.queue.push(got[i]) }
+
+    let input = std.mem.replace(mut s.clients[c].input, Vec.new<u8>())
+    if s.clients[c].ipc {
+        let reply = hypoland.ipc.answer(mut s, std.text.from_utf8_lossy(input))
+        s.clients[c].out.bytes.push_bytes(reply)
+        s.clients[c].closing = true
+        return
+    }
+    let fds = std.mem.replace(mut s.clients[c].fds, hypoland.wire.Fds { queue: [] })
+    let done = try s.receive(c, input, mut fds, ms)
+    s.clients[c].fds = fds
+    match done {
+        .Ok(used) => s.clients[c].input = input[used..].to_vec()
+        .Err(e) => {
+            hypoland.proto.WlDisplay.send_error(mut s.clients[c].out, 1, e.object, e.code, e.message)
+            s.clients[c].closing = true
+        }
+    }
+}
+
+/// The other side is gone, so there is nobody to send the rest to.
+priv fn hang_up(mut s: hypoland.server.Server, c: u64) {
+    s.clients[c].out.bytes.clear()
+    s.clients[c].blocked = false
+    s.clients[c].closing = true
+}
+
+priv fn flush(mut s: hypoland.server.Server, c: u64) needs { Sys } {
+    let sent = 0u64
+    let total = s.clients[c].out.bytes.len()
+    while sent < total {
+        let n = Sys.send(s.clients[c].fd, s.clients[c].out.bytes[sent..], s.clients[c].out.fds) catch {
+            std.os.Errno { code } => {
+                if code != std.os.EAGAIN || total - sent > OUT_LIMIT {
+                    hang_up(mut s, c)
+                    return
+                }
+                s.clients[c].blocked = true
+                break
+            }
+        }
+        for fd in s.clients[c].out.fds { Sys.close(fd) }
+        s.clients[c].out.fds.clear()
+        sent += n.to_u64()
+    }
+    if sent == total {
+        s.clients[c].out.bytes.clear()
+    } else if sent > 0 {
+        let rest = s.clients[c].out.bytes[sent..].to_vec()
+        s.clients[c].out.bytes = rest
+    }
+}
+
+test "the command line" {
+    let o = options(["--size", "800x600", "--exec", "foot"])?
+    assert o.w == 800 && o.h == 600 && o.exec == "foot"
+    let bad: Vec<Vec<str>> = [["--size"], ["--size", "800"], ["--size", "1x1"], ["foot", "x"]]
+    for args in bad { assert (try options(args)) is .Err(_) }
+}

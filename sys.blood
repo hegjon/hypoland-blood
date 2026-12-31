@@ -1,0 +1,18 @@
+/// What `c/` adds to std: sockets that carry descriptors, client memory, signals.
+/// Descriptors are plain numbers here, because clients send them as such.
+namespace hypoland
+
+pub extern service Sys {
+    fn listen(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "hl_listen"
+    fn unlisten(path: std.ffi.CStr) = "hl_unlisten"
+    fn accept(fd: i32) -> i32 fails { std.os.Errno } = "hl_accept"
+    fn peer_pid(fd: i32) -> i32 = "hl_peer_pid"
+    fn close(fd: i32) = "hl_close"
+    fn signals() -> i32 fails { std.os.Errno } = "hl_signals"
+    fn setenv(name: std.ffi.CStr, value: std.ffi.CStr) -> i32 fails { std.os.Errno } = "hl_setenv"
+    fn spawn(command: std.ffi.CStr) -> i32 fails { std.os.Errno } = "hl_spawn"
+    fn recv(fd: i32, mut buf: [u8], mut fds: [i32], mut n_fds: u32) -> i64 fails { std.os.Errno } = "hl_sock_recv"
+    fn send(fd: i32, buf: [u8], fds: [i32]) -> i64 fails { std.os.Errno } = "hl_sock_send"
+    fn shm_read(fd: i32, offset: i64, stride: i64, width: i64, mut px: [u32]) -> i32 fails { std.os.Errno } = "hl_shm_read"
+    fn shm_write(fd: i32, offset: i64, stride: i64, width: i64, px: [u32]) -> i32 fails { std.os.Errno } = "hl_shm_write"
+}

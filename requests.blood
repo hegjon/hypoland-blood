@@ -1,0 +1,866 @@
+/// What each request does. Follows `src/protocols/core`, `XDGShell`, `XDGOutput`, `XDGDecoration`
+/// and `Screencopy`.
+namespace hypoland.server
+
+@derive(Copy)
+pub struct Global {
+    pub kind: Kind
+    pub version: u32
+}
+
+/// A global's name is its place here plus one.
+pub fn globals() -> Vec<Global> {
+    [
+        Global { kind: Kind.Compositor, version: 6 }
+        Global { kind: Kind.Subcompositor, version: 1 }
+        Global { kind: Kind.Shm, version: 2 }
+        Global { kind: Kind.Output, version: 4 }
+        Global { kind: Kind.Seat, version: 9 }
+        Global { kind: Kind.WmBase, version: 7 }
+        Global { kind: Kind.XdgOutputManager, version: 3 }
+        Global { kind: Kind.DecorationManager, version: 2 }
+        Global { kind: Kind.ScreencopyManager, version: 3 }
+        Global { kind: Kind.DataDeviceManager, version: 3 }
+        Global { kind: Kind.Viewporter, version: 1 }
+    ]
+}
+
+pub fn interface_of(k: Kind) -> str {
+    match k {
+        .Compositor => hypoland.proto.WL_COMPOSITOR
+        .Subcompositor => hypoland.proto.WL_SUBCOMPOSITOR
+        .Shm => hypoland.proto.WL_SHM
+        .Output => hypoland.proto.WL_OUTPUT
+        .Seat => hypoland.proto.WL_SEAT
+        .WmBase => hypoland.proto.XDG_WM_BASE
+        .XdgOutputManager => hypoland.proto.ZXDG_OUTPUT_MANAGER_V1
+        .DecorationManager => hypoland.proto.ZXDG_DECORATION_MANAGER_V1
+        .ScreencopyManager => hypoland.proto.ZWLR_SCREENCOPY_MANAGER_V1
+        .DataDeviceManager => hypoland.proto.WL_DATA_DEVICE_MANAGER
+        .Viewporter => hypoland.proto.WP_VIEWPORTER
+        _ => ""
+    }
+}
+
+pub const OUTPUT_NAME: str = "HEADLESS-1"
+
+/// Handles every whole message in `data` and returns how many bytes that was.
+pub fn Server.receive(mut s: Server, c: u64, data: [u8], mut fds: hypoland.wire.Fds, ms: u32) -> u64
+    needs { hypoland.Sys } fails { ProtoError } {
+    let at = 0u64
+    while at < data.len() {
+        let id = 1u32
+        try {
+            let .Some(h) = hypoland.wire.next(data[at..])? else { return at }
+            id = h.object
+            s.dispatch(c, h, data[at + hypoland.wire.HEADER..at + h.size], mut fds, ms)?
+            at += h.size
+        } catch {
+            hypoland.wire.WireError.BadOpcode => fail ProtoError { object: id, code: 1, message: "no such request" }
+            hypoland.wire.WireError.Truncated | hypoland.wire.WireError.BadSize | hypoland.wire.WireError.BadString | hypoland.wire.WireError.NoFd =>
+                fail ProtoError { object: id, code: 1, message: "malformed request" }
+            _ => ?
+        }
+    }
+    at
+}
+
+priv fn Server.dispatch(mut s: Server, c: u64, h: hypoland.wire.Header, body: [u8], mut fds: hypoland.wire.Fds, ms: u32)
+    needs { hypoland.Sys } fails { ProtoError, hypoland.wire.WireError } {
+    let id = h.object
+    let op = h.opcode
+    let .Some(o) = s.object(c, id) else {
+        fail ProtoError { object: 1, code: 0, message: "invalid object $id" }
+    }
+    let r = std.bytes.Reader.new(body)
+    match o.kind {
+        .Display => s.on_display(c, hypoland.proto.WlDisplay.decode(op, mut r, mut fds)?, ms)?
+        .Registry => s.on_registry(c, hypoland.proto.WlRegistry.decode(op, mut r, mut fds)?)?
+        .Compositor => s.on_compositor(c, id, o.version, hypoland.proto.WlCompositor.decode(op, mut r, mut fds)?)?
+        .Subcompositor => s.on_subcompositor(c, id, hypoland.proto.WlSubcompositor.decode(op, mut r, mut fds)?)?
+        .Region => {
+            if hypoland.proto.WlRegion.decode(op, mut r, mut fds)? is .Destroy { s.forget(c, id) }
+        }
+        .Shm => s.on_shm(c, id, hypoland.proto.WlShm.decode(op, mut r, mut fds)?)?
+        .Pool { at } => s.on_pool(c, id, at, hypoland.proto.WlShmPool.decode(op, mut r, mut fds)?)?
+        .Buffer { at } => {
+            let _ = hypoland.proto.WlBuffer.decode(op, mut r, mut fds)?
+            s.destroy_buffer(at)
+            s.forget(c, id)
+        }
+        .Surface { at } => s.on_surface(c, id, at, hypoland.proto.WlSurface.decode(op, mut r, mut fds)?)?
+        .Subsurface { at } => s.on_subsurface(c, id, at, hypoland.proto.WlSubsurface.decode(op, mut r, mut fds)?)?
+        .Output => {
+            let _ = hypoland.proto.WlOutput.decode(op, mut r, mut fds)?
+            s.forget(c, id)
+        }
+        .Seat => match hypoland.proto.WlSeat.decode(op, mut r, mut fds)? {
+            .GetPointer { id_ } => s.add(c, id_, Kind.InputDevice, o.version)?
+            .GetKeyboard { id_ } => s.add(c, id_, Kind.InputDevice, o.version)?
+            .GetTouch { id_ } => s.add(c, id_, Kind.InputDevice, o.version)?
+            .Release => s.forget(c, id)
+        }
+        // set_cursor is the only request of an input device with arguments, and there is no cursor yet
+        .InputDevice => if body.is_empty() { s.forget(c, id) }
+        .DataDeviceManager => match hypoland.proto.WlDataDeviceManager.decode(op, mut r, mut fds)? {
+            .CreateDataSource { id_ } => s.add(c, id_, Kind.DataSource, o.version)?
+            .GetDataDevice { id_, .. } => s.add(c, id_, Kind.DataDevice, o.version)?
+            _ => s.forget(c, id)
+        }
+        // copying and dragging start with a serial from an input event, and there is no input yet
+        .DataDevice => if hypoland.proto.WlDataDevice.decode(op, mut r, mut fds)? is .Release { s.forget(c, id) }
+        .DataSource => if hypoland.proto.WlDataSource.decode(op, mut r, mut fds)? is .Destroy { s.forget(c, id) }
+        .Viewporter => match hypoland.proto.WpViewporter.decode(op, mut r, mut fds)? {
+            .Destroy => s.forget(c, id)
+            .GetViewport { id_, surface } => {
+                let at = s.surface_of(c, id, surface)?
+                if s.surfaces[at].viewport != 0 {
+                    fail ProtoError { object: id, code: hypoland.proto.WP_VIEWPORTER_ERROR_VIEWPORT_EXISTS, message: "the surface has a viewport" }
+                }
+                s.add(c, id_, Kind.Viewport { at: at }, o.version)?
+                s.surfaces[at].viewport = id_
+            }
+        }
+        .Viewport { at } => s.on_viewport(c, id, at, hypoland.proto.WpViewport.decode(op, mut r, mut fds)?)?
+        .WmBase => s.on_wm_base(c, id, o.version, hypoland.proto.XdgWmBase.decode(op, mut r, mut fds)?)?
+        .Positioner { at } => s.on_positioner(c, id, at, hypoland.proto.XdgPositioner.decode(op, mut r, mut fds)?)?
+        .XdgSurface { at } => s.on_xdg_surface(c, id, at, o.version, hypoland.proto.XdgSurface.decode(op, mut r, mut fds)?)?
+        .Toplevel { at } => s.on_toplevel(c, id, at, hypoland.proto.XdgToplevel.decode(op, mut r, mut fds)?)
+        .Popup { at } => s.on_popup(c, id, at, hypoland.proto.XdgPopup.decode(op, mut r, mut fds)?)?
+        .XdgOutputManager => match hypoland.proto.ZxdgOutputManagerV1.decode(op, mut r, mut fds)? {
+            .Destroy => s.forget(c, id)
+            .GetXdgOutput { id_, output } => s.new_xdg_output(c, id_, output, o.version)?
+        }
+        .XdgOutput => {
+            let _ = hypoland.proto.ZxdgOutputV1.decode(op, mut r, mut fds)?
+            s.forget(c, id)
+        }
+        .DecorationManager => match hypoland.proto.ZxdgDecorationManagerV1.decode(op, mut r, mut fds)? {
+            .Destroy => s.forget(c, id)
+            .GetToplevelDecoration { id_, toplevel } => {
+                let .Some(t) = s.object(c, toplevel) else { fail no_object(id, toplevel) }
+                let .Toplevel { at } = t.kind else { fail no_object(id, toplevel) }
+                s.add(c, id_, Kind.Decoration { at: at }, o.version)?
+                s.surfaces[at].decoration = id_
+                s.send_decoration(at)
+            }
+        }
+        .Decoration { at } => match hypoland.proto.ZxdgToplevelDecorationV1.decode(op, mut r, mut fds)? {
+            .Destroy => {
+                if s.surfaces[at].client == c && s.surfaces[at].decoration == id { s.surfaces[at].decoration = 0 }
+                s.forget(c, id)
+            }
+            _ => if s.surfaces[at].alive && s.surfaces[at].decoration == id { s.send_decoration(at) }
+        }
+        .ScreencopyManager => match hypoland.proto.ZwlrScreencopyManagerV1.decode(op, mut r, mut fds)? {
+            .Destroy => s.forget(c, id)
+            .CaptureOutput { frame, .. } => s.new_capture(c, frame, o.version, s.frame.clip())?
+            .CaptureOutputRegion { frame, x, y, width, height, .. } => {
+                let area = hypoland.render.Clip {
+                    x0: x.to_i64(), y0: y.to_i64(), x1: x.to_i64() + width.to_i64(), y1: y.to_i64() + height.to_i64()
+                }
+                s.new_capture(c, frame, o.version, area.and(s.frame.clip()))?
+            }
+        }
+        .Frame { at } => match hypoland.proto.ZwlrScreencopyFrameV1.decode(op, mut r, mut fds)? {
+            .Destroy => {
+                s.captures[at].alive = false
+                s.forget(c, id)
+            }
+            .Copy { buffer } => s.copy_frame(c, id, at, buffer, false, ms)?
+            .CopyWithDamage { buffer } => s.copy_frame(c, id, at, buffer, true, ms)?
+        }
+    }
+}
+
+priv fn no_object(on: u32, id: u32) -> ProtoError {
+    ProtoError { object: on, code: 0, message: "invalid object $id" }
+}
+
+/// Registers an object under an id the client chose.
+priv fn Server.add(mut s: Server, c: u64, id: u32, kind: Kind, version: u32) fails { ProtoError } {
+    if id == 0 || id >= 0xff000000 || s.clients[c].objects.contains(id) {
+        fail ProtoError { object: 1, code: 0, message: "invalid new id $id" }
+    }
+    s.clients[c].objects.insert(id, Object { kind: kind, version: version })
+}
+
+priv fn Server.forget(mut s: Server, c: u64, id: u32) {
+    let _ = s.clients[c].objects.remove(id)
+    hypoland.proto.WlDisplay.send_delete_id(mut s.clients[c].out, 1, id)
+}
+
+priv fn Server.surface_of(s: Server, c: u64, on: u32, id: u32) -> u64 fails { ProtoError } {
+    let .Some(o) = s.object(c, id) else { fail no_object(on, id) }
+    let .Surface { at } = o.kind else { fail no_object(on, id) }
+    at
+}
+
+priv fn Server.on_display(mut s: Server, c: u64, q: hypoland.proto.WlDisplay, ms: u32) fails { ProtoError } {
+    match q {
+        .Sync { callback } => {
+            hypoland.proto.WlCallback.send_done(mut s.clients[c].out, callback, ms)
+            hypoland.proto.WlDisplay.send_delete_id(mut s.clients[c].out, 1, callback)
+        }
+        .GetRegistry { registry } => {
+            s.add(c, registry, Kind.Registry, 1)?
+            let name = 1u32
+            for g in globals() {
+                hypoland.proto.WlRegistry.send_global(mut s.clients[c].out, registry, name, interface_of(g.kind), g.version)
+                name += 1
+            }
+        }
+    }
+}
+
+priv fn Server.on_registry(mut s: Server, c: u64, q: hypoland.proto.WlRegistry) fails { ProtoError } {
+    let .Bind { name, interface, version, id_ } = q
+    let all = globals()
+    if name == 0 || name.to_u64() > all.len() {
+        fail ProtoError { object: 1, code: 0, message: "no global $name" }
+    }
+    let g = all[name.to_u64() - 1]
+    if interface != interface_of(g.kind) || version == 0 || version > g.version {
+        fail ProtoError { object: 1, code: 0, message: "global $name is not $interface version $version" }
+    }
+    s.add(c, id_, g.kind, version)?
+    match g.kind {
+        .Shm => {
+            hypoland.proto.WlShm.send_format(mut s.clients[c].out, id_, hypoland.proto.WL_SHM_FORMAT_ARGB8888)
+            hypoland.proto.WlShm.send_format(mut s.clients[c].out, id_, hypoland.proto.WL_SHM_FORMAT_XRGB8888)
+        }
+        .Output => s.send_output(c, id_, version)
+        .Seat => {
+            hypoland.proto.WlSeat.send_capabilities(mut s.clients[c].out, id_, 0)
+            if version >= 2 { hypoland.proto.WlSeat.send_name(mut s.clients[c].out, id_, "Hypoland") }
+        }
+        _ => {}
+    }
+}
+
+priv fn Server.send_output(mut s: Server, c: u64, id: u32, version: u32) {
+    let w = s.frame.w.to_i32()
+    let h = s.frame.h.to_i32()
+    hypoland.proto.WlOutput.send_geometry(mut s.clients[c].out, id, 0, 0, 0, 0, 0, "Hypoland", "headless", 0)
+    // current and preferred
+    hypoland.proto.WlOutput.send_mode(mut s.clients[c].out, id, 3, w, h, 60000)
+    if version >= 4 {
+        hypoland.proto.WlOutput.send_name(mut s.clients[c].out, id, OUTPUT_NAME)
+        hypoland.proto.WlOutput.send_description(mut s.clients[c].out, id, "Hypoland headless output")
+    }
+    if version >= 2 {
+        hypoland.proto.WlOutput.send_scale(mut s.clients[c].out, id, 1)
+        hypoland.proto.WlOutput.send_done(mut s.clients[c].out, id)
+    }
+}
+
+priv fn Server.new_xdg_output(mut s: Server, c: u64, id: u32, output: u32, version: u32) fails { ProtoError } {
+    let .Some(o) = s.object(c, output) else { fail no_object(id, output) }
+    s.add(c, id, Kind.XdgOutput, version)?
+    hypoland.proto.ZxdgOutputV1.send_logical_position(mut s.clients[c].out, id, 0, 0)
+    hypoland.proto.ZxdgOutputV1.send_logical_size(mut s.clients[c].out, id, s.frame.w.to_i32(), s.frame.h.to_i32())
+    if version >= 2 {
+        hypoland.proto.ZxdgOutputV1.send_name(mut s.clients[c].out, id, OUTPUT_NAME)
+        hypoland.proto.ZxdgOutputV1.send_description(mut s.clients[c].out, id, "Hypoland headless output")
+    }
+    // from version 3 on, wl_output.done stands for both
+    if version < 3 {
+        hypoland.proto.ZxdgOutputV1.send_done(mut s.clients[c].out, id)
+    } else if o.version >= 2 {
+        hypoland.proto.WlOutput.send_done(mut s.clients[c].out, output)
+    }
+}
+
+priv fn Server.on_compositor(mut s: Server, c: u64, id: u32, version: u32, q: hypoland.proto.WlCompositor) fails { ProtoError } {
+    match q {
+        .CreateRegion { id_ } => s.add(c, id_, Kind.Region, version)?
+        .Release => s.forget(c, id)
+        .CreateSurface { id_ } => {
+            let at = s.surfaces.len()
+            for i in 0..s.surfaces.len() {
+                if !s.surfaces[i].alive {
+                    at = i
+                    break
+                }
+            }
+            s.add(c, id_, Kind.Surface { at: at }, version)?
+            let f = Surface {
+                client: c, id: id_, pending: Content {}, cached: Content {}, now: Content {}, stack: [at]
+            }
+            if at == s.surfaces.len() { s.surfaces.push(f) } else { s.surfaces[at] = f }
+            if version >= 6 { hypoland.proto.WlSurface.send_preferred_buffer_scale(mut s.clients[c].out, id_, 1) }
+        }
+    }
+}
+
+priv fn Server.on_shm(mut s: Server, c: u64, id: u32, q: hypoland.proto.WlShm) needs { hypoland.Sys } fails { ProtoError } {
+    match q {
+        .Release => s.forget(c, id)
+        .CreatePool { id_, fd, size } => {
+            if size <= 0 {
+                hypoland.Sys.close(fd)
+                fail ProtoError { object: id, code: hypoland.proto.WL_SHM_ERROR_INVALID_STRIDE, message: "invalid pool size $size" }
+            }
+            let at = s.pools.len()
+            for i in 0..s.pools.len() {
+                if s.pools[i].fd < 0 {
+                    at = i
+                    break
+                }
+            }
+            let p = Pool { client: c, fd: fd, size: size.to_i64() }
+            if at == s.pools.len() { s.pools.push(p) } else { s.pools[at] = p }
+            s.add(c, id_, Kind.Pool { at: at }, 1)?
+        }
+    }
+}
+
+priv fn Server.on_pool(mut s: Server, c: u64, id: u32, at: u64, q: hypoland.proto.WlShmPool)
+    needs { hypoland.Sys } fails { ProtoError } {
+    match q {
+        .Destroy => {
+            s.destroy_pool(at)
+            s.forget(c, id)
+        }
+        .Resize { size } => {
+            if size.to_i64() < s.pools[at].size {
+                fail ProtoError { object: id, code: hypoland.proto.WL_SHM_ERROR_INVALID_FD, message: "a pool cannot shrink" }
+            }
+            s.pools[at].size = size.to_i64()
+        }
+        .CreateBuffer { id_, offset, width, height, stride, format } => {
+            if format != hypoland.proto.WL_SHM_FORMAT_ARGB8888 && format != hypoland.proto.WL_SHM_FORMAT_XRGB8888 {
+                fail ProtoError { object: id, code: hypoland.proto.WL_SHM_ERROR_INVALID_FORMAT, message: "unsupported format $format" }
+            }
+            let end = offset.to_i64() + stride.to_i64() * height.to_i64()
+            if offset < 0 || width <= 0 || height <= 0 || stride.to_i64() < width.to_i64() * 4 || end > s.pools[at].size {
+                fail ProtoError { object: id, code: hypoland.proto.WL_SHM_ERROR_INVALID_STRIDE, message: "the buffer is not inside its pool" }
+            }
+            let b = Buffer {
+                client: c, pool: at, offset: offset.to_i64(), w: width.to_i64(), h: height.to_i64(), stride: stride.to_i64()
+                opaque: format == hypoland.proto.WL_SHM_FORMAT_XRGB8888
+            }
+            let slot = s.buffers.len()
+            for i in 0..s.buffers.len() {
+                if !s.buffers[i].alive {
+                    slot = i
+                    break
+                }
+            }
+            s.add(c, id_, Kind.Buffer { at: slot }, 1)?
+            if slot == s.buffers.len() { s.buffers.push(b) } else { s.buffers[slot] = b }
+            s.pools[at].buffers += 1
+        }
+    }
+}
+
+priv fn Server.on_surface(mut s: Server, c: u64, id: u32, at: u64, q: hypoland.proto.WlSurface)
+    needs { hypoland.Sys } fails { ProtoError } {
+    match q {
+        .Destroy => {
+            if s.surfaces[at].role_object != 0 {
+                fail ProtoError { object: id, code: hypoland.proto.WL_SURFACE_ERROR_DEFUNCT_ROLE_OBJECT, message: "the surface's role object still exists" }
+            }
+            s.destroy_surface(at)
+            s.forget(c, id)
+        }
+        .Attach { buffer, .. } => {
+            if buffer != 0 {
+                let .Some(o) = s.object(c, buffer) else { fail no_object(id, buffer) }
+                if !(o.kind is .Buffer { .. }) { fail no_object(id, buffer) }
+            }
+            s.surfaces[at].attach = .Some(buffer)
+        }
+        .Frame { callback } => s.surfaces[at].pending.callbacks.push(callback)
+        .SetBufferScale { scale } => {
+            if scale < 1 {
+                fail ProtoError { object: id, code: hypoland.proto.WL_SURFACE_ERROR_INVALID_SCALE, message: "invalid scale $scale" }
+            }
+            s.surfaces[at].pending.scale = scale.to_i64()
+        }
+        .SetBufferTransform { transform } => {
+            if transform != 0 {
+                fail ProtoError { object: id, code: hypoland.proto.WL_SURFACE_ERROR_INVALID_TRANSFORM, message: "buffer transforms are not supported" }
+            }
+        }
+        .Commit => s.commit(c, at)?
+        // hints for the renderer, which draws everything, and for input
+        .Damage { .. } | .DamageBuffer { .. } | .SetOpaqueRegion { .. } | .SetInputRegion { .. } | .Offset { .. } => {}
+        // above the advertised version
+        .GetRelease { .. } => fail ProtoError { object: id, code: 1, message: "no such request" }
+    }
+}
+
+/// Copies the pixels of a buffer, so that the client gets it back at once.
+priv fn Server.read_buffer(mut s: Server, c: u64, buffer: u32) -> Content
+    needs { hypoland.Sys } fails { ProtoError } {
+    if buffer == 0 { return Content { attached: true } }
+    // destroyed since it was attached: the surface may show anything, so it stays as it is
+    let .Some(o) = s.object(c, buffer) else { return Content {} }
+    let .Buffer { at } = o.kind else { return Content {} }
+    let b = s.buffers[at]
+    let px: Vec<u32> = Vec.filled((b.w * b.h).to_u64(), 0u32)
+    let _ = hypoland.Sys.shm_read(s.pools[b.pool].fd, b.offset, b.stride, b.w, mut px) catch {
+        _ => fail ProtoError { object: buffer, code: hypoland.proto.WL_SHM_ERROR_INVALID_FD, message: "cannot read the buffer" }
+    }
+    hypoland.proto.WlBuffer.send_release(mut s.clients[c].out, buffer)
+    Content { attached: true, w: b.w, h: b.h, opaque: b.opaque, pixels: px }
+}
+
+/// Puts a newer commit on top of an older one.
+pub fn Content.absorb(mut old: Content, move new: Content) {
+    let Content { attached, w, h, opaque, pixels, scale, view, callbacks } = move new
+    if attached {
+        old.attached = true
+        old.w = w
+        old.h = h
+        old.opaque = opaque
+        old.pixels = pixels
+    }
+    if scale != 0 { old.scale = scale }
+    if view.is_some() { old.view = view }
+    for id in callbacks { old.callbacks.push(id) }
+}
+
+priv fn Server.commit(mut s: Server, c: u64, i: u64) needs { hypoland.Sys } fails { ProtoError } {
+    let new = std.mem.replace(mut s.surfaces[i].pending, Content {})
+    if s.surfaces[i].attach is .Some(buffer) {
+        s.surfaces[i].attach = .None
+        let xdg = s.surfaces[i].xdg
+        if buffer != 0 && xdg != 0 && !s.surfaces[i].configured {
+            fail ProtoError { object: xdg, code: hypoland.proto.XDG_SURFACE_ERROR_UNCONFIGURED_BUFFER, message: "a buffer before the first configure" }
+        }
+        let read = s.read_buffer(c, buffer)?
+        new.absorb(move read)
+        let v = s.surfaces[i].next_view
+        let scale = std.num.max(if new.scale != 0 { new.scale } else { s.surfaces[i].now.scale }, 1).to_f64()
+        let fits = v.part.x + v.part.w <= new.w.to_f64() / scale + 1.0 && v.part.y + v.part.h <= new.h.to_f64() / scale + 1.0
+        if new.w > 0 && v.part.w > 0.0 && !fits {
+            fail ProtoError { object: s.surfaces[i].viewport, code: hypoland.proto.WP_VIEWPORT_ERROR_OUT_OF_BUFFER, message: "the source is not inside the buffer" }
+        }
+    }
+    s.surfaces[i].cached.absorb(move new)
+    if s.is_synced(i) { return }
+    s.apply(i)
+    match s.surfaces[i].role {
+        .Toplevel => s.commit_toplevel(i)
+        .Popup => s.commit_popup(i)
+        _ => {}
+    }
+}
+
+priv fn Server.on_viewport(mut s: Server, c: u64, id: u32, i: u64, q: hypoland.proto.WpViewport) fails { ProtoError } {
+    let ours = s.surfaces[i].alive && s.surfaces[i].client == c && s.surfaces[i].viewport == id
+    if !ours && !(q is .Destroy) {
+        fail ProtoError { object: id, code: hypoland.proto.WP_VIEWPORT_ERROR_NO_SURFACE, message: "the surface is gone" }
+    }
+    let v = s.surfaces[i].next_view
+    match q {
+        .Destroy => {
+            s.forget(c, id)
+            if !ours { return }
+            s.surfaces[i].viewport = 0
+            v = View {}
+        }
+        .SetSource { x, y, width, height } => {
+            let unset = x == -1.0 && y == -1.0 && width == -1.0 && height == -1.0
+            if !unset && (x < 0.0 || y < 0.0 || width <= 0.0 || height <= 0.0) {
+                fail ProtoError { object: id, code: hypoland.proto.WP_VIEWPORT_ERROR_BAD_VALUE, message: "invalid source rectangle" }
+            }
+            v.part = if unset { hypoland.geom.Rect {} } else { hypoland.geom.rect(x, y, width, height) }
+        }
+        .SetDestination { width, height } => {
+            let unset = width == -1 && height == -1
+            if !unset && (width <= 0 || height <= 0) {
+                fail ProtoError { object: id, code: hypoland.proto.WP_VIEWPORT_ERROR_BAD_VALUE, message: "invalid destination size" }
+            }
+            v.w = if unset { 0 } else { width.to_i64() }
+            v.h = if unset { 0 } else { height.to_i64() }
+        }
+    }
+    s.surfaces[i].next_view = v
+    s.surfaces[i].pending.view = .Some(v)
+}
+
+/// Whether a surface's commits wait for its parent's.
+priv fn Server.is_synced(s: Server, i: u64) -> bool {
+    let at = i
+    while s.surfaces[at].role is .Subsurface {
+        if s.surfaces[at].sync { return true }
+        let .Some(p) = s.surfaces[at].parent else { return false }
+        at = p
+    }
+    false
+}
+
+/// Shows what was committed, with that of the subsurfaces that waited for it.
+priv fn Server.apply(mut s: Server, i: u64) {
+    let new = std.mem.replace(mut s.surfaces[i].cached, Content {})
+    if new.attached || new.view.is_some() { s.dirty = true }
+    s.surfaces[i].now.absorb(move new)
+    if s.surfaces[i].next_geometry != s.surfaces[i].geometry {
+        s.surfaces[i].geometry = s.surfaces[i].next_geometry
+        s.dirty = true
+    }
+    for k in s.surfaces[i].stack.clone() {
+        if k == i { continue }
+        if s.surfaces[k].x != s.surfaces[k].next_x || s.surfaces[k].y != s.surfaces[k].next_y {
+            s.surfaces[k].x = s.surfaces[k].next_x
+            s.surfaces[k].y = s.surfaces[k].next_y
+            s.dirty = true
+        }
+        s.apply(k)
+    }
+}
+
+priv fn Server.on_subcompositor(mut s: Server, c: u64, id: u32, q: hypoland.proto.WlSubcompositor) fails { ProtoError } {
+    match q {
+        .Destroy => s.forget(c, id)
+        .GetSubsurface { id_, surface, parent } => {
+            let i = s.surface_of(c, id, surface)?
+            let p = s.surface_of(c, id, parent)?
+            if !(s.surfaces[i].role is .Nothing | .Subsurface) || s.surfaces[i].role_object != 0 {
+                fail ProtoError { object: id, code: hypoland.proto.WL_SUBCOMPOSITOR_ERROR_BAD_SURFACE, message: "the surface has a role" }
+            }
+            if s.root_of(p) == i {
+                fail ProtoError { object: id, code: hypoland.proto.WL_SUBCOMPOSITOR_ERROR_BAD_PARENT, message: "a surface cannot be its own ancestor" }
+            }
+            s.add(c, id_, Kind.Subsurface { at: i }, 1)?
+            s.surfaces[i].role = Role.Subsurface
+            s.surfaces[i].role_object = id_
+            s.surfaces[i].parent = .Some(p)
+            s.surfaces[i].sync = true
+            s.surfaces[p].stack.push(i)
+        }
+    }
+}
+
+priv fn Server.on_subsurface(mut s: Server, c: u64, id: u32, i: u64, q: hypoland.proto.WlSubsurface) fails { ProtoError } {
+    // the surface can be gone before its role object
+    let ours = s.surfaces[i].alive && s.surfaces[i].client == c && s.surfaces[i].role_object == id
+    match q {
+        .Destroy => {
+            if ours {
+                s.detach(i)
+                s.surfaces[i].role_object = 0
+            }
+            s.forget(c, id)
+        }
+        .SetPosition { x, y } => if ours {
+            s.surfaces[i].next_x = x.to_i64()
+            s.surfaces[i].next_y = y.to_i64()
+        }
+        .PlaceAbove { sibling } => if ours { s.restack(c, id, i, sibling, 1)? }
+        .PlaceBelow { sibling } => if ours { s.restack(c, id, i, sibling, 0)? }
+        .SetSync => if ours { s.surfaces[i].sync = true }
+        .SetDesync => if ours {
+            s.surfaces[i].sync = false
+            if !s.is_synced(i) { s.apply(i) }
+        }
+    }
+}
+
+/// Moves a subsurface next to a sibling or its parent.
+priv fn Server.restack(mut s: Server, c: u64, id: u32, i: u64, sibling: u32, above: u64) fails { ProtoError } {
+    let k = s.surface_of(c, id, sibling)?
+    let .Some(p) = s.surfaces[i].parent else { return }
+    let stack: Vec<u64> = []
+    let placed = false
+    for x in s.surfaces[p].stack {
+        if x == i { continue }
+        if x == k && above == 0 { stack.push(i) }
+        stack.push(x)
+        if x == k && above == 1 { stack.push(i) }
+        if x == k { placed = true }
+    }
+    if !placed || k == i {
+        fail ProtoError { object: id, code: hypoland.proto.WL_SUBSURFACE_ERROR_BAD_SURFACE, message: "not a sibling or the parent" }
+    }
+    s.surfaces[p].stack = stack
+    s.dirty = true
+}
+
+priv fn Server.on_wm_base(mut s: Server, c: u64, id: u32, version: u32, q: hypoland.proto.XdgWmBase) fails { ProtoError } {
+    match q {
+        .Destroy => s.forget(c, id)
+        .Pong { .. } => {}
+        .CreatePositioner { id_ } => {
+            let at = s.positioners.len()
+            for i in 0..s.positioners.len() {
+                if !s.positioners[i].alive {
+                    at = i
+                    break
+                }
+            }
+            s.add(c, id_, Kind.Positioner { at: at }, version)?
+            let p = Positioner { client: c }
+            if at == s.positioners.len() { s.positioners.push(p) } else { s.positioners[at] = p }
+        }
+        .GetXdgSurface { id_, surface } => {
+            let i = s.surface_of(c, id, surface)?
+            if !(s.surfaces[i].role is .Nothing) || s.surfaces[i].xdg != 0 {
+                fail ProtoError { object: id, code: hypoland.proto.XDG_WM_BASE_ERROR_ROLE, message: "the surface has a role" }
+            }
+            s.add(c, id_, Kind.XdgSurface { at: i }, version)?
+            s.surfaces[i].xdg = id_
+            s.surfaces[i].version = version
+        }
+    }
+}
+
+priv fn Server.on_positioner(mut s: Server, c: u64, id: u32, at: u64, q: hypoland.proto.XdgPositioner) fails { ProtoError } {
+    match q {
+        .Destroy => {
+            s.positioners[at].alive = false
+            s.forget(c, id)
+        }
+        .SetSize { width, height } => {
+            if width < 1 || height < 1 {
+                fail ProtoError { object: id, code: hypoland.proto.XDG_POSITIONER_ERROR_INVALID_INPUT, message: "invalid size" }
+            }
+            s.positioners[at].w = width.to_i64()
+            s.positioners[at].h = height.to_i64()
+        }
+        .SetAnchorRect { x, y, width, height } => {
+            if width < 0 || height < 0 {
+                fail ProtoError { object: id, code: hypoland.proto.XDG_POSITIONER_ERROR_INVALID_INPUT, message: "invalid anchor rectangle" }
+            }
+            s.positioners[at].ax = x.to_i64()
+            s.positioners[at].ay = y.to_i64()
+            s.positioners[at].aw = width.to_i64()
+            s.positioners[at].ah = height.to_i64()
+        }
+        .SetAnchor { anchor } => s.positioners[at].anchor = anchor
+        .SetGravity { gravity } => s.positioners[at].gravity = gravity
+        .SetOffset { x, y } => {
+            s.positioners[at].dx = x.to_i64()
+            s.positioners[at].dy = y.to_i64()
+        }
+        .SetConstraintAdjustment { .. } | .SetReactive | .SetParentSize { .. } | .SetParentConfigure { .. } => {}
+    }
+}
+
+/// Where a popup goes, relative to its parent's window geometry.
+pub fn Positioner.place(p: Positioner) -> (i64, i64) {
+    // anchor and gravity: 1 top, 2 bottom, 3 left, 4 right, 5 top left, 6 bottom left, 7 top right, 8 bottom right
+    let left = p.anchor == 3 || p.anchor == 5 || p.anchor == 6
+    let right = p.anchor == 4 || p.anchor == 7 || p.anchor == 8
+    let top = p.anchor == 1 || p.anchor == 5 || p.anchor == 7
+    let bottom = p.anchor == 2 || p.anchor == 6 || p.anchor == 8
+    let x = p.ax + if left { 0 } else if right { p.aw } else { p.aw / 2 }
+    let y = p.ay + if top { 0 } else if bottom { p.ah } else { p.ah / 2 }
+    let to_left = p.gravity == 3 || p.gravity == 5 || p.gravity == 6
+    let to_right = p.gravity == 4 || p.gravity == 7 || p.gravity == 8
+    let to_top = p.gravity == 1 || p.gravity == 5 || p.gravity == 7
+    let to_bottom = p.gravity == 2 || p.gravity == 6 || p.gravity == 8
+    x -= if to_left { p.w } else if to_right { 0 } else { p.w / 2 }
+    y -= if to_top { p.h } else if to_bottom { 0 } else { p.h / 2 }
+    (x + p.dx, y + p.dy)
+}
+
+priv fn Server.on_xdg_surface(mut s: Server, c: u64, id: u32, i: u64, version: u32, q: hypoland.proto.XdgSurface) fails { ProtoError } {
+    let ours = s.surfaces[i].alive && s.surfaces[i].client == c && s.surfaces[i].xdg == id
+    match q {
+        .Destroy => {
+            if ours {
+                if s.surfaces[i].role_object != 0 {
+                    fail ProtoError { object: id, code: hypoland.proto.XDG_SURFACE_ERROR_DEFUNCT_ROLE_OBJECT, message: "the role object still exists" }
+                }
+                s.surfaces[i].xdg = 0
+            }
+            s.forget(c, id)
+        }
+        .GetToplevel { id_ } => {
+            if !ours || s.surfaces[i].role_object != 0 || s.surfaces[i].role is .Popup {
+                fail ProtoError { object: id, code: hypoland.proto.XDG_SURFACE_ERROR_ALREADY_CONSTRUCTED, message: "the surface has a role" }
+            }
+            s.add(c, id_, Kind.Toplevel { at: i }, version)?
+            s.surfaces[i].role = Role.Toplevel
+            s.surfaces[i].role_object = id_
+        }
+        .GetPopup { id_, parent, positioner } => {
+            if !ours || s.surfaces[i].role_object != 0 || s.surfaces[i].role is .Toplevel {
+                fail ProtoError { object: id, code: hypoland.proto.XDG_SURFACE_ERROR_ALREADY_CONSTRUCTED, message: "the surface has a role" }
+            }
+            let .Some(po) = s.object(c, positioner) else { fail no_object(id, positioner) }
+            let .Positioner { at } = po.kind else { fail no_object(id, positioner) }
+            let .Some(xo) = s.object(c, parent) else { fail no_object(id, parent) }
+            let .XdgSurface { at: p } = xo.kind else { fail no_object(id, parent) }
+            if !s.surfaces[p].alive || s.surfaces[p].xdg != parent || s.root_of(p) == i { fail no_object(id, parent) }
+            s.add(c, id_, Kind.Popup { at: i }, version)?
+            s.surfaces[i].role = Role.Popup
+            s.surfaces[i].role_object = id_
+            s.surfaces[i].parent = .Some(p)
+            s.position_popup(i, at)
+        }
+        .SetWindowGeometry { x, y, width, height } => {
+            if width < 1 || height < 1 {
+                fail ProtoError { object: id, code: hypoland.proto.XDG_SURFACE_ERROR_INVALID_SIZE, message: "invalid window geometry" }
+            }
+            if ours {
+                s.surfaces[i].next_geometry =
+                    .Some(hypoland.geom.rect(x.to_f64(), y.to_f64(), width.to_f64(), height.to_f64()))
+            }
+        }
+        .AckConfigure { .. } => {}
+    }
+}
+
+priv fn Server.position_popup(mut s: Server, i: u64, positioner: u64) {
+    let p = s.positioners[positioner]
+    let (x, y) = p.place()
+    s.surfaces[i].x = x
+    s.surfaces[i].y = y
+    s.surfaces[i].sent_w = p.w
+    s.surfaces[i].sent_h = p.h
+    s.dirty = true
+}
+
+priv fn Server.configure_popup(mut s: Server, i: u64) {
+    let c = s.surfaces[i].client
+    let serial = s.next_serial()
+    hypoland.proto.XdgPopup.send_configure(
+        mut s.clients[c].out, s.surfaces[i].role_object, s.surfaces[i].x.to_i32(), s.surfaces[i].y.to_i32()
+        s.surfaces[i].sent_w.to_i32(), s.surfaces[i].sent_h.to_i32()
+    )
+    hypoland.proto.XdgSurface.send_configure(mut s.clients[c].out, s.surfaces[i].xdg, serial)
+}
+
+priv fn Server.commit_popup(mut s: Server, i: u64) {
+    if s.surfaces[i].configured || s.surfaces[i].role_object == 0 { return }
+    s.surfaces[i].configured = true
+    s.configure_popup(i)
+}
+
+priv fn Server.on_popup(mut s: Server, c: u64, id: u32, i: u64, q: hypoland.proto.XdgPopup) fails { ProtoError } {
+    let ours = s.surfaces[i].alive && s.surfaces[i].client == c && s.surfaces[i].role_object == id
+    match q {
+        .Destroy => {
+            if ours {
+                s.surfaces[i].parent = .None
+                s.reset_role(i)
+            }
+            s.forget(c, id)
+        }
+        .Grab { .. } => {}
+        .Reposition { positioner, token } => {
+            let .Some(o) = s.object(c, positioner) else { fail no_object(id, positioner) }
+            let .Positioner { at } = o.kind else { fail no_object(id, positioner) }
+            if ours {
+                s.position_popup(i, at)
+                hypoland.proto.XdgPopup.send_repositioned(mut s.clients[c].out, id, token)
+                s.configure_popup(i)
+            }
+        }
+    }
+}
+
+/// The role object is gone: the surface is as before it got one, but may only get the same role.
+priv fn Server.reset_role(mut s: Server, i: u64) {
+    s.unmap(i)
+    s.surfaces[i].role_object = 0
+    s.surfaces[i].decoration = 0
+    s.surfaces[i].configured = false
+    s.surfaces[i].sent_w = -1
+    s.surfaces[i].sent_h = -1
+    s.surfaces[i].now = Content {}
+    s.surfaces[i].geometry = .None
+    s.surfaces[i].next_geometry = .None
+    s.dirty = true
+}
+
+priv fn Server.on_toplevel(mut s: Server, c: u64, id: u32, i: u64, q: hypoland.proto.XdgToplevel) {
+    let ours = s.surfaces[i].alive && s.surfaces[i].client == c && s.surfaces[i].role_object == id
+    match q {
+        .Destroy => {
+            if ours { s.reset_role(i) }
+            s.forget(c, id)
+        }
+        .SetTitle { title } => if ours { s.surfaces[i].title = title.clone() }
+        .SetAppId { app_id } => if ours { s.surfaces[i].app_id = app_id.clone() }
+        // floating and fullscreen windows are not ported yet, and tiled ones ignore the rest
+        _ => {}
+    }
+}
+
+/// The first commit asks for a size, the first content opens the window, no content closes it.
+priv fn Server.commit_toplevel(mut s: Server, i: u64) {
+    if s.surfaces[i].role_object == 0 { return }
+    let empty = s.surfaces[i].now.pixels.is_empty()
+    if !s.surfaces[i].configured {
+        s.surfaces[i].configured = true
+        let c = s.surfaces[i].client
+        if s.surfaces[i].version >= 5 {
+            hypoland.proto.XdgToplevel.send_wm_capabilities(mut s.clients[c].out, s.surfaces[i].role_object, [])
+        }
+        let r = s.predict()
+        s.configure(i, r.w.to_i64(), r.h.to_i64(), true)
+    } else if s.surfaces[i].window == 0 && !empty {
+        s.map(i)
+    } else if s.surfaces[i].window != 0 && empty {
+        s.unmap(i)
+        s.surfaces[i].configured = false
+        s.surfaces[i].sent_w = -1
+    }
+}
+
+/// Windows have a border of ours, so they are not to draw their own.
+priv fn Server.send_decoration(mut s: Server, i: u64) {
+    let c = s.surfaces[i].client
+    hypoland.proto.ZxdgToplevelDecorationV1.send_configure(
+        mut s.clients[c].out, s.surfaces[i].decoration, hypoland.proto.ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE
+    )
+    if s.surfaces[i].configured {
+        let serial = s.next_serial()
+        hypoland.proto.XdgSurface.send_configure(mut s.clients[c].out, s.surfaces[i].xdg, serial)
+    }
+}
+
+priv fn Server.new_capture(mut s: Server, c: u64, id: u32, version: u32, area: hypoland.render.Clip) fails { ProtoError } {
+    let at = s.captures.len()
+    for i in 0..s.captures.len() {
+        if !s.captures[i].alive {
+            at = i
+            break
+        }
+    }
+    s.add(c, id, Kind.Frame { at: at }, version)?
+    let f = Capture { client: c, id: id, area: area }
+    if at == s.captures.len() { s.captures.push(f) } else { s.captures[at] = f }
+    let w = area.x1 - area.x0
+    let h = area.y1 - area.y0
+    if w <= 0 || h <= 0 {
+        hypoland.proto.ZwlrScreencopyFrameV1.send_failed(mut s.clients[c].out, id)
+        return
+    }
+    hypoland.proto.ZwlrScreencopyFrameV1.send_buffer(
+        mut s.clients[c].out, id, hypoland.proto.WL_SHM_FORMAT_XRGB8888, w.to_u32(), h.to_u32(), (w * 4).to_u32()
+    )
+    if version >= 3 { hypoland.proto.ZwlrScreencopyFrameV1.send_buffer_done(mut s.clients[c].out, id) }
+}
+
+priv fn Server.copy_frame(mut s: Server, c: u64, id: u32, at: u64, buffer: u32, damage: bool, ms: u32)
+    needs { hypoland.Sys } fails { ProtoError } {
+    let a = s.captures[at].area
+    let w = a.x1 - a.x0
+    let h = a.y1 - a.y0
+    let .Some(o) = s.object(c, buffer) else { fail no_object(id, buffer) }
+    let .Buffer { at: slot } = o.kind else { fail no_object(id, buffer) }
+    let b = s.buffers[slot]
+    if b.w != w || b.h != h || !b.opaque {
+        fail ProtoError { object: id, code: hypoland.proto.ZWLR_SCREENCOPY_FRAME_V1_ERROR_INVALID_BUFFER, message: "the buffer does not match the frame" }
+    }
+    if s.dirty { s.render() }
+    let px: Vec<u32> = Vec.with_capacity<u32>((w * h).to_u64())
+    for y in a.y0..a.y1 {
+        for x in a.x0..a.x1 { px.push(s.frame.px[(y * s.frame.w + x).to_u64()]) }
+    }
+    let sent = try hypoland.Sys.shm_write(s.pools[b.pool].fd, b.offset, b.stride, b.w, px)
+    if sent is .Err(_) {
+        hypoland.proto.ZwlrScreencopyFrameV1.send_failed(mut s.clients[c].out, id)
+        return
+    }
+    hypoland.proto.ZwlrScreencopyFrameV1.send_flags(mut s.clients[c].out, id, 0)
+    if damage { hypoland.proto.ZwlrScreencopyFrameV1.send_damage(mut s.clients[c].out, id, 0, 0, w.to_u32(), h.to_u32()) }
+    hypoland.proto.ZwlrScreencopyFrameV1.send_ready(mut s.clients[c].out, id, 0, ms / 1000, ms % 1000 * 1000000)
+}
