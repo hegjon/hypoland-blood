@@ -215,6 +215,8 @@ priv fn serve(mut s: hypoland.server.Server, mut script: hypoland.script.Script,
     let buf: Vec<u8> = Vec.filled(65536, 0u8)
     let start = std.sys.Clock.now()
     let next_frame = start
+    // a client has gone, and what that changes for the others has not been sent
+    let again = false
 
     while !s.quit {
         if !listening && s.is_ready() {
@@ -231,6 +233,8 @@ priv fn serve(mut s: hypoland.server.Server, mut script: hypoland.script.Script,
             let now = std.sys.Clock.now()
             timeout = .Some(if at > now { at - now } else { 0 })
         }
+        if again { timeout = .Some(0) }
+        again = false
         let _ = std.sys.Poll.wait(mut p, mut events, timeout)?
         // as in the events that are passed on from outside
         let ms = (std.sys.Clock.now() / 1000000 & 0xffffffff).to_u32()
@@ -289,6 +293,7 @@ priv fn serve(mut s: hypoland.server.Server, mut script: hypoland.script.Script,
             if s.clients[c].closing && !s.clients[c].blocked {
                 // closing a descriptor takes it out of the poller, unless a child still has it
                 std.sys.Poll.deregister(mut p, s.clients[c].fd)?
+                again = again || !(s.clients[c].peer is .Ipc)
                 drop_client(mut s, c)
             } else {
                 let want = if s.clients[c].blocked { readable().with(.Writable) } else { readable() }
