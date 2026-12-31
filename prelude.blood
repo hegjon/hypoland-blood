@@ -188,10 +188,10 @@ for group, names in pairs({
   dispatchers(hl.dsp[group], "hl.dsp." .. group .. ".", names)
 end
 
--- the reply of a dispatcher is "ok", or a level and a message
+-- the reply of a dispatcher is "ok", "pass" if clients get the key all the same, or a level and a message
 local function result(reply)
   local level, message = reply:match("^(%a+): (.*)$")
-  if not level then return { ok = true, pass_event = false } end
+  if not level then return { ok = true, pass_event = reply == "pass" } end
   return { ok = false, error = message, level = level }
 end
 

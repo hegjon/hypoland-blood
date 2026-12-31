@@ -7,6 +7,7 @@ pub enum Kind {
     Display, Registry, Compositor, Subcompositor, Shm, Region, Output, Seat, Pointer, Keyboard, Touch
     WmBase, XdgOutputManager, XdgOutput, DecorationManager, ScreencopyManager
     DataDeviceManager, DataDevice, DataSource, Viewporter, CursorShapes, CursorDevice
+    VirtualPointers, VirtualPointer
     Pool { at: u64 }
     Buffer { at: u64 }
     Surface { at: u64 }
@@ -285,6 +286,11 @@ pub struct Config {
     pub touchpad_scroll_factor: f64 = 1.0
     pub scroll_event_delay: i64 = 300
     pub drag_threshold: i64 = 0
+    /// `binds:drag_center_window`
+    pub drag_center: bool = true
+    /// The corner that moves when a floating window is resized, clockwise from 1 at the top left, 0 for the nearest.
+    pub resize_corner: i64 = 0
+    pub snap: Snap = Snap {}
 }
 
 pub const MIN_SIZE: i64 = 64
@@ -327,6 +333,8 @@ pub struct Server {
     pub drm: Drm = Drm {}
     pub devices: Devices = Devices {}
     pub cursors: Cursors = Cursors {}
+    pub drag: Drag = Drag {}
+    pub virtual: Virtual = Virtual {}
     pub output: str = "HEADLESS-1"
     /// Its size in millimetres, and how often it shows a frame in thousandths of a hertz.
     pub names: Names = Names {}
@@ -400,6 +408,7 @@ pub fn Server.disconnect(mut s: Server, c: u64) needs { hypoland.Sys } {
     // it is told nothing more
     s.clients[c].pointers.clear()
     s.clients[c].keyboards.clear()
+    s.drop_virtual(c)
     for i in 0..s.surfaces.len() {
         if s.surfaces[i].alive && s.surfaces[i].client == c { s.destroy_surface(i) }
     }
@@ -667,10 +676,14 @@ pub fn Server.map(mut s: Server, i: u64, ms: u32) {
     s.history = older
     s.enter_output(i)
     if s.is_focus_on_layer() { s.arrange() } else { s.focus(id) }
+    s.point_at_focused()
 }
 
 /// Closes a window. The focus goes to the one nearest to where it was.
 pub fn Server.unmap(mut s: Server, i: u64) {
+    if s.current != 0 && s.current == s.surfaces[i].window { s.release_buttons(s.seat.now) }
+    // it goes back to where it was dragged from first, and that decides which one is next
+    if s.drag.window != 0 && s.drag.window == s.surfaces[i].window { let _ = s.end_drag() }
     s.popups.retain { k => k != i }
     s.forget_input(i)
     // of a window or a popup, C++ does not take it for a movement, nor of one that never had anything to show
@@ -704,6 +717,7 @@ pub fn Server.unmap(mut s: Server, i: u64) {
     if s.current == id {
         s.current = 0
         if next is .Some(n) { s.focus(n) }
+        s.point_at_focused()
     }
     s.drop_empty()
     s.arrange()
@@ -786,11 +800,14 @@ pub fn Server.switch_to(mut s: Server, id: u64) {
     s.seat.forced = 0
 }
 
+/// How far inside its far edges the screen ends for the pointer: `CBox.closestPoint` of hyprutils.
+const EDGE: f64 = 0.000000001
+
 /// Puts the pointer somewhere on the screen, or as near to that as it can be: `closestValid`.
 pub fn Server.point_to(mut s: Server, p: hypoland.geom.Point) {
     s.pointer = hypoland.geom.Point {
-        x: std.num.clamp(p.x, 0.0, s.frame.w.to_f64() - 1.0)
-        y: std.num.clamp(p.y, 0.0, s.frame.h.to_f64() - 1.0)
+        x: std.num.clamp(p.x, 0.0, s.frame.w.to_f64() - EDGE)
+        y: std.num.clamp(p.y, 0.0, s.frame.h.to_f64() - EDGE)
     }
 }
 
@@ -855,7 +872,7 @@ pub fn Server.resize_window(mut s: Server, id: u64, to: hypoland.geom.Point, rel
         s.arrange()
         return
     }
-    s.workspaces[w].tree.resize(id, delta, hypoland.dwindle.Edges {}, s.work_area(), s.config.dwindle)
+    s.workspaces[w].tree.resize(id, delta, hypoland.dwindle.Edges {}, s.usable, s.config.dwindle)
     s.arrange()
 }
 
@@ -1063,6 +1080,7 @@ pub fn Server.configure(mut s: Server, i: u64, w: i64, h: i64, active: bool) {
     if s.window_index(f.window) is .Some(k) {
         // so that no client draws a frame of its own
         on |= 1 << hypoland.proto.XDG_TOPLEVEL_STATE_MAXIMIZED
+        if s.drag.window == f.window && s.drag.mode != .Move { on |= 1 << hypoland.proto.XDG_TOPLEVEL_STATE_RESIZING }
         if f.version >= 6 && s.windows[k].workspace != s.active { on |= 1 << hypoland.proto.XDG_TOPLEVEL_STATE_SUSPENDED }
     }
     if f.sent_w == w && f.sent_h == h && f.sent_states == on { return }

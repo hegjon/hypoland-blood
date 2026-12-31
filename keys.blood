@@ -82,6 +82,8 @@ priv struct Press {
     deferred: Vec<u64> = Vec.new<u64>()
     suppressed: Vec<u64> = Vec.new<u64>()
     armed: Vec<u64> = Vec.new<u64>()
+    /// Binds that asked to run again when the key goes up.
+    again: Vec<u64> = Vec.new<u64>()
 }
 
 priv struct Event {
@@ -116,6 +118,10 @@ pub struct Binds {
     long: Option<Timed> = Option.None
     repeat: Option<Timed> = Option.None
     wheel_at: u64 = 0
+    /// Whether a bind runs because its key went down: `m_passPressed`, and whether that one wants to run again when it
+    /// goes up: `m_requestBindRelease`.
+    pub passing: bool = false
+    pub wants_release: bool = false
 }
 
 /// The names `hyprctl binds` gives the flags.
@@ -552,13 +558,18 @@ pub fn Server.bind_key(mut s: Server, mut p: hypoland.script.Script, ms: u32, ke
     let code = key.to_u64() + 8
     if s.seat.symbols.is_empty() || code >= s.seat.symbols.len() { return true }
     let sym = s.seat.symbols[code]
-    s.bind_event(mut p, ms, Held { sym: sym, code: code.to_u32(), modifier: modifier_of(sym) }, .Keyboard, down)
+    // every key and button ends that
+    let dragged = s.end_drag()
+    let pass = s.bind_event(mut p, ms, Held { sym: sym, code: code.to_u32(), modifier: modifier_of(sym) }, .Keyboard, down)
+    pass && !dragged
 }
 
 /// The same for a button: `onMouseEvent`.
 pub fn Server.bind_button(mut s: Server, mut p: hypoland.script.Script, ms: u32, button: u32, down: bool) -> bool
     needs { hypoland.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    s.bind_event(mut p, ms, Held { event: "mouse:$button" }, .Pointer, down)
+    let dragged = s.end_drag()
+    let pass = s.bind_event(mut p, ms, Held { event: "mouse:$button" }, .Pointer, down)
+    pass && !dragged
 }
 
 /// The same for the wheel: `onAxisEvent`.
@@ -624,6 +635,8 @@ priv fn Server.bind_event(mut s: Server, mut p: hypoland.script.Script, ms: u32,
 priv fn Server.process(mut s: Server, mut p: hypoland.script.Script, e: Event, held: bool) -> bool
     needs { hypoland.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let at: Option<u64> = if held { s.binds.find(e.trigger, e.device) } else { .None }
+    let again: Vec<u64> = []
+    if !e.pressed && at is .Some(i) { again = std.mem.replace(mut s.binds.pressed[i].again, Vec.new<u64>()) }
     let ids: Vec<u64> = []
     let found: Vec<Match> = []
     let catch_alls: Vec<u64> = []
@@ -646,7 +659,7 @@ priv fn Server.process(mut s: Server, mut p: hypoland.script.Script, e: Event, h
             let (dx, dy) = (s.pointer.x - s.binds.pressed[i].at.x, s.pointer.y - s.binds.pressed[i].at.y)
             let far = s.config.drag_threshold.to_f64()
             let moved = dx * dx + dy * dy > far * far
-            if (b.has(CLICK) && moved) || (b.has(DRAG) && !moved) { continue }
+            if (b.has(CLICK) && (moved || s.drag.reached)) || (b.has(DRAG) && !moved && !s.drag.reached) { continue }
         }
         ids.push(b.id)
         found.push(m)
@@ -691,7 +704,9 @@ priv fn Server.process(mut s: Server, mut p: hypoland.script.Script, e: Event, h
         if e.pressed && s.binds.all[i].has(LONG_PRESS) { long.push(id) }
     }
     hits.retain { id => !long.contains(id) }
-    if ids.is_empty() { hits = catch_alls }
+    if ids.is_empty() && again.is_empty() { hits = catch_alls }
+    let all = again.clone()
+    for id in hits { add(mut all, id) }
 
     if !long.is_empty() && s.seat.has_keyboard {
         s.binds.long = .Some(Timed {
@@ -700,11 +715,11 @@ priv fn Server.process(mut s: Server, mut p: hypoland.script.Script, e: Event, h
         })
     }
     let repeat: Vec<u64> = []
-    for id in hits {
-        if !s.binds.is_ready(id) { continue }
+    for id in all {
+        if !again.contains(id) && !s.binds.is_ready(id) { continue }
         let .Some(i) = s.binds.index(id) else { continue }
         let flags = s.binds.all[i].flags
-        let done = s.invoke(mut p, id)
+        let done = s.invoke(mut p, id, e.pressed, e.trigger, e.device, held)
         if flags & NON_CONSUMING == 0 && (flags & AUTO_CONSUMING == 0 || done.ok) && !done.pass { claimed = true }
         if e.pressed && flags & REPEAT != 0 && s.binds.is_ready(id) { repeat.push(id) }
     }
@@ -714,6 +729,7 @@ priv fn Server.process(mut s: Server, mut p: hypoland.script.Script, e: Event, h
             due: std.sys.Clock.now() + s.config.repeat_delay.to_u64() * 1000000
         })
     }
+    s.drag.reached = false
     !claimed
 }
 
@@ -731,12 +747,23 @@ priv fn Binds.longer(b: Binds, ids: Vec<u64>, found: Vec<Match>, k: u64, e: Even
     best
 }
 
-/// Runs a bind, and then leaves the submap if that is what the submap is for.
-priv fn Server.invoke(mut s: Server, mut p: hypoland.script.Script, id: u64) -> hypoland.script.Outcome
+/// Runs a bind, and then leaves the submap if that is what the submap is for: `invokeBind`. If it wants to run again when
+/// its key goes up, that is at once for one that does not stay down, like the wheel.
+priv fn Server.invoke(mut s: Server, mut p: hypoland.script.Script, id: u64, down: bool, key: Held, device: Device, held: bool) -> hypoland.script.Outcome
     needs { hypoland.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let reset = if s.binds.index(id) is .Some(i) { s.binds.all[i].reset.clone() } else { "" }
     let before = s.binds.submap.clone()
+    s.binds.wants_release = false
+    let was = std.mem.replace(mut s.binds.passing, down)
     let done = p.call(mut s, id)
+    s.binds.passing = was
+    if std.mem.replace(mut s.binds.wants_release, false) && down {
+        if held {
+            if s.binds.find(key, device) is .Some(i) { add(mut s.binds.pressed[i].again, id) }
+        } else {
+            let _ = s.invoke(mut p, id, false, key, device, false)
+        }
+    }
     if !reset.is_empty() && before == s.binds.submap { let _ = s.set_submap(reset) }
     done
 }
@@ -756,7 +783,7 @@ priv fn Server.run_deferred(mut s: Server, mut p: hypoland.script.Script, ms: u3
         }
         if s.binds.find(key, device).is_none() { return }
         s.suppress_for(id, s.binds.held())
-        let _ = s.invoke(mut p, id)
+        let _ = s.invoke(mut p, id, true, key, device, true)
     }
 }
 
@@ -782,7 +809,7 @@ priv fn Binds.suppress(mut b: Binds, done: Bind, held: Vec<Held>) {
 
 /// Binds that a held key matches in the present state do not run until it goes up, so that letting go of
 /// a modifier does not start another bind: `shadowBinds`. `but` is the code of a key to leave out.
-priv fn Server.shadow(mut s: Server, but: Option<u32>) {
+pub fn Server.shadow(mut s: Server, but: Option<u32>) {
     s.binds.shadowed.clear()
     let mods = s.held_mods()
     let held = s.binds.held()
@@ -849,7 +876,7 @@ priv fn Server.run_timed(mut s: Server, mut p: hypoland.script.Script, ids: Vec<
     needs { hypoland.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     for id in ids {
         if held && s.binds.find(key, device).is_none() { return false }
-        if s.binds.is_ready(id) { let _ = s.invoke(mut p, id) }
+        if s.binds.is_ready(id) { let _ = s.invoke(mut p, id, true, key, device, held) }
     }
     true
 }

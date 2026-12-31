@@ -362,6 +362,7 @@ priv fn read_client(mut s: hypoland.server.Server, mut script: hypoland.script.S
         return
     }
     let done = try s.receive(c, input, mut fds, ms)
+    s.run_virtual(mut script, ms)
     s.clients[c].fds = fds
     match done {
         .Ok(used) => s.clients[c].input = input[used..].to_vec()

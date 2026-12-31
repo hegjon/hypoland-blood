@@ -29,6 +29,7 @@ PROTOCOLS = [
     "linux-dmabuf-v1",
     "cursor-shape-v1",
     "wlr-layer-shell-unstable-v1",
+    "wlr-virtual-pointer-unstable-v1",
     "wlr-screencopy-unstable-v1",
 ]
 CLIENT = {

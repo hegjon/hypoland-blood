@@ -301,6 +301,7 @@ pub fn Server.unhide_cursor(mut s: Server) {
 /// The cursor to show: the client's on its window, ours in the gaps and on the borders.
 pub fn Server.shown_cursor(s: Server) -> Cursor {
     if s.is_cursor_hidden() { return .Hidden }
+    if s.drag_shape() is .Some(shape) { return .Shape { shape: shape } }
     if s.seat.inside { s.seat.cursor } else { Cursor.Default }
 }
 

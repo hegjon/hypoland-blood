@@ -36,11 +36,17 @@ priv fn largest(l: Limits, g: hypoland.geom.Rect) -> hypoland.geom.Point {
 }
 
 /// `Vector2D::clamp`: a maximum below the minimum does not count.
-priv fn between(p: hypoland.geom.Point, lo: hypoland.geom.Point, hi: hypoland.geom.Point) -> hypoland.geom.Point {
+pub fn between(p: hypoland.geom.Point, lo: hypoland.geom.Point, hi: hypoland.geom.Point) -> hypoland.geom.Point {
     hypoland.geom.Point {
         x: std.num.max(if hi.x >= lo.x { std.num.min(p.x, hi.x) } else { p.x }, lo.x)
         y: std.num.max(if hi.y >= lo.y { std.num.min(p.y, hi.y) } else { p.y }, lo.y)
     }
+}
+
+/// The smallest and the biggest window that a client allows.
+pub fn Server.size_limits(s: Server, i: u64) -> (hypoland.geom.Point, hypoland.geom.Point) {
+    let g = s.surfaces[i].geometry ?? hypoland.geom.Rect {}
+    (smallest(s.surfaces[i].limits, g), largest(s.surfaces[i].limits, g))
 }
 
 /// The biggest window that a client allows.
@@ -137,6 +143,7 @@ pub fn Server.tile(mut s: Server, id: u64, opens: bool) {
     let to = s.windows[k].workspace
     let w = s.workspace(to)
     let target = s.new_target(id, to)
+    target.dragged = s.drag.dropping
     target.max = .Some(s.surfaces[s.windows[k].surface].max_size())
     s.windows[k].floating = !s.workspaces[w].tree.add(target, s.work_area(), s.config.dwindle)
     if s.windows[k].floating {
@@ -173,10 +180,11 @@ pub fn Server.set_floating(mut s: Server, id: u64, floating: bool) {
         if std.f64.abs(size.x - was.w) < 5.0 && std.f64.abs(size.y - was.h) < 5.0 {
             size = hypoland.geom.Point { x: size.x + 10.0, y: size.y + 10.0 }
         }
-        s.place_at(id, centered(was.middle(), size))
+        // the pointer has one that is dragged, and that one keeps the size of its tile
+        if s.drag.window == id { s.windows[k].box = was } else { s.place_at(id, centered(was.middle(), size)) }
     }
     if s.window_index(id) is .Some(now) {
-        if s.windows[now].floating { s.raise(id, true) }
+        if s.windows[now].floating && s.drag.window != id { s.raise(id, true) }
     }
     s.arrange()
 }

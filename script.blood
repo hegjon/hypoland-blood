@@ -78,7 +78,7 @@ pub fn Script.load(mut p: Script, mut s: hypoland.server.Server) needs { hypolan
     }
     for a in waiting {
         let reply = act(mut s, a)
-        if reply != "ok" { p.errors.push(reply) }
+        if reply != "ok" && reply != hypoland.ipc.PASS { p.errors.push(reply) }
     }
     s.update_repeat()
     s.arrange()
@@ -265,7 +265,7 @@ priv fn World.act(mut w: World, move a: Action) -> str needs { hypoland.Sys } {
     }
     w.acted = true
     let reply = act(mut w.server, a)
-    if reply != "ok" { w.issues.push(reply.clone()) }
+    if reply != "ok" && reply != hypoland.ipc.PASS { w.issues.push(reply.clone()) }
     reply
 }
 

@@ -48,6 +48,11 @@ class Window:
         c.call(self.surface, "commit")
         c.sync()
 
+    def close(self):
+        for obj, name in ((self.top, "destroy"), (self.xdg, "destroy"), (self.surface, "destroy")):
+            self.c.call(obj, name)
+        self.c.sync()
+
 
 def connect(s):
     c = Client(s.run / "wayland-1")

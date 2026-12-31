@@ -463,6 +463,23 @@ priv fn monitor(s: hypoland.server.Server, f: Format) -> str {
 }
 
 /// Runs a dispatcher and returns "ok", or a level and a message.
+const BAD_RESIZE: str = "error: hl.focus: unrecognized arguments. Expected positions (x & y) or keep_aspect_ratio"
+/// Clients get the click or the key all the same.
+pub const PASS: str = "pass"
+
+/// `Actions::mouse`: a bind starts it when it goes down. Everything else ends it.
+priv fn mouse(mut s: hypoland.server.Server, mode: hypoland.server.DragMode) -> str {
+    if !s.binds.passing {
+        let _ = s.end_drag()
+        return OK
+    }
+    s.binds.wants_release = true
+    if s.drag.window != 0 { return OK }
+    let .Some(id) = s.window_at(s.pointer, 0, true) else { return PASS }
+    s.begin_drag(id, mode, .None, false)
+    OK
+}
+
 pub fn dispatch(mut s: hypoland.server.Server, c: hypoland.call.Call) -> str needs { hypoland.Sys } {
     let window = target(s, c)
     match c.name {
@@ -510,9 +527,18 @@ pub fn dispatch(mut s: hypoland.server.Server, c: hypoland.call.Call) -> str nee
             if window is .Some(id) { s.send_to(id, to, c.get("follow") != .Some("false")) }
             OK
         }
+        "hl.dsp.window.drag" => mouse(mut s, .Move)
         "hl.dsp.window.resize" => {
-            let x = std.num.parse_f64(c.get("x") ?? "") catch { _ => return "error: ${c.name} with the mouse is not ported" }
-            let y = std.num.parse_f64(c.get("y") ?? "") catch { _ => return "error: ${c.name} with the mouse is not ported" }
+            if c.args.is_empty() && c.fields.is_empty() { return mouse(mut s, .Resize) }
+            if c.get("x").is_none() || c.get("y").is_none() {
+                return match c.get("keep_aspect_ratio") ?? "" {
+                    "true" => mouse(mut s, .KeepRatio)
+                    "false" => mouse(mut s, .FreeRatio)
+                    _ => BAD_RESIZE
+                }
+            }
+            let x = std.num.parse_f64(c.get("x") ?? "") catch { _ => return BAD_RESIZE }
+            let y = std.num.parse_f64(c.get("y") ?? "") catch { _ => return BAD_RESIZE }
             let relative = c.get("relative") == .Some("true")
             let .Some(id) = window else { return OK }
             if !relative && (x < 1.0 || y < 1.0) { return "error: Invalid size" }
@@ -527,7 +553,10 @@ pub fn dispatch(mut s: hypoland.server.Server, c: hypoland.call.Call) -> str nee
                 "disable" | "off" => false
                 _ => !s.windows[i].floating
             }
-            s.set_floating(id, want)
+            if want == s.windows[i].floating { return OK }
+            let _ = s.end_drag()
+            // the end of that may have tiled it, and C++ takes the opposite of what it is by now
+            if s.window_index(id) is .Some(now) { s.set_floating(id, !s.windows[now].floating) }
             OK
         }
         "hl.dsp.window.center" => {

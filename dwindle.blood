@@ -33,8 +33,10 @@ pub struct New {
     pub mouse: hypoland.geom.Point
     pub screen: hypoland.geom.Point
     pub max: Option<hypoland.geom.Point> = Option.None
-    /// The window is being dropped at a point: that point picks the side, whatever `force_split` says.
+    /// The window goes to a point: that point picks the side, whatever `force_split` says.
     pub dropped: bool = false
+    /// The pointer lets go of it there, which is what `precise_mouse_move` is for.
+    pub dragged: bool = false
 }
 
 @derive(Copy)
@@ -141,7 +143,7 @@ pub fn Tree.add(mut t: Tree, n: New, area: hypoland.geom.Rect, o: Options) -> bo
         forced = .Some(dir is .Up | .Down)
         new_first = dir is .Up | .Left
         if !o.permanent_direction_override { t.preselect = .None }
-    } else if o.smart_split || (o.precise_mouse_move && n.dropped) {
+    } else if o.smart_split || (o.precise_mouse_move && n.dragged) {
         let mid = box.middle()
         let dx = n.mouse.x - mid.x
         let dy = n.mouse.y - mid.y
@@ -153,7 +155,7 @@ pub fn Tree.add(mut t: Tree, n: New, area: hypoland.geom.Rect, o: Options) -> bo
             split_top = true
             new_first = !(dy > 0.0)
         }
-    } else if o.force_split == 0 || n.dropped {
+    } else if o.force_split == 0 || n.dropped || n.dragged {
         let mid = box.middle()
         new_first = if side_by_side { n.mouse.x < mid.x } else { n.mouse.y < mid.y }
     } else {
@@ -283,6 +285,7 @@ pub fn Tree.move_to_root(mut t: Tree, window: u64, stable: bool, o: Options) -> 
 }
 
 /// Moves the borders of a window. `edges` are those being dragged, none for a keyboard resize.
+/// `area` is the screen without what layers reserve, but with the gaps, so with those no window is at its edge.
 pub fn Tree.resize(mut t: Tree, window: u64, delta: hypoland.geom.Point, edges: Edges, area: hypoland.geom.Rect, o: Options) {
     let .Some(i) = t.node_of(window) else { return }
     let box = t.nodes[i].rect

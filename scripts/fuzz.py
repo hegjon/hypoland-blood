@@ -9,6 +9,7 @@ import os
 import pathlib
 import random
 import re
+import select
 import signal
 import socket
 import struct
@@ -23,7 +24,7 @@ import gbm
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SEARCH = [pathlib.Path("/usr/share/wayland"), pathlib.Path("/usr/share/wayland-protocols"), ROOT / "build/protocols"]
 FILES = ["wayland", "xdg-shell", "xdg-output-unstable-v1", "xdg-decoration-unstable-v1", "viewporter", "wlr-screencopy-unstable-v1", "linux-dmabuf-v1",
-         "cursor-shape-v1", "wlr-layer-shell-unstable-v1"]
+         "cursor-shape-v1", "wlr-layer-shell-unstable-v1", "wlr-virtual-pointer-unstable-v1"]
 NUMBERS = [0, 1, 2, 3, 4, 7, 16, 64, 100, 255, 256, 4096, 65536, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0xFFFFFF00]
 
 # what a layer may be told: mostly the anchors that go without a size, or few of them would ever open
@@ -59,6 +60,7 @@ class Client:
         self.sock.connect(path)
         self.objects = {1: "wl_display"}
         self.next = 2
+        self.got, self.serial, self.presses = b"", 0, 0
         self.memory = os.memfd_create("fuzz")
         os.ftruncate(self.memory, 65536)
         self.picture = PICTURE
@@ -97,6 +99,69 @@ class Client:
                 if text in self.interfaces:
                     self.send(registry, 0, body + struct.pack("<II", version, self.new(text)))
             at += word >> 16
+
+    def one(self, interface):
+        return next(i for i, t in self.objects.items() if t == interface)
+
+    def make(self, parent, op, interface, *rest):
+        """A request that makes an object, which is its first argument."""
+        new = self.new(interface)
+        self.send(parent, op, struct.pack(f"<{1 + len(rest)}I", new, *rest))
+        return new
+
+    def open_window(self):
+        """A window with something in it, the pointer on it, and a button down."""
+        seat, compositor = self.one("wl_seat"), self.one("wl_compositor")
+        self.make(seat, 0, "wl_pointer")
+        surface = self.make(compositor, 0, "wl_surface")
+        xdg = self.make(self.one("xdg_wm_base"), 2, "xdg_surface", surface)
+        self.make(xdg, 1, "xdg_toplevel")
+        self.send(surface, 6)
+        serial = None
+        while serial is None:
+            self.got += self.sock.recv(65536)
+            at = 0
+            while at + 8 <= len(self.got):
+                obj, word = struct.unpack_from("<II", self.got, at)
+                if at + (word >> 16) > len(self.got):
+                    break
+                if obj == xdg:
+                    serial, = struct.unpack_from("<I", self.got, at + 8)
+                at += word >> 16
+            self.got = self.got[at:]
+        pool = self.new("wl_shm_pool")
+        self.send(self.one("wl_shm"), 0, struct.pack("<II", pool, 65536), [self.memory])
+        buffer = self.make(pool, 0, "wl_buffer", 0, 64, 64, 256, 0)
+        self.send(xdg, 4, struct.pack("<I", serial))
+        self.send(surface, 1, struct.pack("<Iii", buffer, 0, 0))
+        self.send(surface, 6)
+        mouse = self.make_after(self.one("zwlr_virtual_pointer_manager_v1"), 0, "zwlr_virtual_pointer_v1", 0)
+        self.send(mouse, 1, struct.pack("<5I", 0, 320, 240, 640, 480))
+        self.send(mouse, 2, struct.pack("<3I", 0, 272, 1))
+
+    def make_after(self, parent, op, interface, first):
+        new = self.new(interface)
+        self.send(parent, op, struct.pack("<II", first, new))
+        return new
+
+    def pressed(self):
+        """The serial of the last button that went down on this client, or 0: it can have its window moved with that."""
+        while select.select([self.sock], [], [], 0)[0]:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                break
+            self.got += chunk
+        at = 0
+        while at + 8 <= len(self.got):
+            obj, word = struct.unpack_from("<II", self.got, at)
+            if at + (word >> 16) > len(self.got):
+                break
+            if self.objects.get(obj) == "wl_pointer" and word & 0xFFFF == 3 and struct.unpack_from("<I", self.got, at + 20)[0]:
+                self.serial, = struct.unpack_from("<I", self.got, at + 8)
+                self.presses += 1
+            at += word >> 16
+        self.got = self.got[at:]
+        return self.serial
 
     def number(self):
         r = self.rng
@@ -158,6 +223,18 @@ class Client:
                 body += struct.pack("<I", 0)
             elif arg in ("width", "height") and not wild:
                 body += struct.pack("<I", r.choice([1, 2, 16, 64, 64, 200, 0x7FFFFFFF] if name != "create_buffer" else [1, 16, 63, 64]))
+            elif arg == "axis" and not wild:
+                body += struct.pack("<I", r.randrange(2))
+            elif arg == "edges" and not wild:
+                body += struct.pack("<I", r.choice([0, 1, 2, 4, 5, 6, 8, 9, 10]))
+            elif arg == "serial" and name in ("move", "resize") and not wild:
+                body += struct.pack("<I", self.pressed())
+            elif arg == "button" and not wild:
+                body += struct.pack("<I", r.randrange(272, 275))
+            elif arg == "state" and name == "button":
+                body += struct.pack("<I", r.randrange(2))
+            elif arg in ("x_extent", "y_extent") and not wild:
+                body += struct.pack("<I", 512)
             elif name == "resize" and not wild:
                 body += struct.pack("<I", 1 << 30)
             elif arg == "size":
@@ -210,12 +287,14 @@ def main():
     time.sleep(0.1)
     interfaces = protocols()
     fds = lambda: len(os.listdir(f"/proc/{server.pid}/fd"))
-    before, sent, cut, why = fds(), 0, 0, {}
+    before, sent, cut, presses, why = fds(), 0, 0, 0, {}
     for seed in range(o.seed, o.seed + o.clients):
         rng = random.Random(seed)
         try:
             c = Client(path, rng, interfaces)
             c.bind_all()
+            if seed % 3 == 0:
+                c.open_window()
             for _ in range(rng.randrange(1, 800)):
                 sent += c.request()
         except (BrokenPipeError, ConnectionResetError, TimeoutError) as e:
@@ -225,6 +304,7 @@ def main():
             if isinstance(e, TimeoutError):
                 print(f"seed {seed}: the server does not answer")
         finally:
+            presses += c.presses
             c.close()
         if server.poll() is not None:
             time.sleep(0.1)
@@ -235,7 +315,7 @@ def main():
     after = fds()
     rss = next(l for l in open(f"/proc/{server.pid}/status") if l.startswith("VmRSS")).split()[1]
     server.send_signal(signal.SIGTERM)
-    print(f"{o.clients} clients, {sent} requests, {cut} cut off; descriptors {before} -> {after}; {int(rss) // 1024} MB; exit {server.wait(5)}")
+    print(f"{o.clients} clients, {sent} requests, {presses} clicks, {cut} cut off; descriptors {before} -> {after}; {int(rss) // 1024} MB; exit {server.wait(5)}")
     for reason, n in sorted(why.items(), key=lambda x: -x[1])[:o.reasons]:
         print(f"  {n:5} {reason}")
     sys.exit(after != before)

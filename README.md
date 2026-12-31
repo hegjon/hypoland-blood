@@ -35,6 +35,8 @@ the start. Without one, or with `--software`, it draws on the CPU, and clients c
 | `cursor.blood`, `arrow.blood` | `src/managers/XCursorManager.cpp`, `src/protocols/CursorShape.cpp`, and from `src/render/Renderer.cpp` when the cursor is hidden |
 | `edid.blood` | `SDRMConnector::parseEDID` of aquamarine's `src/backend/drm/DRM.cpp`, and libdisplay-info |
 | `floating.blood` | `src/layout/algorithm/floating/default/DefaultFloatingAlgorithm.cpp`, and from `src/layout/target/WindowTarget.cpp` what a client asks for |
+| `drag.blood` | `src/layout/supplementary/DragController.cpp`, and snapping to edges from `src/layout/LayoutManager.cpp` |
+| `virtual.blood` | `src/protocols/VirtualPointer.cpp` |
 | `layers.blood` | `src/protocols/LayerShell.cpp`, `src/desktop/view/LayerSurface.cpp`, and from `src/render/Renderer.cpp` where layers go |
 | `popup.blood` | the positioner of `src/protocols/XDGShell.cpp` |
 | `keys.blood` | `src/keybinds`, with the parts of `tests/keybinds` that apply |
@@ -57,7 +59,7 @@ to its end. Omarchy's config of 72 modules loads in about 0.1 s.
 Functions of `hl` that are not ported do nothing, and are listed at the start. Without `--config` no file
 is read, also not `~/.config/hypr/hyprland.lua`.
 
-The dispatchers: `focus`, `window.{close,float,center,move,swap,resize,cycle_next,bring_to_top,alter_zorder}`,
+The dispatchers: `focus`, `window.{close,float,center,move,swap,resize,drag,cycle_next,bring_to_top,alter_zorder}`,
 `layout`, `submap`, `cursor.move`, `exec_cmd`, `reload_config`, `exit`, `no_op`. The options are in `config.blood`.
 Everything else answers with an error.
 
@@ -78,7 +80,7 @@ what has changed; gestures, tablets, lid switches, options for one device (`hl.d
 and `emulate_discrete_scroll`; touch,
 the clipboard, dragging, pointer locks and themes of hyprcursor; focus going to what ends up under the pointer
 when the layout changes;
-moving and resizing windows with the mouse; fullscreen, pinned, grouped and special-workspace windows; the master, scrolling and
+resizing windows at their borders; fullscreen, pinned, grouped and special-workspace windows; the master, scrolling and
 monocle layouts; more than one output, scaling and
 transforms; layer rules; animations, blur, shadows and rounding; window and workspace rules; XWayland; session
 lock; the event socket (`.socket2.sock`); plugins.
@@ -104,6 +106,7 @@ lock; the event socket (`.socket2.sock`); plugins.
   picture, `setcursor` and hiding it.
 - `scripts/edid.py`: the names in broken and odd EDIDs, compared with libdisplay-info.
 - `scripts/floating.py`: dialogs, sizes that a client insists on, what is on top, and where floating windows go.
+- `scripts/drag.py`: moving and resizing windows with the pointer, by binds and as clients ask for it, with a virtual pointer.
 - `scripts/lua.py`: configs with modules, errors and commands, and Lua from hyprctl.
 - `scripts/fuzz.py`: many clients sending well-formed messages with random contents. The server must
   not end, hang or leak.
@@ -120,6 +123,8 @@ lock; the event socket (`.socket2.sock`); plugins.
   compares after each step where they are, what is reserved, the focus, and the sizes that were asked for.
 - `scripts/compare_binds.py`: gives both the same random binds and, from a virtual keyboard, the same keys,
   and compares after each key which binds ran and the submap, and in the end what foot was typed.
+- `scripts/compare_mouse.py`: gives both the same random movements, clicks, moves and resizes from a virtual pointer,
+  between random dispatches and in the middle of them, with random options, and compares as `compare.py` does.
 
 On 2026-12-31 the port and Hypoland 0.4.0 were the same through 200 runs of 100 random dispatches,
 with `force_split` 0, 1 and 2, `preserve_split` on and off and `smart_split` on and off, on four

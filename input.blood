@@ -189,7 +189,7 @@ priv fn Server.on_key(mut s: Server, mut p: hypoland.script.Script, ms: u32, key
 }
 
 /// `onMouseWheel`.
-priv fn Server.on_scroll(mut s: Server, mut p: hypoland.script.Script, w: Vec<u32>, v: Vec<f64>)
+pub fn Server.on_scroll(mut s: Server, mut p: hypoland.script.Script, w: Vec<u32>, v: Vec<f64>)
     needs { hypoland.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let fingers = s.config.touchpad_scroll_factor <= 0.0 || w[1] == hypoland.proto.WL_POINTER_AXIS_SOURCE_FINGER
     let factor = if fingers { s.config.touchpad_scroll_factor } else { s.config.scroll_factor }

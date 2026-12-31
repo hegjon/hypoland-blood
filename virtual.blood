@@ -1,0 +1,128 @@
+/// Pointers that a client moves, as `wtype`, `ydotool` and remote desktops use them: `src/protocols/VirtualPointer.cpp`.
+/// Their events go the same way as those of real devices, once the request is handled, as binds may run then.
+namespace hypoland.server
+
+@derive(Copy)
+priv struct AxisState {
+    time: u32 = 0
+    source: u32 = 0
+    value: f64 = 0.0
+    clicks: f64 = 0.0
+    pending: bool = false
+}
+
+priv fn two_axes() -> Vec<AxisState> { [AxisState {}, AxisState {}].to_vec() }
+
+pub struct VirtualPointer {
+    client: u64
+    id: u32
+    /// The axis that was named last, and what the next frame has to scroll.
+    axis: u64 = 0
+    axes: Vec<AxisState> = two_axes()
+}
+
+@derive(Copy)
+pub enum VirtualEvent {
+    Motion { ms: u32, dx: f64, dy: f64 }
+    /// In parts of the output, from 0 to 1.
+    Absolute { ms: u32, x: f64, y: f64 }
+    Button { ms: u32, button: u32, down: bool }
+    Scroll { ms: u32, axis: u32, source: u32, value: f64, clicks: f64 }
+}
+
+pub struct Virtual {
+    pub pointers: Vec<VirtualPointer> = Vec.new<VirtualPointer>()
+    pub events: Vec<VirtualEvent> = Vec.new<VirtualEvent>()
+}
+
+pub fn Server.new_virtual_pointer(mut s: Server, c: u64, id: u32, version: u32) fails { ProtoError } {
+    s.add(c, id, Kind.VirtualPointer, version)?
+    s.virtual.pointers.push(VirtualPointer { client: c, id: id })
+    s.update_devices()
+}
+
+priv fn Server.drop_virtual_pointer(mut s: Server, c: u64, id: u32) {
+    s.virtual.pointers.retain { v => v.client != c || v.id != id }
+    s.update_devices()
+}
+
+/// All of a client that has gone.
+pub fn Server.drop_virtual(mut s: Server, c: u64) {
+    s.virtual.pointers.retain { v => v.client != c }
+    s.update_devices()
+}
+
+pub fn Server.on_virtual_pointer(mut s: Server, c: u64, id: u32, q: hypoland.proto.ZwlrVirtualPointerV1) fails { ProtoError } {
+    let k = 0u64
+    while k < s.virtual.pointers.len() && (s.virtual.pointers[k].client != c || s.virtual.pointers[k].id != id) { k += 1 }
+    if k == s.virtual.pointers.len() { return }
+    match q {
+        .Motion { time, dx, dy } => s.virtual.events.push(VirtualEvent.Motion { ms: time, dx: dx, dy: dy })
+        .MotionAbsolute { time, x, y, x_extent, y_extent } => if x_extent != 0 && y_extent != 0 {
+            s.virtual.events.push(VirtualEvent.Absolute {
+                ms: time, x: std.num.min(x.to_f64() / x_extent.to_f64(), 1.0), y: std.num.min(y.to_f64() / y_extent.to_f64(), 1.0)
+            })
+        }
+        .Button { time, button, state } => s.virtual.events.push(VirtualEvent.Button { ms: time, button: button, down: state != 0 })
+        .Axis { time, axis, value } => {
+            let a = axis_of(id, axis)?
+            // a new event, so what was said of the last one does not count
+            s.virtual.pointers[k].axes[a] = AxisState {}
+            s.virtual.pointers[k].scroll(a, time, value, 0.0)
+        }
+        .AxisSource { axis_source } => {
+            let a = s.virtual.pointers[k].axis
+            s.virtual.pointers[k].axes[a].source = axis_source
+        }
+        .AxisStop { time, axis } => {
+            let a = axis_of(id, axis)?
+            s.virtual.pointers[k].scroll(a, time, 0.0, 0.0)
+        }
+        .AxisDiscrete { time, axis, value, discrete } => {
+            let a = axis_of(id, axis)?
+            s.virtual.pointers[k].scroll(a, time, value, discrete.to_f64() * 120.0)
+        }
+        .Frame => {
+            for a in 0..2u64 {
+                let v = s.virtual.pointers[k].axes[a]
+                if !v.pending { continue }
+                s.virtual.pointers[k].axes[a].pending = false
+                s.virtual.events.push(VirtualEvent.Scroll { ms: v.time, axis: a.to_u32(), source: v.source, value: v.value, clicks: v.clicks })
+            }
+        }
+        .Destroy => {
+            s.forget(c, id)
+            s.drop_virtual_pointer(c, id)
+        }
+    }
+}
+
+priv fn VirtualPointer.scroll(mut v: VirtualPointer, axis: u64, time: u32, value: f64, clicks: f64) {
+    v.axis = axis
+    v.axes[axis] = AxisState { time: time, source: v.axes[axis].source, value: value, clicks: clicks, pending: true }
+}
+
+priv fn axis_of(id: u32, axis: u32) -> u64 fails { ProtoError } {
+    if axis > hypoland.proto.WL_POINTER_AXIS_HORIZONTAL_SCROLL {
+        fail ProtoError { object: id, code: hypoland.proto.ZWLR_VIRTUAL_POINTER_V1_ERROR_INVALID_AXIS, message: "Invalid axis" }
+    }
+    axis.to_u64()
+}
+
+/// Does what the requests that were just read asked for.
+pub fn Server.run_virtual(mut s: Server, mut p: hypoland.script.Script, now: u32)
+    needs { hypoland.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    for e in std.mem.replace(mut s.virtual.events, Vec.new<VirtualEvent>()) {
+        match e {
+            .Motion { ms, dx, dy } => s.pointer_to(now, ms, s.pointer.x + dx, s.pointer.y + dy)
+            .Absolute { ms, x, y } => s.pointer_to(now, ms, x * s.frame.w.to_f64(), y * s.frame.h.to_f64())
+            .Button { ms, button, down } => s.button(mut p, ms, button, down)
+            .Scroll { ms, axis, source, value, clicks } => {
+                let v: Vec<f64> = Vec.filled(4, 0.0)
+                v[axis.to_u64()] = value
+                v[axis.to_u64() + 2] = clicks
+                s.on_scroll(mut p, [ms, source, 1u32 << axis].to_vec(), v)
+            }
+        }
+    }
+}

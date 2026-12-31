@@ -24,6 +24,7 @@ pub fn Server.globals(s: Server) -> Vec<Global> {
         Global { kind: Kind.Viewporter, version: 1 }
         Global { kind: Kind.LayerShell, version: 5 }
         Global { kind: Kind.CursorShapes, version: 2 }
+        Global { kind: Kind.VirtualPointers, version: 2 }
     ].to_vec()
     if s.gpu.on && !s.gpu.formats.is_empty() { all.push(Global { kind: Kind.Dmabuf, version: 5 }) }
     all
@@ -45,6 +46,7 @@ pub fn interface_of(k: Kind) -> str {
         .Dmabuf => hypoland.proto.ZWP_LINUX_DMABUF_V1
         .LayerShell => hypoland.proto.ZWLR_LAYER_SHELL_V1
         .CursorShapes => hypoland.proto.WP_CURSOR_SHAPE_MANAGER_V1
+        .VirtualPointers => hypoland.proto.ZWLR_VIRTUAL_POINTER_MANAGER_V1
         _ => ""
     }
 }
@@ -155,6 +157,12 @@ priv fn Server.dispatch(mut s: Server, c: u64, h: hypoland.wire.Header, body: [u
                 s.surfaces[at].viewport = id_
             }
         }
+        .VirtualPointers => match hypoland.proto.ZwlrVirtualPointerManagerV1.decode(op, mut r, mut fds)? {
+            .Destroy => s.forget(c, id)
+            .CreateVirtualPointer { id_, .. } => s.new_virtual_pointer(c, id_, o.version)?
+            .CreateVirtualPointerWithOutput { id_, .. } => s.new_virtual_pointer(c, id_, o.version)?
+        }
+        .VirtualPointer => s.on_virtual_pointer(c, id, hypoland.proto.ZwlrVirtualPointerV1.decode(op, mut r, mut fds)?)?
         .CursorShapes => match hypoland.proto.WpCursorShapeManagerV1.decode(op, mut r, mut fds)? {
             .Destroy => s.forget(c, id)
             .GetPointer { cursor_shape_device, .. } => s.add(c, cursor_shape_device, Kind.CursorDevice, o.version)?
@@ -909,6 +917,25 @@ priv fn Server.reset_role(mut s: Server, i: u64) {
     s.dirty = true
 }
 
+/// Whether a client may have its window moved or resized: only with a button that is down on it, and once for each time
+/// that it was pressed (`pointerButtonSerialValid`).
+priv fn Server.may_drag(mut s: Server, c: u64, seat: u32, serial: u32, i: u64) -> bool {
+    let .Some(o) = s.object(c, seat) else { return false }
+    if o.kind != Kind.Seat { return false }
+    for k in 0..s.seat.serials.len() {
+        let b = s.seat.serials[k]
+        if b.client != c || b.serial != serial { continue }
+        let _ = s.seat.serials.try_remove(k)
+        let at = b.surface
+        while s.surfaces[at].role is .Subsurface {
+            let .Some(up) = s.surfaces[at].parent else { break }
+            at = up
+        }
+        return at == i && s.surfaces[i].window != 0 && s.drag.window == 0
+    }
+    false
+}
+
 /// `setNewParent`.
 priv fn Server.set_above(mut s: Server, c: u64, id: u32, i: u64, parent: u32) fails { ProtoError } {
     let above: Option<u64> = .None
@@ -945,6 +972,17 @@ priv fn Server.on_toplevel(mut s: Server, c: u64, id: u32, i: u64, q: hypoland.p
         .SetMaxSize { width, height } =>
             if ours { s.surfaces[i].next_limits.max = hypoland.geom.Point { x: width.to_f64(), y: height.to_f64() } }
         .SetParent { parent } => if ours { s.set_above(c, id, i, parent)? }
+        .Move { seat, serial } => {
+            if ours && s.may_drag(c, seat, serial, i) { s.begin_drag(s.surfaces[i].window, .Move, .None, true) }
+        }
+        .Resize { seat, serial, edges } => {
+            let .Some(e) = edges_of(edges) else {
+                fail ProtoError { object: id, code: hypoland.proto.XDG_TOPLEVEL_ERROR_INVALID_RESIZE_EDGE, message: "Invalid resize edge" }
+            }
+            if ours && s.may_drag(c, seat, serial, i) {
+                s.begin_drag(s.surfaces[i].window, .Resize, if edges == 0 { .None } else { .Some(e) }, true)
+            }
+        }
         // fullscreen windows are not ported yet
         _ => {}
     }

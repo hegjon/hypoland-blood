@@ -1,0 +1,390 @@
+/// Moving and resizing windows with the pointer: `src/layout/supplementary/DragController.cpp`, and snapping to edges as
+/// `performSnap` in `src/layout/LayoutManager.cpp`.
+namespace hypoland.server
+
+@derive(Copy, Eq)
+pub enum DragMode { Move, Resize, KeepRatio, FreeRatio }
+
+/// `general:snap:*`
+@derive(Copy)
+pub struct Snap {
+    pub on: bool = false
+    pub window_gap: f64 = 10.0
+    pub monitor_gap: f64 = 10.0
+    pub border_overlap: bool = false
+    pub respect_gaps: bool = false
+}
+
+pub struct Drag {
+    /// The window that is moved or resized, 0 for none.
+    pub window: u64 = 0
+    pub mode: DragMode = DragMode.Move
+    /// A client asked for it, and none has the pointer until it ends.
+    pub exclusive: bool = false
+    /// The pointer went far enough for `binds:drag_threshold`. The binds look at it and take it back.
+    pub reached: bool = false
+    /// The window is dropped into the layout right now, so the pointer picks its side there.
+    pub dropping: bool = false
+    /// It was tiled, and is again in the end.
+    tiled: bool = false
+    /// The size it had floating before that.
+    float_size: hypoland.geom.Point = hypoland.geom.Point {}
+    edges: hypoland.dwindle.Edges = hypoland.dwindle.Edges {}
+    /// Where the pointer and the window were in the beginning, and where on the window the pointer holds it.
+    began: hypoland.geom.Point = hypoland.geom.Point {}
+    box: hypoland.geom.Rect = hypoland.geom.Rect {}
+    held: hypoland.geom.Point = hypoland.geom.Point {}
+    /// Where the pointer was when the window last changed.
+    last: hypoland.geom.Point = hypoland.geom.Point {}
+    /// When that was and when the pointer last moved, by our clock, and how long the movements took on the whole.
+    changed_at: u32 = 0
+    moved_at: u32 = 0
+    /// Whether those are set. The clock of the C++ starts with the first movement of all, which is always early then.
+    timed: bool = false
+    count: i64 = 1
+    total: i64 = 0
+}
+
+/// Where a tiled or floating window is without its gaps: `position` of its target.
+priv fn Server.position(s: Server, id: u64) -> hypoland.geom.Rect {
+    let .Some(k) = s.window_index(id) else { return hypoland.geom.Rect {} }
+    if s.windows[k].floating { return s.windows[k].box }
+    let .Some(w) = s.workspace_index(s.windows[k].workspace) else { return hypoland.geom.Rect {} }
+    (s.workspaces[w].tree.rect_of(id) ?? hypoland.geom.Rect {}).rounded()
+}
+
+/// The part of `length` that `at` is into it, from 0 to 1.
+priv fn part(at: f64, length: f64) -> f64 { if length > 0.0 { std.num.clamp(at / length, 0.0, 1.0) } else { 0.5 } }
+
+/// `updateDragWindow`: lets a tiled window float under the pointer if it is moved, and remembers where everything is.
+priv fn Server.pick_up(mut s: Server) {
+    let id = s.drag.window
+    let .Some(k) = s.window_index(id) else { return }
+    s.drag.tiled = false
+    s.drag.float_size = s.windows[k].float_size
+    if !s.windows[k].floating && s.drag.mode == .Move {
+        let was = s.position(id)
+        let (least, _) = s.size_limits(s.windows[k].surface)
+        let size = hypoland.geom.Point { x: was.w * 0.8489, y: was.h * 0.8489 }
+        size = between(size, least, hypoland.geom.Point {})
+        s.windows[k].float_size = hypoland.geom.Point { x: std.f64.floor(size.x), y: std.f64.floor(size.y) }
+        if s.drag.reached {
+            s.set_floating(id, true)
+            s.drag.tiled = true
+            let now = s.position(id)
+            let held = hypoland.geom.Point { x: now.w / 2.0, y: now.h / 2.0 }
+            if !s.config.drag_center {
+                held = hypoland.geom.Point { x: part(s.pointer.x - was.x, was.w) * now.w, y: part(s.pointer.y - was.y, was.h) * now.h }
+            }
+            s.put(id, hypoland.geom.Rect { x: s.pointer.x - held.x, y: s.pointer.y - held.y, w: now.w, h: now.h })
+        }
+    }
+    let box = s.position(id)
+    s.drag.box = box
+    s.drag.began = s.pointer
+    s.drag.last = s.pointer
+    s.drag.held = hypoland.geom.Point { x: s.pointer.x - box.x, y: s.pointer.y - box.y }
+}
+
+/// Gives a floating window that place, whatever `misc:float_force_onscreen` says.
+priv fn Server.put(mut s: Server, id: u64, to: hypoland.geom.Rect) {
+    if s.window_index(id) is .Some(k) { s.windows[k].box = to.rounded() }
+}
+
+/// Starts to move or resize a window: `dragBegin`. `edges` are those that move, by default the ones next to the pointer.
+pub fn Server.begin_drag(mut s: Server, id: u64, mode: DragMode, edges: Option<hypoland.dwindle.Edges>, exclusive: bool) {
+    if s.window_index(id).is_none() { return }
+    s.drag.window = id
+    s.drag.mode = mode
+    s.drag.exclusive = exclusive
+    s.drag.count = 1
+    s.drag.reached = s.config.drag_threshold <= 0
+    s.pick_up()
+
+    let middle = s.drag.box.middle()
+    let (left, top) = (s.drag.began.x < middle.x, s.drag.began.y < middle.y)
+    let floating = if s.window_index(id) is .Some(k) { s.windows[k].floating } else { false }
+    if s.config.resize_corner != 0 && floating {
+        left = s.config.resize_corner == 1 || s.config.resize_corner == 4
+        top = s.config.resize_corner <= 2
+    }
+    s.drag.edges = edges ?? hypoland.dwindle.Edges { left: left, right: !left, top: top, bottom: !top }
+
+    if exclusive { s.point_at(.None) }
+    s.shadow(.None)
+    s.focus(id)
+    s.raise(id, true)
+    // its client is told of a resize
+    s.arrange()
+}
+
+/// Lets go of the window, which goes back into the layout if it was tiled: `dragEnd`. Returns whether there was one.
+pub fn Server.end_drag(mut s: Server) -> bool {
+    let id = std.mem.replace(mut s.drag.window, 0)
+    if id == 0 { return false }
+    s.drag.exclusive = false
+    s.drag.count = 1
+    let tiled = std.mem.replace(mut s.drag.tiled, false)
+    if s.window_index(id).is_none() { return true }
+    if tiled {
+        s.drag.dropping = true
+        s.set_floating(id, false)
+        s.drag.dropping = false
+        if s.window_index(id) is .Some(k) { s.windows[k].float_size = s.drag.float_size }
+    }
+    if s.window_index(id) is .Some(k) {
+        if s.windows[k].floating { s.place_at(id, s.windows[k].box) }
+    }
+    s.focus(id)
+    s.arrange()
+    true
+}
+
+/// Whether to wait for the next movement, as the screen does not show another frame yet anyway: the clients do not have to
+/// draw more often than that.
+priv fn Server.is_drag_early(mut s: Server) -> bool {
+    let now = s.seat.now
+    if !std.mem.replace(mut s.drag.timed, true) {
+        s.drag.changed_at = now
+        s.drag.moved_at = now
+    }
+    let frame = 1000000.0 / std.num.max(s.refresh, 1).to_f64()
+    let since = (now - std.num.min(s.drag.changed_at, now)).to_f64()
+    let gap = (now - std.num.min(s.drag.moved_at, now)).to_f64()
+    s.drag.moved_at = now
+    if s.drag.count == 1 { s.drag.total = 0 }
+    let early = true
+    if frame > 16.0 {
+        let usual = std.f64.round(s.drag.total.to_f64() / s.drag.count.to_f64())
+        s.drag.total += (if gap < frame { gap } else { usual }).to_i64()
+        s.drag.count += 1
+        early = std.num.clamp(frame - since, 0.0, frame) > s.drag.total.to_f64() / s.drag.count.to_f64()
+    }
+    since < frame && early && s.drag.mode != .Move
+}
+
+/// The pointer has moved: `mouseMove`.
+pub fn Server.drag_on(mut s: Server) {
+    let id = s.drag.window
+    if id == 0 { return }
+    let p = s.pointer
+    let far = s.config.drag_threshold.to_f64()
+    if far > 0.0 && !s.drag.reached {
+        let (x, y) = (p.x - s.drag.began.x, p.y - s.drag.began.y)
+        if x * x + y * y <= far * far && s.drag.began == s.drag.last { return }
+        s.drag.reached = true
+        s.pick_up()
+        s.arrange()
+    }
+    let by = hypoland.geom.Point { x: p.x - s.drag.last.x, y: p.y - s.drag.last.y }
+    let early = s.is_drag_early()
+    if (std.f64.abs(by.x) < 1.0 && std.f64.abs(by.y) < 1.0) || early { return }
+    s.drag.changed_at = s.seat.now
+    s.drag.last = p
+
+    let .Some(k) = s.window_index(id) else { return }
+    if s.drag.mode == .Move {
+        let b = s.windows[k].box
+        let to = hypoland.geom.Rect { x: p.x - s.drag.held.x, y: p.y - s.drag.held.y, w: b.w, h: b.h }
+        if s.config.snap.on && !s.drag.tiled {
+            to = s.snapped(id, to, hypoland.dwindle.Edges { left: true, right: true, top: true, bottom: true }, .Move)
+        }
+        s.put(id, hypoland.geom.Rect { x: std.f64.round(to.x), y: std.f64.round(to.y), w: to.w, h: to.h })
+    } else if s.windows[k].floating {
+        s.put(id, s.stretched(id, s.windows[k].surface))
+    } else if s.workspace_index(s.windows[k].workspace) is .Some(w) {
+        s.workspaces[w].tree.resize(id, by, s.drag.edges, s.usable, s.config.dwindle)
+    }
+
+    // it is on the workspace that is shown
+    if s.windows[k].floating && s.windows[k].workspace != s.active {
+        if s.workspace_index(s.windows[k].workspace) is .Some(w) { s.workspaces[w].floats.retain { f => f != id } }
+        s.windows[k].workspace = s.active
+        let w = s.workspace(s.active)
+        s.workspaces[w].floats.push(id)
+    }
+    s.arrange()
+}
+
+/// The place of the floating window that is resized.
+priv fn Server.stretched(s: Server, id: u64, surface: u64) -> hypoland.geom.Rect {
+    let (box, e, mode) = (s.drag.box, s.drag.edges, s.drag.mode)
+    let (least, most) = s.size_limits(surface)
+    let (dx, dy) = (s.pointer.x - s.drag.began.x, s.pointer.y - s.drag.began.y)
+    let size = hypoland.geom.Point {
+        x: box.w + if e.right { dx } else if e.left { 0.0 - dx } else { 0.0 }
+        y: box.h + if e.bottom { dy } else if e.top { 0.0 - dy } else { 0.0 }
+    }
+    if box.w >= 1.0 && box.h >= 1.0 && mode == .KeepRatio {
+        let ratio = (box.h / box.w).to_f32().to_f64()
+        least = in_ratio(least, ratio, least.x * ratio > least.y)
+        most = in_ratio(most, ratio, most.x * ratio < most.y)
+        size = in_ratio(size, ratio, size.x * ratio > size.y)
+    }
+    size = between(size, least, most)
+    let to = hypoland.geom.Rect {
+        x: box.x + if e.left { box.w - size.x } else { 0.0 }
+        y: box.y + if e.top { box.h - size.y } else { 0.0 }
+        w: size.x, h: size.y
+    }
+    if s.config.snap.on {
+        to = s.snapped(id, to, e, mode)
+        size = between(hypoland.geom.Point { x: to.w, y: to.h }, least, most)
+        to.w = size.x
+        to.h = size.y
+    }
+    to
+}
+
+/// A size with that ratio of height to width, and the width or the height of `p`.
+priv fn in_ratio(p: hypoland.geom.Point, ratio: f64, by_width: bool) -> hypoland.geom.Point {
+    if by_width { hypoland.geom.Point { x: p.x, y: p.x * ratio } } else { hypoland.geom.Point { x: p.y / ratio, y: p.y } }
+}
+
+/// The two edges of a window in one direction.
+@derive(Copy, Eq, Show)
+priv struct Span {
+    a: f64
+    b: f64
+}
+
+priv fn within(a: f64, b: f64, gap: f64) -> bool { std.f64.abs(a - b) < gap }
+
+/// Puts one edge there, and moves the other one along if the window is moved.
+priv fn Span.snap(v: Span, last: bool, to: f64, moves: bool) -> Span {
+    if last {
+        Span { a: if moves { to + v.a - v.b } else { v.a }, b: to }
+    } else {
+        Span { a: to, b: if moves { to + v.b - v.a } else { v.b } }
+    }
+}
+
+/// Of the edges that may snap, the one of `v` that is near its place: false for the first, true for the last.
+priv fn Span.near_to(v: Span, first: bool, last: bool, to: Span, gap: f64) -> Option<bool> {
+    if first && within(v.a, to.a, gap) { return .Some(false) }
+    if last && within(v.b, to.b, gap) { return .Some(true) }
+    .None
+}
+
+/// Where an edge goes at the side of the screen: what is reserved there ends at `inner`, and the screen at `outer`.
+priv fn side(at: f64, inner: f64, outer: f64, reserved: bool, gap: f64) -> Option<f64> {
+    if reserved && within(at, inner, gap) { return .Some(inner) }
+    if within(at, outer, gap) { .Some(outer) } else { .None }
+}
+
+/// `performSnap`: puts edges that are near those of another window or of the screen exactly there.
+priv fn Server.snapped(s: Server, id: u64, r: hypoland.geom.Rect, e: hypoland.dwindle.Edges, mode: DragMode) -> hypoland.geom.Rect {
+    let o = s.config.snap
+    let b = s.config.border_size.to_f64()
+    let moves = mode == .Move
+    let x = Span { a: r.x - b, b: r.x + r.w + b }
+    let y = Span { a: r.y - b, b: r.y + r.h + b }
+    let done = hypoland.dwindle.Edges {}
+    let home = if s.window_index(id) is .Some(k) { s.windows[k].workspace } else { s.active }
+    if o.window_gap > 0.0 {
+        let g = if o.respect_gaps { 2.0 * s.config.gaps_in } else { 0.0 }
+        for w in s.windows {
+            if w.id == id || w.workspace != home { continue }
+            let box = w.rect.grown(b)
+            // the first edge goes to the last one of the other window, and the other way round
+            let ox = Span { a: box.x + box.w + g, b: box.x - g }
+            let oy = Span { a: box.y + box.h + g, b: box.y - g }
+            if y.a <= oy.a && oy.b <= y.b {
+                if x.near_to(e.left, e.right, ox, o.window_gap) is .Some(last) {
+                    x = x.snap(last, if last { ox.b } else { ox.a }, moves)
+                    if last { done.right = true } else { done.left = true }
+                }
+            }
+            if x.a <= ox.a && ox.b <= x.b {
+                if y.near_to(e.top, e.bottom, oy, o.window_gap) is .Some(last) {
+                    y = y.snap(last, if last { oy.b } else { oy.a }, moves)
+                    if last { done.bottom = true } else { done.top = true }
+                }
+            }
+            // next to it already, so its corners count too
+            if x.a == ox.a || ox.b == x.b {
+                let to = Span { a: oy.b + g, b: oy.a - g }
+                if y.near_to(e.top && !done.top, e.bottom && !done.bottom, to, o.window_gap) is .Some(last) {
+                    y = y.snap(last, if last { to.b } else { to.a }, moves)
+                    if last { done.bottom = true } else { done.top = true }
+                }
+            }
+            if y.a == oy.a || oy.b == y.b {
+                let to = Span { a: ox.b + g, b: ox.a - g }
+                if x.near_to(e.left && !done.left, e.right && !done.right, to, o.window_gap) is .Some(last) {
+                    x = x.snap(last, if last { to.b } else { to.a }, moves)
+                    if last { done.right = true } else { done.left = true }
+                }
+            }
+        }
+    }
+    if o.monitor_gap > 0.0 {
+        let g = if o.respect_gaps { s.config.gaps_out } else { 0.0 }
+        let extra = if o.border_overlap { b } else { 0.0 }
+        let u = s.usable
+        let (left, top) = (u.x, u.y)
+        let (right, bottom) = (s.frame.w.to_f64() - u.x - u.w, s.frame.h.to_f64() - u.y - u.h)
+        if e.left && side(x.a, u.x + g, u.x + g - left - extra, left > 0.0, o.monitor_gap) is .Some(to) {
+            x = x.snap(false, to, moves)
+            done.left = true
+        }
+        if e.right && side(x.b, u.x + u.w - g, u.x + u.w - g + right + extra, right > 0.0, o.monitor_gap) is .Some(to) {
+            x = x.snap(true, to, moves)
+            done.right = true
+        }
+        if e.top && side(y.a, u.y + g, u.y + g - top - extra, top > 0.0, o.monitor_gap) is .Some(to) {
+            y = y.snap(false, to, moves)
+            done.top = true
+        }
+        if e.bottom && side(y.b, u.y + u.h - g, u.y + u.h - g + bottom + extra, bottom > 0.0, o.monitor_gap) is .Some(to) {
+            y = y.snap(true, to, moves)
+            done.bottom = true
+        }
+    }
+    x = Span { a: x.a + b, b: x.b - b }
+    y = Span { a: y.a + b, b: y.b - b }
+    if mode == .KeepRatio {
+        let was = s.drag.box
+        if done.left || done.right {
+            let h = (x.b - x.a) * (was.h / was.w)
+            if e.top { y.a = y.b - h } else { y.b = y.a + h }
+        } else if done.top || done.bottom {
+            let w = (y.b - y.a) * (was.w / was.h)
+            if e.left { x.a = x.b - w } else { x.b = x.a + w }
+        }
+    }
+    hypoland.geom.Rect { x: x.a, y: y.a, w: x.b - x.a, h: y.b - y.a }
+}
+
+/// The shape of the pointer meanwhile, from cursor-shape-v1.
+pub fn Server.drag_shape(s: Server) -> Option<u32> {
+    if s.drag.window == 0 { return .None }
+    let e = s.drag.edges
+    .Some(if s.drag.mode == .Move { 17 } else if e.top {
+        if e.left { 21 } else if e.right { 20 } else { 19 }
+    } else if e.bottom {
+        if e.left { 24 } else if e.right { 23 } else { 22 }
+    } else if e.left { 25 } else if e.right { 18 } else { 23 })
+}
+
+/// The edges of `xdg_toplevel.resize`, none for those that do not go together.
+pub fn edges_of(edges: u32) -> Option<hypoland.dwindle.Edges> {
+    if edges > 10 || edges & 3 == 3 || edges & 12 == 12 { return .None }
+    .Some(hypoland.dwindle.Edges { top: edges & 1 != 0, bottom: edges & 2 != 0, left: edges & 4 != 0, right: edges & 8 != 0 })
+}
+
+test "an edge that snaps" {
+    let v = Span { a: 10.0, b: 30.0 }
+    assert v.snap(false, 12.0, true) == Span { a: 12.0, b: 32.0 } && v.snap(false, 12.0, false) == Span { a: 12.0, b: 30.0 }
+    assert v.snap(true, 35.0, true) == Span { a: 15.0, b: 35.0 } && v.snap(true, 35.0, false) == Span { a: 10.0, b: 35.0 }
+    let to = Span { a: 14.0, b: 31.0 }
+    assert v.near_to(true, true, to, 5.0) == .Some(false) && v.near_to(false, true, to, 5.0) == .Some(true)
+    assert v.near_to(true, true, to, 1.0).is_none()
+    assert side(3.0, 30.0, 0.0, true, 10.0) == .Some(0.0) && side(25.0, 30.0, 0.0, true, 10.0) == .Some(30.0)
+    assert side(25.0, 30.0, 0.0, false, 10.0).is_none()
+}
+
+test "which edges a client can resize" {
+    for good in [0u32, 1, 2, 4, 5, 6, 8, 9, 10] { assert edges_of(good).is_some() }
+    for bad in [3u32, 7, 11, 12, 13, 16] { assert edges_of(bad).is_none() }
+}
