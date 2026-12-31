@@ -1,4 +1,5 @@
-/// The hyprctl socket: `src/ipc/s1`. Replies have the C++'s text, field for field.
+/// The hyprctl socket: `src/ipc/s1`. Replies have the C++'s text, field for field. In JSON the fields, their order
+/// and their values are the C++'s too, but `std.json` lays them out, so a list has a line for each value.
 namespace hypoland.ipc
 
 pub const VERSION: str = "0.1.0"
@@ -48,13 +49,13 @@ priv fn single(mut s: hypoland.server.Server, mut p: hypoland.script.Script, req
         "clients" => return clients(s, f)
         "activewindow" => return active_window(s, f)
         "workspaces" => return workspaces(s, f)
-        "activeworkspace" => return if s.workspace_index(s.active) is .Some(i) { workspace(s, i, f) } else { "internal error" }
+        "activeworkspace" => return active_workspace(s, f)
         "version" => return version(f)
         "cursorpos" => return pointer(s, f)
         "binds" => return binds(s, f)
         "submap" => {
             let name = if s.binds.submap.is_empty() { "default" } else { s.binds.submap.clone() }
-            return if f == .Json { "\"${esc(name)}\"\n" } else { "$name\n" }
+            return if f == .Json { json(name) } else { "$name\n" }
         }
         _ => {}
     }
@@ -72,18 +73,139 @@ priv fn single(mut s: hypoland.server.Server, mut p: hypoland.script.Script, req
     "unknown request"
 }
 
-priv fn config_errors(p: hypoland.script.Script, f: Format) -> str {
-    let lines: Vec<str> = []
-    for e in p.errors { lines.push(if f == .Json { "\n\t\"${esc(e)}\"" } else { "$e\n" }) }
-    if f == .Json { "[${std.text.join(lines, ",")}\n]\n" } else { std.text.join(lines, "") }
+/// The replies as `std.json` writes them: the C++'s names in its order. What has a default is always that here.
+@derive(std.Json)
+priv struct Ref {
+    id: i64
+    name: str
 }
 
-/// The inside of a JSON string.
-priv fn esc(s: str) -> str {
-    let out = std.bytes.Bytes.new()
-    std.json.push_str(mut out, s)
-    let v = out.into_vec()
-    std.text.from_utf8_lossy(v[1..v.len() - 1])
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Client {
+    address: str
+    mapped: bool = true
+    hidden: bool = false
+    visible: bool = true
+    accepts_input: bool = true
+    at: Vec<i64>
+    size: Vec<i64>
+    workspace: Ref
+    floating: bool = false
+    monitor: i64 = 0
+    class: str
+    title: str
+    initial_class: str
+    initial_title: str
+    pid: i32
+    xwayland: bool = false
+    pinned: bool = false
+    pin_fullscreened: bool = false
+    fullscreen: i64 = 0
+    fullscreen_client: i64 = 0
+    fullscreen_handler: str = ""
+    allowed_over_fullscreen: bool = false
+    grouped: Vec<str> = []
+    tags: Vec<str> = []
+    swallowing: str = "0x0"
+    @std.Json(rename: "focusHistoryID") recent: u64
+    inhibiting_idle: bool = false
+    xdg_tag: str = ""
+    xdg_description: str = ""
+    content_type: str = "none"
+    tearing_hint: bool = false
+    stable_id: str
+}
+
+@derive(std.Json)
+priv struct Bind {
+    locked: bool
+    mouse: bool
+    release: bool
+    repeat: bool
+    @std.Json(rename: "longPress") long_press: bool
+    non_consuming: bool
+    auto_consuming: bool
+    has_description: bool
+    modmask: u32
+    submap: str
+    submap_universal: str
+    key: str
+    keycode: u32
+    catch_all: bool
+    description: str
+    allow_input_capture: bool
+    dispatcher: str
+    arg: str
+}
+
+@derive(std.Json)
+priv struct Workspace {
+    id: i64
+    name: str
+    monitor: str
+    @std.Json(rename: "monitorID") monitor_id: i64 = 0
+    windows: u64
+    hasfullscreen: bool = false
+    lastwindow: str
+    lastwindowtitle: str
+    ispersistent: bool = false
+    @std.Json(rename: "tiledLayout") layout: str = "dwindle"
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Monitor {
+    id: i64 = 0
+    name: str
+    description: str
+    make: str = "Hypoland"
+    model: str
+    serial: str = ""
+    width: i64
+    height: i64
+    physical_width: i64 = 0
+    physical_height: i64 = 0
+    refresh_rate: f64 = 60.0
+    x: i64 = 0
+    y: i64 = 0
+    active_workspace: Ref
+    special_workspace: Ref
+    reserved: Vec<i64>
+    scale: i64 = 1
+    transform: i64 = 0
+    focused: bool = true
+    dpms_status: bool = true
+    vrr: bool = false
+    disabled: bool = false
+    current_format: str = "XRGB8888"
+    mirror_of: str = "none"
+    available_modes: Vec<str>
+}
+
+@derive(std.Json)
+priv struct Version {
+    version: str
+    @std.Json(rename: "hypolandVersion") hypoland: str
+    flags: Vec<str>
+}
+
+@derive(std.Json)
+priv struct Position {
+    x: i64
+    y: i64
+}
+
+@derive(std.Json)
+priv struct Nothing {}
+
+priv fn json<T: std.Json>(x: T) -> str { std.json.encode_pretty_with(x, std.json.PrettyOptions { indent: 4 }) }
+
+priv fn config_errors(p: hypoland.script.Script, f: Format) -> str {
+    if f == .Json { return json(p.errors) }
+    let lines: Vec<str> = []
+    for e in p.errors { lines.push("$e\n") }
+    std.text.join(lines, "")
 }
 
 priv fn hex(x: u64) -> str { std.text.fmt_hex_u64(x, 1) }
@@ -91,157 +213,181 @@ priv fn hex(x: u64) -> str { std.text.fmt_hex_u64(x, 1) }
 priv fn version(f: Format) -> str {
     match f {
         .Text => "Hypoland $VERSION, the port to Blood\n"
-        .Json => "{\n    \"version\": \"$VERSION\",\n    \"hypolandVersion\": \"$VERSION\",\n    \"flags\": [\"blood\"]\n}"
+        .Json => json(Version { version: VERSION, hypoland: VERSION, flags: ["blood"] })
     }
 }
 
 priv fn pointer(s: hypoland.server.Server, f: Format) -> str {
-    let (x, y) = (s.pointer.x.to_i64(), s.pointer.y.to_i64())
+    let at = Position { x: s.pointer.x.to_i64(), y: s.pointer.y.to_i64() }
     match f {
-        .Text => "$x, $y"
-        .Json => "\n{\n    \"x\": $x,\n    \"y\": $y\n}\n"
+        .Text => "${at.x}, ${at.y}"
+        .Json => json(at)
     }
 }
 
 priv fn clients(s: hypoland.server.Server, f: Format) -> str {
-    let all: Vec<str> = []
-    for i in 0..s.windows.len() { all.push(window(s, i, f)) }
-    match f {
-        .Text => std.text.join(all, "")
-        .Json => "[${std.text.join(all, ",")}]"
-    }
+    let all: Vec<Client> = []
+    for i in 0..s.windows.len() { all.push(client(s, i)) }
+    if f == .Json { return json(all) }
+    let texts: Vec<str> = []
+    for c in all { texts.push(client_text(c)) }
+    std.text.join(texts, "")
 }
 
 priv fn active_window(s: hypoland.server.Server, f: Format) -> str {
     if s.focused() is .Some(id) {
-        if s.window_index(id) is .Some(i) { return window(s, i, f) }
+        if s.window_index(id) is .Some(i) {
+            let c = client(s, i)
+            return if f == .Json { json(c) } else { client_text(c) }
+        }
     }
     match f {
         .Text => "Invalid"
-        .Json => "{}"
+        .Json => json(Nothing {})
     }
 }
 
-priv fn window(s: hypoland.server.Server, i: u64, f: Format) -> str {
+priv fn client(s: hypoland.server.Server, i: u64) -> Client {
     let id = hex(s.windows[i].id)
     let surface = s.windows[i].surface
     let r = s.windows[i].rect
-    let (x, y, w, h) = (r.x.to_i64(), r.y.to_i64(), r.w.to_i64(), r.h.to_i64())
     let ws = s.windows[i].workspace
-    let pid = s.clients[s.surfaces[surface].client].pid
-    let title = s.surfaces[surface].title.clone()
-    let class = s.surfaces[surface].app_id.clone()
-    let title0 = s.windows[i].initial_title.clone()
-    let class0 = s.windows[i].initial_class.clone()
     let recent = 0u64
     for k in 0..s.history.len() {
         if s.history[k] == s.windows[i].id { recent = s.history.len() - k - 1 }
     }
-    if f == Format.Text {
-        return std.text.join([
-            "Window $id -> $title:", "mapped: 1", "hidden: 0", "visible: 1", "acceptsInput: 1", "at: $x,$y", "size: $w,$h"
-            "workspace: $ws ($ws)", "floating: 0", "monitor: 0", "class: $class", "title: $title", "initialClass: $class0"
-            "initialTitle: $title0", "pid: $pid", "xwayland: 0", "pinned: 0", "pinFullscreened: 0", "fullscreen: 0"
-            "fullscreenClient: 0", "fullscreenHandler: ", "allowedOverFullscreen: 0", "grouped: 0", "tags: ", "swallowing: 0"
-            "focusHistoryID: $recent", "inhibitingIdle: 0", "xdgTag: ", "xdgDescription: ", "contentType: none"
-            "tearingHint: 0", "stableID: $id\n\n"
-        ], "\n\t")
+    Client {
+        address: "0x$id"
+        at: [r.x.to_i64(), r.y.to_i64()]
+        size: [r.w.to_i64(), r.h.to_i64()]
+        workspace: Ref { id: ws, name: "$ws" }
+        class: s.surfaces[surface].app_id.clone()
+        title: s.surfaces[surface].title.clone()
+        initial_class: s.windows[i].initial_class.clone()
+        initial_title: s.windows[i].initial_title.clone()
+        pid: s.clients[s.surfaces[surface].client].pid
+        recent: recent
+        stable_id: id
     }
-    object([
-        "\"address\": \"0x$id\"", "\"mapped\": true", "\"hidden\": false", "\"visible\": true", "\"acceptsInput\": true"
-        "\"at\": [$x, $y]", "\"size\": [$w, $h]", "\"workspace\": {\n        \"id\": $ws,\n        \"name\": \"$ws\"\n    }"
-        "\"floating\": false", "\"monitor\": 0", "\"class\": \"${esc(class)}\"", "\"title\": \"${esc(title)}\""
-        "\"initialClass\": \"${esc(class0)}\"", "\"initialTitle\": \"${esc(title0)}\"", "\"pid\": $pid", "\"xwayland\": false"
-        "\"pinned\": false", "\"pinFullscreened\": false", "\"fullscreen\": 0", "\"fullscreenClient\": 0"
-        "\"fullscreenHandler\": \"\"", "\"allowedOverFullscreen\": false", "\"grouped\": []", "\"tags\": []"
-        "\"swallowing\": \"0x0\"", "\"focusHistoryID\": $recent", "\"inhibitingIdle\": false", "\"xdgTag\": \"\""
-        "\"xdgDescription\": \"\"", "\"contentType\": \"none\"", "\"tearingHint\": false", "\"stableId\": \"$id\""
-    ])
+}
+
+priv fn client_text(c: Client) -> str {
+    std.text.join([
+        "Window ${c.stable_id} -> ${c.title}:", "mapped: 1", "hidden: 0", "visible: 1", "acceptsInput: 1"
+        "at: ${c.at[0]},${c.at[1]}", "size: ${c.size[0]},${c.size[1]}", "workspace: ${c.workspace.id} (${c.workspace.name})"
+        "floating: 0", "monitor: 0", "class: ${c.class}", "title: ${c.title}", "initialClass: ${c.initial_class}"
+        "initialTitle: ${c.initial_title}", "pid: ${c.pid}", "xwayland: 0", "pinned: 0", "pinFullscreened: 0", "fullscreen: 0"
+        "fullscreenClient: 0", "fullscreenHandler: ", "allowedOverFullscreen: 0", "grouped: 0", "tags: ", "swallowing: 0"
+        "focusHistoryID: ${c.recent}", "inhibitingIdle: 0", "xdgTag: ", "xdgDescription: ", "contentType: none"
+        "tearingHint: 0", "stableID: ${c.stable_id}\n\n"
+    ], "\n\t")
 }
 
 priv fn binds(s: hypoland.server.Server, f: Format) -> str {
-    let all: Vec<str> = []
-    for one in s.binds.all {
-        let b = one.clone()
-        let (key, code, all_keys) = (b.key_name(), b.key_code(), b.has(hypoland.server.CATCH_ALL))
-        let about = b.description.clone() ?? ""
-        if f == .Text {
-            all.push(std.text.join([
-                "bind", "flags: ${hypoland.server.flag_names(b.flags)}", "modmask: ${b.mods}", "submap: ${b.submap}"
-                "key: ${if key.is_empty() { b.display.clone() } else { key }}", "keycode: $code", "catchall: $all_keys"
-                "description: $about", "dispatcher: ${b.handler}", "arg: ${b.id}\n\n"
-            ], "\n\t"))
-            continue
-        }
-        all.push("\n${object([
-            "\"locked\": ${b.has(hypoland.server.LOCKED)}", "\"mouse\": ${b.has(hypoland.server.MOUSE)}"
-            "\"release\": ${b.has(hypoland.server.RELEASE)}", "\"repeat\": ${b.has(hypoland.server.REPEAT)}"
-            "\"longPress\": ${b.has(hypoland.server.LONG_PRESS)}", "\"non_consuming\": ${b.has(hypoland.server.NON_CONSUMING)}"
-            "\"auto_consuming\": ${b.has(hypoland.server.AUTO_CONSUMING)}", "\"has_description\": ${b.description.is_some()}"
-            "\"modmask\": ${b.mods}", "\"submap\": \"${esc(b.submap)}\""
-            "\"submap_universal\": \"${b.has(hypoland.server.SUBMAP_UNIVERSAL)}\"", "\"key\": \"${esc(key)}\"", "\"keycode\": $code"
-            "\"catch_all\": $all_keys", "\"description\": \"${esc(about)}\""
-            "\"allow_input_capture\": ${b.has(hypoland.server.ALLOW_INPUT_CAPTURE)}", "\"dispatcher\": \"${esc(b.handler)}\""
-            "\"arg\": \"${b.id}\""
-        ])}")
+    if f == .Json {
+        let all: Vec<Bind> = []
+        for b in s.binds.all { all.push(bind(b)) }
+        return json(all)
     }
-    if f == .Text { std.text.join(all, "") } else { "[${std.text.join(all, ",")}]" }
+    let all: Vec<str> = []
+    for b in s.binds.all {
+        let key = b.key_name()
+        let about = b.description.clone() ?? ""
+        all.push(std.text.join([
+            "bind", "flags: ${hypoland.server.flag_names(b.flags)}", "modmask: ${b.mods}", "submap: ${b.submap}"
+            "key: ${if key.is_empty() { b.display.clone() } else { key }}", "keycode: ${b.key_code()}"
+            "catchall: ${b.has(hypoland.server.CATCH_ALL)}", "description: $about", "dispatcher: ${b.handler}", "arg: ${b.id}\n\n"
+        ], "\n\t"))
+    }
+    std.text.join(all, "")
 }
 
-priv fn object(fields: Vec<str>) -> str { "{\n    ${std.text.join(fields, ",\n    ")}\n}" }
+priv fn bind(b: hypoland.server.Bind) -> Bind {
+    Bind {
+        locked: b.has(hypoland.server.LOCKED)
+        mouse: b.has(hypoland.server.MOUSE)
+        release: b.has(hypoland.server.RELEASE)
+        repeat: b.has(hypoland.server.REPEAT)
+        long_press: b.has(hypoland.server.LONG_PRESS)
+        non_consuming: b.has(hypoland.server.NON_CONSUMING)
+        auto_consuming: b.has(hypoland.server.AUTO_CONSUMING)
+        has_description: b.description.is_some()
+        modmask: b.mods
+        submap: b.submap.clone()
+        submap_universal: "${b.has(hypoland.server.SUBMAP_UNIVERSAL)}"
+        key: b.key_name()
+        keycode: b.key_code()
+        catch_all: b.has(hypoland.server.CATCH_ALL)
+        description: b.description.clone() ?? ""
+        allow_input_capture: b.has(hypoland.server.ALLOW_INPUT_CAPTURE)
+        dispatcher: b.handler.clone()
+        arg: "${b.id}"
+    }
+}
 
 priv fn workspaces(s: hypoland.server.Server, f: Format) -> str {
-    let all: Vec<str> = []
-    for i in 0..s.workspaces.len() { all.push(workspace(s, i, f)) }
-    match f {
-        .Text => std.text.join(all, "")
-        .Json => "[${std.text.join(all, ",")}]"
-    }
+    let all: Vec<Workspace> = []
+    for i in 0..s.workspaces.len() { all.push(workspace(s, i)) }
+    if f == .Json { return json(all) }
+    let texts: Vec<str> = []
+    for w in all { texts.push(workspace_text(w)) }
+    std.text.join(texts, "")
 }
 
-priv fn workspace(s: hypoland.server.Server, i: u64, f: Format) -> str {
+priv fn active_workspace(s: hypoland.server.Server, f: Format) -> str {
+    let .Some(i) = s.workspace_index(s.active) else { return "internal error" }
+    let w = workspace(s, i)
+    if f == .Json { json(w) } else { workspace_text(w) }
+}
+
+priv fn workspace(s: hypoland.server.Server, i: u64) -> Workspace {
     let id = s.workspaces[i].id
     let count = 0u64
     for w in s.windows {
         if w.workspace == id { count += 1 }
     }
     let last = s.last_on(id) ?? 0
-    let title = if s.window_index(last) is .Some(k) { s.surfaces[s.windows[k].surface].title.clone() } else { "" }
-    let name = s.output.clone()
-    match f {
-        .Text => std.text.join([
-            "workspace ID $id ($id) on monitor $name:", "monitorID: 0", "windows: $count", "hasfullscreen: 0"
-            "lastwindow: 0x${hex(last)}", "lastwindowtitle: $title", "ispersistent: 0", "tiledLayout: dwindle\n\n"
-        ], "\n\t")
-        .Json => object([
-            "\"id\": $id", "\"name\": \"$id\"", "\"monitor\": \"$name\"", "\"monitorID\": 0", "\"windows\": $count"
-            "\"hasfullscreen\": false", "\"lastwindow\": \"0x${hex(last)}\"", "\"lastwindowtitle\": \"${esc(title)}\""
-            "\"ispersistent\": false", "\"tiledLayout\": \"dwindle\""
-        ])
+    Workspace {
+        id: id
+        name: "$id"
+        monitor: s.output.clone()
+        windows: count
+        lastwindow: "0x${hex(last)}"
+        lastwindowtitle: if s.window_index(last) is .Some(k) { s.surfaces[s.windows[k].surface].title.clone() } else { "" }
     }
 }
 
+priv fn workspace_text(w: Workspace) -> str {
+    std.text.join([
+        "workspace ID ${w.id} (${w.name}) on monitor ${w.monitor}:", "monitorID: 0", "windows: ${w.windows}", "hasfullscreen: 0"
+        "lastwindow: ${w.lastwindow}", "lastwindowtitle: ${w.lastwindowtitle}", "ispersistent: 0", "tiledLayout: dwindle\n\n"
+    ], "\n\t")
+}
+
 priv fn monitor(s: hypoland.server.Server, f: Format) -> str {
-    let name = s.output.clone()
     let (w, h, ws) = (s.frame.w, s.frame.h, s.active)
-    let (model, about) = (s.model(), s.description())
+    let m = Monitor {
+        name: s.output.clone()
+        description: s.description()
+        model: s.model()
+        width: w
+        height: h
+        active_workspace: Ref { id: ws, name: "$ws" }
+        special_workspace: Ref { id: 0, name: "" }
+        reserved: [0, 0, 0, 0]
+        available_modes: ["${w}x$h@60.00Hz"]
+    }
     match f {
         .Text => std.text.join([
-            "Monitor $name (ID 0):", "${w}x$h@60.00000 at 0x0", "description: $about", "make: Hypoland"
-            "model: $model", "physical size (mm): 0x0", "serial: ", "active workspace: $ws ($ws)", "special workspace: 0 ()"
+            "Monitor ${m.name} (ID 0):", "${w}x$h@60.00000 at 0x0", "description: ${m.description}", "make: Hypoland"
+            "model: ${m.model}", "physical size (mm): 0x0", "serial: ", "active workspace: $ws ($ws)", "special workspace: 0 ()"
             "reserved: 0 0 0 0", "scale: 1", "transform: 0", "focused: yes", "dpmsStatus: 1", "vrr: false"
             "disabled: false", "currentFormat: XRGB8888", "mirrorOf: none", "availableModes: ${w}x$h@60.00Hz\n\n"
         ], "\n\t")
-        .Json => "[${object([
-            "\"id\": 0", "\"name\": \"$name\"", "\"description\": \"$about\"", "\"make\": \"Hypoland\""
-            "\"model\": \"$model\"", "\"serial\": \"\"", "\"width\": $w", "\"height\": $h", "\"physicalWidth\": 0"
-            "\"physicalHeight\": 0", "\"refreshRate\": 60.00000", "\"x\": 0", "\"y\": 0"
-            "\"activeWorkspace\": {\n        \"id\": $ws,\n        \"name\": \"$ws\"\n    }"
-            "\"specialWorkspace\": {\n        \"id\": 0,\n        \"name\": \"\"\n    }", "\"reserved\": [0, 0, 0, 0]"
-            "\"scale\": 1", "\"transform\": 0", "\"focused\": true", "\"dpmsStatus\": true", "\"vrr\": false"
-            "\"disabled\": false", "\"currentFormat\": \"XRGB8888\"", "\"mirrorOf\": \"none\""
-            "\"availableModes\": [\"${w}x$h@60.00Hz\"]"
-        ])}]"
+        .Json => {
+            let all: Vec<Monitor> = [m]
+            json(all)
+        }
     }
 }
 
