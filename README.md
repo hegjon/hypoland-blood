@@ -25,12 +25,13 @@ with `--size 1920x1080` for the size of the output. It prints the `WAYLAND_DISPL
 | `server.blood` | windows, workspaces and focus from `src/desktop`, `src/state`, `src/config/shared/actions` |
 | `seat.blood` | `src/managers/SeatManager.cpp`, `src/managers/input/InputManager.cpp`, `src/protocols/core/Seat.cpp` |
 | `host.blood` | `subprojects/aquamarine/src/backend/Wayland.cpp`, with shared memory for dmabufs |
+| `keys.blood` | `src/keybinds`, with the parts of `tests/keybinds` that apply |
 | `requests.blood` | `src/protocols`: core, xdg-shell, xdg-output, xdg-decoration, viewporter, wlr-screencopy |
-| `ipc.blood` | `src/ipc/s1`: `clients`, `activewindow`, `workspaces`, `activeworkspace`, `monitors`, `cursorpos`, `version`, `--batch`, each also with `-j` |
+| `ipc.blood` | `src/ipc/s1`: `clients`, `activewindow`, `workspaces`, `activeworkspace`, `monitors`, `cursorpos`, `binds`, `submap`, `version`, `--batch`, each also with `-j` |
 | `script.blood`, `prelude.blood`, `config.blood` | `src/config/lua`: the config file, `eval`, `repl`, `dispatch`, `reload` and `configerrors` |
 | `render.blood` | `src/render`, in software |
 | `wire.blood`, `proto/` | libwayland and hyprwayland-scanner |
-| `c/` | what Blood's std lacks: descriptors over sockets, client memory, signals |
+| `c/` | what Blood's std lacks: descriptors over sockets, client memory, signals; and libxkbcommon for the names of keys |
 
 The config is Lua, run by Blood's own [lua](https://github.com/anomalyco/blood/tree/dev/pkg/lua) package.
 That is 5.1 with a part of the libraries, where Hypoland has all of 5.5: `//` and the newer escapes in
@@ -42,13 +43,19 @@ to its end. Omarchy's config of 72 modules loads in about 0.1 s.
 Functions of `hl` that are not ported do nothing, and are listed at the start. Without `--config` no file
 is read, also not `~/.config/hypr/hyprland.lua`.
 
-The dispatchers: `focus`, `window.{close,move,swap}`, `layout`, `cursor.move`, `exec_cmd`, `exit`,
-`no_op`. The options are in `config.blood`. Everything else answers with an error.
+The dispatchers: `focus`, `window.{close,move,swap,resize,cycle_next,bring_to_top,alter_zorder}`, `layout`,
+`submap`, `cursor.move`, `exec_cmd`, `reload_config`, `exit`, `no_op`. The options are in `config.blood`.
+Everything else answers with an error.
+
+`hl.bind` takes every flag: chords, sides of modifiers, release, repeating, long presses, click and drag,
+the wheel, submaps and `catchall`. `resolve_binds_by_sym` is not there, so symbols are those of the first
+layout, and `locked`, `dont_inhibit` and `allow_input_capture` are only listed, as there is nothing yet that
+they make a difference to. The compositor outside comes first: keys that it binds itself do not get here.
 
 ## What is not
 
 Output on a screen (DRM/KMS), GPU rendering and client GPU buffers (dmabuf), so EGL and Vulkan
-clients fall back or fail; libinput, so input only comes from the compositor outside; key binds, touch,
+clients fall back or fail; libinput, so input only comes from the compositor outside; touch,
 the clipboard, dragging, pointer locks and cursor themes; focus going to what ends up under the pointer
 when the layout changes;
 floating, fullscreen, pinned, grouped and special-workspace windows; the master, scrolling and
@@ -63,6 +70,7 @@ lock; the event socket (`.socket2.sock`); plugins.
   own. Also malformed clients, descriptor leaks, idle CPU and clean exit.
 - `scripts/nested.py`: the window, keyboard and mouse, in a compositor that is part of the test and
   strict about the protocol. foot runs inside and writes down what it gets.
+- `scripts/binds.py`: key binds in that same compositor: which run, and which keys foot still gets.
 - `scripts/lua.py`: configs with modules, errors and commands, and Lua from hyprctl.
 - `scripts/fuzz.py`: many clients sending well-formed messages with random contents. The server must
   not end, hang or leak.
@@ -71,7 +79,11 @@ lock; the event socket (`.socket2.sock`); plugins.
   Firefox, Ladybird, Folio, Flea, a GTK 4 window and twelve of weston's demos.
 - `scripts/compare.py`: runs a C++ Hypoland nested beside the port, sends both the same random
   dispatches, and compares every window's position and size, the focus, the workspace and the
-  pointer after each one. Needs a Wayland session with Hypoland installed.
+  pointer after each one. Needs a Wayland session with Hypoland installed. It leaves out going to the last
+  window where a closed one is in the way: Hypoland 0.4.0 keeps the window that was closed last in its
+  history, so that does nothing there, while the port goes to the last one that is still open.
+- `scripts/compare_binds.py`: gives both the same random binds and, from a virtual keyboard, the same keys,
+  and compares after each key which binds ran and the submap, and in the end what foot was typed.
 
 On 2026-12-31 the port and Hypoland 0.4.0 were the same through 200 runs of 100 random dispatches,
 with `force_split` 0, 1 and 2, `preserve_split` on and off and `smart_split` on and off, on four

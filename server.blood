@@ -230,6 +230,8 @@ pub struct Config {
     pub follow_mouse: i64 = 1
     pub repeat_rate: i64 = 25
     pub repeat_delay: i64 = 600
+    pub scroll_event_delay: i64 = 300
+    pub drag_threshold: i64 = 0
 }
 
 pub const MIN_SIZE: i64 = 64
@@ -254,6 +256,11 @@ pub struct Server {
     pub popups: Vec<u64>
     pub pointer: hypoland.geom.Point
     pub seat: Seat
+    pub binds: Binds = Binds {}
+    /// The workspace that was shown before, 0 if there was none.
+    pub former: i64 = 0
+    /// The config has to be read again.
+    pub reload: bool = false
     /// The window we are in, if any. Without one the output is only seen in screenshots.
     pub host: Host
     pub output: str = "HEADLESS-1"
@@ -432,7 +439,7 @@ pub fn Server.last_on(s: Server, workspace: i64) -> Option<u64> {
 }
 
 /// The oldest window of a workspace.
-priv fn Server.first_on(s: Server, workspace: i64) -> Option<u64> {
+pub fn Server.first_on(s: Server, workspace: i64) -> Option<u64> {
     for w in s.windows {
         if w.workspace == workspace { return .Some(w.id) }
     }
@@ -572,6 +579,7 @@ priv fn Server.drop_empty(mut s: Server) {
 pub fn Server.show_workspace(mut s: Server, id: i64) {
     if id == s.active { return }
     let _ = s.workspace(id)
+    s.former = s.active
     s.active = id
     s.current = 0
     if s.candidate(id) is .Some(w) { s.focus(w) }
@@ -593,6 +601,13 @@ pub fn Server.focus(mut s: Server, id: u64) {
     s.history.retain { h => h != id }
     s.history.push(id)
     s.arrange()
+}
+
+/// Focuses a window and puts the pointer in it, unless it has the focus already: `switchToWindow`.
+pub fn Server.switch_to(mut s: Server, id: u64) {
+    if s.focused() == .Some(id) { return }
+    s.focus(id)
+    s.warp(id)
 }
 
 /// Puts the pointer in the middle of a window, as every change by a dispatcher does.
@@ -631,6 +646,40 @@ pub fn Server.send_to(mut s: Server, id: u64, to: i64, follow: bool) {
     }
     s.drop_empty()
     s.arrange()
+}
+
+/// Moves a border of a window, by `to` or until it has that size.
+pub fn Server.resize_window(mut s: Server, id: u64, to: hypoland.geom.Point, relative: bool) {
+    let .Some(i) = s.window_index(id) else { return }
+    let .Some(w) = s.workspace_index(s.windows[i].workspace) else { return }
+    let r = s.windows[i].rect
+    let delta = if relative { to } else { hypoland.geom.Point { x: to.x - r.w, y: to.y - r.h } }
+    s.workspaces[w].tree.resize(id, delta, hypoland.dwindle.Edges {}, s.work_area(), s.config.dwindle)
+    s.arrange()
+}
+
+/// The next or previous window on the workspace, from the bottom to the top of the stack.
+pub fn Server.after(s: Server, id: Option<u64>, forward: bool) -> Option<u64> {
+    let .Some(from) = id else { return s.first_on(s.active) }
+    let .Some(at) = s.window_index(from) else { return .None }
+    let n = s.windows.len()
+    for k in 1..n {
+        let i = (at + if forward { k } else { n - k }) % n
+        if s.windows[i].workspace == s.windows[at].workspace { return .Some(s.windows[i].id) }
+    }
+    .None
+}
+
+/// Puts a window above or below all others.
+pub fn Server.alter_order(mut s: Server, id: u64, top: bool) {
+    let .Some(i) = s.window_index(id) else { return }
+    let .Some(w) = s.windows.try_remove(i) else { return }
+    let all: Vec<Window> = []
+    if !top { all.push(w.clone()) }
+    all.append_move(std.mem.replace(mut s.windows, Vec.new<Window>()))
+    if top { all.push(w) }
+    s.windows = all
+    s.seat.stale = true
 }
 
 /// The neighbour of a window in a direction that had the focus last (`focus_preferred_method = 0`).

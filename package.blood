@@ -4,7 +4,7 @@ Package {
     entry: "hypoland.main"
     ffi: Ffi {
         symbols: ["hl_*"]
-        common: Link { c_sources: ["c/sock.c", "c/sys.c"] }
+        common: Link { c_sources: ["c/sock.c", "c/sys.c"], libs: ["xkbcommon"] }
     }
     toolchain: "0.0.28"
     deps: [Dep { name: "lua", source: .Blood }]

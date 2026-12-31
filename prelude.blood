@@ -164,7 +164,7 @@ end
 local MT, factories = "HL.Dispatcher", {}
 local dispatcher = {
   __metatable = MT,
-  __tostring = function(d) return "HL.Dispatcher(" .. d.name .. ")" end,
+  __tostring = function(d) return "HL.Dispatcher(" .. d.name:match("[^.]+$") .. ")" end,
   __call = function() error("dispatcher objects cannot be called directly; use hl.dispatch(dispatcher)", 0) end,
 }
 local function dispatchers(into, prefix, names)
@@ -195,10 +195,20 @@ local function result(reply)
   return { ok = false, error = message, level = level }
 end
 
-function hl.dispatch(d)
+-- tells what is wrong with a dispatcher, if anything is
+local function refused(who, d)
   if factories[d] then
-    return wrong("hl.dispatch: dispatcher factory supplied instead of a dispatcher; call the factory first (missing parentheses?)")
-  elseif type(d) == "function" then
+    wrong(who .. ": dispatcher factory supplied instead of a dispatcher; call the factory first (missing parentheses?)")
+    return true
+  elseif type(d) ~= "function" and getmetatable(d) ~= MT then
+    wrong(who .. ": expected a dispatcher (e.g. hl.dsp.window.close()) or a lua function")
+    return true
+  end
+end
+
+function hl.dispatch(d)
+  if refused("hl.dispatch", d) then return end
+  if type(d) == "function" then
     local ok, value = pcall(d)
     if not ok then
       wrong("hl.dispatch: " .. tostring(value))
@@ -206,10 +216,89 @@ function hl.dispatch(d)
     end
     if value == nil then return result("ok") end
     return value
-  elseif getmetatable(d) ~= MT then
-    return wrong("hl.dispatch: expected a dispatcher (e.g. hl.dsp.window.close()) or a lua function")
   end
   return result(host("dispatch", d.name, unpack(d.args, 1, d.n)))
+end
+
+-- keys.blood has the binds, and finds what they do here by their ids
+local binds, submap, reset = {}, "", ""
+local methods = {
+  set_enabled = function(b, on) host("enable_bind", b[1], on) end,
+  is_enabled = function(b) return b.enabled end,
+  remove = function(b)
+    host("remove_bind", b[1])
+    binds[b[1]] = nil
+  end,
+}
+methods.unbind = methods.remove
+local keybind = {
+  __metatable = "HL.Keybind",
+  __index = function(b, key) return methods[key] or (host("bind_info", rawget(b, 1)) or {})[key] end,
+  __eq = function(a, b) return rawget(a, 1) == rawget(b, 1) end,
+  __tostring = function(b)
+    return "HL.Keybind(" .. (host("bind_info", rawget(b, 1)) and rawget(b, 1) or "expired") .. ")"
+  end,
+}
+
+function hl.bind(keys, d, options)
+  if type(keys) ~= "string" then return wrong("bind: bad argument 1: string expected, got " .. type(keys)) end
+  if refused("hl.bind", d) then return end
+  local id, message = host("bind", keys, submap, reset, tostring(d), type(options) == "table" and options or {})
+  if not id then return wrong("hl.bind: " .. message) end
+  binds[id] = d
+  return setmetatable({ id }, keybind)
+end
+
+function hl.unbind(...)
+  local keys = ...
+  if type(keys) ~= "string" then return wrong("unbind: bad argument 1: string expected, got " .. type(keys)) end
+  if keys == "all" and select("#", ...) == 1 then
+    binds = {}
+    return host("clear_binds")
+  end
+  for _, id in ipairs(host("unbind", keys)) do binds[id] = nil end
+end
+
+function hl.define_submap(name, to, define)
+  if type(name) ~= "string" then return wrong("define_submap: bad argument 1: string expected, got " .. type(name)) end
+  if define == nil then to, define = "", to end
+  if type(define) ~= "function" then error("bad argument #2 to 'define_submap' (function expected)", 0) end
+  local before, before_reset = submap, reset
+  submap, reset = name, to
+  local ok, message = pcall(define)
+  submap, reset = before, before_reset
+  if not ok then wrong('hl.define_submap: error in submap "' .. name .. '": ' .. tostring(message)) end
+end
+
+function hl.get_current_submap() return host("submap") end
+
+function hl.is_key_down(key)
+  if type(key) ~= "number" and type(key) ~= "string" then
+    return wrong("hl.is_key_down: bad argument 1: expected integer or string")
+  end
+  local down = host("is_down", key)
+  if down == nil then
+    return wrong('Unknown keysym: "' .. key .. '"' .. (key == "Enter" and ', did you mean "Return"?' or ""))
+  end
+  return down
+end
+
+-- returns whether it worked, and whether clients get the key all the same
+function __bind(id)
+  local d, value = binds[id], nil
+  if d == nil then return false, false end
+  if type(d) == "function" then
+    local ok
+    ok, value = pcall(d)
+    if not ok then
+      wrong("error in keybind lambda: " .. tostring(value))
+      return false, false
+    end
+  else
+    value = hl.dispatch(d)
+  end
+  if type(value) ~= "table" then return true, false end
+  return value.ok ~= false, value.pass_event and true or false
 end
 
 function hl.config(options)
@@ -288,10 +377,10 @@ function __fire(event)
 end
 
 for name, methods in pairs({
-  bind = "remove set_enabled", unbind = "", define_submap = "", timer = "set_enabled set_timeout",
+  timer = "set_enabled set_timeout",
   device = "", monitor = "", window_rule = "set_enabled", layer_rule = "set_enabled", workspace_rule = "set_enabled",
   permission = "", gesture = "", curve = "", animation = "", notification = "dismiss",
-  clear_crashed_lockscreen = "", exec_scheduled_prop_refresh_immediately = "", is_key_down = "",
+  clear_crashed_lockscreen = "", exec_scheduled_prop_refresh_immediately = "",
 }) do
   local list = {}
   for method in methods:gmatch("%S+") do list[#list + 1] = method end

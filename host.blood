@@ -97,13 +97,13 @@ pub fn Server.lose_host(mut s: Server, why: str) {
 }
 
 /// Handles every whole message in `data` and returns how many bytes that was.
-pub fn Server.receive_host(mut s: Server, data: [u8], mut fds: hypoland.wire.Fds, ms: u32) -> u64
-    needs { hypoland.Sys } fails { ProtoError } {
+pub fn Server.receive_host(mut s: Server, mut p: hypoland.script.Script, data: [u8], mut fds: hypoland.wire.Fds, ms: u32) -> u64
+    needs { hypoland.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ProtoError } {
     let at = 0u64
     while at < data.len() {
         try {
             let .Some(h) = hypoland.wire.next(data[at..])? else { return at }
-            s.on_host(h, data[at + hypoland.wire.HEADER..at + h.size], mut fds, ms)?
+            s.on_host(mut p, h, data[at + hypoland.wire.HEADER..at + h.size], mut fds, ms)?
             at += h.size
         } catch {
             ProtoError { object, code, message } => fail ProtoError { object: object, code: code, message: message }
@@ -114,8 +114,9 @@ pub fn Server.receive_host(mut s: Server, data: [u8], mut fds: hypoland.wire.Fds
 }
 
 /// Handles one event of the other compositor.
-priv fn Server.on_host(mut s: Server, h: hypoland.wire.Header, body: [u8], mut fds: hypoland.wire.Fds, ms: u32)
-    needs { hypoland.Sys } fails { ProtoError, hypoland.wire.WireError } {
+priv fn Server.on_host(
+    mut s: Server, mut p: hypoland.script.Script, h: hypoland.wire.Header, body: [u8], mut fds: hypoland.wire.Fds, ms: u32
+) needs { hypoland.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ProtoError, hypoland.wire.WireError } {
     let c = s.host.slot
     let op = h.opcode
     let id = h.object
@@ -159,8 +160,8 @@ priv fn Server.on_host(mut s: Server, h: hypoland.wire.Header, body: [u8], mut f
         .Seat => if hypoland.client.WlSeat.decode(op, mut r, mut fds)? is .Capabilities { capabilities } {
             s.host_devices(capabilities)
         }
-        .Pointer => s.on_host_pointer(hypoland.client.WlPointer.decode(op, mut r, mut fds)?, ms)
-        .Keyboard => s.on_host_keyboard(hypoland.client.WlKeyboard.decode(op, mut r, mut fds)?, ms)
+        .Pointer => s.on_host_pointer(mut p, hypoland.client.WlPointer.decode(op, mut r, mut fds)?, ms)
+        .Keyboard => s.on_host_keyboard(mut p, hypoland.client.WlKeyboard.decode(op, mut r, mut fds)?, ms)
         .Other => {}
     }
 }
@@ -235,7 +236,8 @@ priv fn Server.host_devices(mut s: Server, capabilities: u32) {
     s.set_devices(pointer, keyboard)
 }
 
-priv fn Server.on_host_pointer(mut s: Server, e: hypoland.client.WlPointer, ms: u32) {
+priv fn Server.on_host_pointer(mut s: Server, mut p: hypoland.script.Script, e: hypoland.client.WlPointer, ms: u32)
+    needs { hypoland.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     match e {
         .Enter { serial, surface_x, surface_y, .. } => {
             s.host.enter = serial
@@ -245,7 +247,7 @@ priv fn Server.on_host_pointer(mut s: Server, e: hypoland.client.WlPointer, ms: 
         .Leave { .. } => s.host.enter = 0
         .Motion { time, surface_x, surface_y } => s.pointer_to(ms, time, surface_x, surface_y)
         .Warp { surface_x, surface_y } => s.pointer_to(ms, ms, surface_x, surface_y)
-        .Button { time, button, state, .. } => s.button(time, button, state != 0)
+        .Button { time, button, state, .. } => s.button(mut p, time, button, state != 0)
         .AxisSource { axis_source } => s.host.axis_source = axis_source
         .Axis { time, axis, value } => {
             s.seat.scrolled_at = time
@@ -267,8 +269,13 @@ priv fn Server.on_host_pointer(mut s: Server, e: hypoland.client.WlPointer, ms: 
         .AxisRelativeDirection { .. } => {}
         .Frame => {
             let axes = std.mem.replace(mut s.host.axes, Vec.new<Scroll>())
-            for i in 0..axes.len() { axes[i].source = s.host.axis_source }
-            if !axes.is_empty() { s.scroll(s.seat.scrolled_at, axes) }
+            let passed: Vec<Scroll> = []
+            for i in 0..axes.len() {
+                let a = axes[i].clone()
+                a.source = s.host.axis_source
+                if s.bind_wheel(mut p, a) { passed.push(a) }
+            }
+            if !passed.is_empty() { s.scroll(s.seat.scrolled_at, passed) }
             s.host.axis_source = 0
         }
     }
@@ -283,7 +290,8 @@ priv fn Server.host_axis(mut s: Server, axis: u32) -> u64 {
     s.host.axes.len() - 1
 }
 
-priv fn Server.on_host_keyboard(mut s: Server, e: hypoland.client.WlKeyboard, ms: u32) needs { hypoland.Sys } {
+priv fn Server.on_host_keyboard(mut s: Server, mut p: hypoland.script.Script, e: hypoland.client.WlKeyboard, ms: u32)
+    needs { hypoland.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     match e {
         .Keymap { format, fd, size } => {
             if format == hypoland.proto.WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 {
@@ -295,7 +303,7 @@ priv fn Server.on_host_keyboard(mut s: Server, e: hypoland.client.WlKeyboard, ms
         // keys that are down already were pressed for another window
         .Enter { .. } => {}
         .Leave { .. } => s.release_keys(ms)
-        .Key { time, key, state, .. } => s.key(time, key, state != 0)
+        .Key { time, key, state, .. } => if s.bind_key(mut p, time, key, state != 0) { s.key(time, key, state != 0) }
         .Modifiers { mods_depressed, mods_latched, mods_locked, group, .. } => {
             s.modifiers(Mods { depressed: mods_depressed, latched: mods_latched, locked: mods_locked, group: group })
         }

@@ -8,6 +8,7 @@ keep its behaviour and reply texts. README.md lists which file comes from where 
 - `scripts/e2e.py` after every change to the server; it needs foot, grim and hyprctl.
 - `scripts/nested.py` after a change to `host.blood` or `seat.blood`. A real Hypoland outside does things it
   does not, so try that on a lab machine too: `wtype` and `hl.dsp.cursor.move` outside are the input.
+- `scripts/binds.py` after a change to `keys.blood` or `seat.blood`, and `scripts/compare_binds.py` on a lab machine.
 - `scripts/lua.py` after a change to `script.blood`, `prelude.blood` or `config.blood`. Never load a real config
   in a live session: it starts programs. A container without network will do.
 - `scripts/fuzz.py` after a change to `requests.blood` or `wire.blood`.

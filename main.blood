@@ -165,7 +165,7 @@ priv fn remove_tree(dir: str) needs { std.sys.Fs } {
 priv fn readable() -> std.sys.Interest { std.sys.Interest.of(.Readable) }
 
 priv fn serve(mut s: hypoland.server.Server, mut script: hypoland.script.Script, wayland: i32, ipc: i32, signals: i32)
-    needs { Sys, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
+    needs { Sys, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
     let p = std.sys.Poll.open()?
     std.sys.Poll.register(mut p, wayland, std.sys.Token { raw: WAYLAND }, readable())?
     std.sys.Poll.register(mut p, ipc, std.sys.Token { raw: IPC }, readable())?
@@ -181,10 +181,12 @@ priv fn serve(mut s: hypoland.server.Server, mut script: hypoland.script.Script,
     let next_frame = start
 
     while !s.quit {
+        let due = s.next_timer()
+        if !s.host.on && s.wants_frame() { due = .Some(std.num.min(due ?? next_frame, next_frame)) }
         let timeout: Option<u64> = .None
-        if !s.host.on && s.wants_frame() {
+        if due is .Some(at) {
             let now = std.sys.Clock.now()
-            timeout = .Some(if next_frame > now { next_frame - now } else { 0 })
+            timeout = .Some(if at > now { at - now } else { 0 })
         }
         let _ = std.sys.Poll.wait(mut p, mut events, timeout)?
         // as in the events that are passed on from outside
@@ -206,6 +208,12 @@ priv fn serve(mut s: hypoland.server.Server, mut script: hypoland.script.Script,
             }
         }
 
+        s.run_timers(mut script, std.sys.Clock.now())
+        if s.reload {
+            s.reload = false
+            script.load(mut s)
+        }
+        for line in std.mem.replace(mut script.log, Vec.new<str>()) { std.sys.Stdio.eprintln(line) }
         s.sync_keyboard()
         if s.seat.stale { s.refresh_pointer(ms) }
         let now = std.sys.Clock.now()
@@ -279,7 +287,7 @@ priv fn read_client(mut s: hypoland.server.Server, mut script: hypoland.script.S
     }
     let fds = std.mem.replace(mut s.clients[c].fds, hypoland.wire.Fds { queue: [] })
     if s.clients[c].peer is .Host {
-        let done = try s.receive_host(input, mut fds, ms)
+        let done = try s.receive_host(mut script, input, mut fds, ms)
         s.clients[c].fds = fds
         match done {
             .Ok(used) => s.clients[c].input = input[used..].to_vec()

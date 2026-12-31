@@ -36,6 +36,8 @@ priv fn set(mut c: hypoland.server.Config, key: str, value: lua.Value) -> Done {
         "input.follow_mouse" => integer(value, 0, 3, |x| c.follow_mouse = x)
         "input.repeat_rate" => integer(value, 0, 200, |x| c.repeat_rate = x)
         "input.repeat_delay" => integer(value, 0, 2000, |x| c.repeat_delay = x)
+        "binds.scroll_event_delay" => integer(value, 0, 2000, |x| c.scroll_event_delay = x)
+        "binds.drag_threshold" => integer(value, 0, std.i32.MAX.to_i64(), |x| c.drag_threshold = x)
         "dwindle.preserve_split" => boolean(value, |x| c.dwindle.preserve_split = x)
         "dwindle.smart_split" => boolean(value, |x| c.dwindle.smart_split = x)
         "dwindle.smart_resizing" => boolean(value, |x| c.dwindle.smart_resizing = x)
@@ -58,6 +60,8 @@ pub fn get(c: hypoland.server.Config, key: str) -> lua.Value {
         "input.follow_mouse" => lua.Value.from_i64(c.follow_mouse)
         "input.repeat_rate" => lua.Value.from_i64(c.repeat_rate)
         "input.repeat_delay" => lua.Value.from_i64(c.repeat_delay)
+        "binds.scroll_event_delay" => lua.Value.from_i64(c.scroll_event_delay)
+        "binds.drag_threshold" => lua.Value.from_i64(c.drag_threshold)
         "dwindle.preserve_split" => .Bool(c.dwindle.preserve_split)
         "dwindle.smart_split" => .Bool(c.dwindle.smart_split)
         "dwindle.smart_resizing" => .Bool(c.dwindle.smart_resizing)
@@ -114,23 +118,64 @@ priv fn color(value: lua.Value, put: |u32|) -> Done {
 /// `rgb(rrggbb)`, `rgba(rrggbbaa)` or `0xaarrggbb`, as premultiplied ARGB.
 priv fn argb(value: str) -> Option<u32> {
     let argb = 0u32
-    if std.text.starts_with(value, "rgba(") && value.len() == 14 && value.byte(13) == ')' {
-        let .Some(x) = hex("${value[5..13]}") else { return .None }
-        argb = (x >> 8) | ((x & 255) << 24)
-    } else if std.text.starts_with(value, "rgb(") && value.len() == 11 && value.byte(10) == ')' {
-        let .Some(x) = hex("${value[4..10]}") else { return .None }
-        argb = x | 0xff000000
-    } else if std.text.starts_with(value, "0x") && value.len() == 10 {
+    if std.text.starts_with(value, "#") {
+        let .Some(x) = hex("${value[1..]}") else { return .None }
+        argb = match value.len() {
+            4 => 0xff000000 | ((x >> 8) * 0x110000) | (((x >> 4) & 15) * 0x1100) | ((x & 15) * 0x11)
+            7 => 0xff000000 | x
+            9 => (x >> 8) | ((x & 255) << 24)
+            _ => return .None
+        }
+    } else if std.text.starts_with(value, "rgba(") && std.text.ends_with(value, ")") {
+        let inner = std.text.trim("${value[5..value.len() - 1]}")
+        let .Some(x) = numbers(inner, 4) else {
+            if inner.len() != 8 { return .None }
+            let .Some(y) = hex(inner) else { return .None }
+            argb = (y >> 8) | ((y & 255) << 24)
+            return .Some(premultiplied(argb))
+        }
+        argb = x
+    } else if std.text.starts_with(value, "rgb(") && std.text.ends_with(value, ")") {
+        let inner = std.text.trim("${value[4..value.len() - 1]}")
+        let .Some(x) = numbers(inner, 3) else {
+            if inner.len() != 6 { return .None }
+            let .Some(y) = hex(inner) else { return .None }
+            return .Some(0xff000000 | y)
+        }
+        argb = x
+    } else if std.text.starts_with(value, "0x") && value.len() > 2 && value.len() <= 10 {
         let .Some(x) = hex("${value[2..]}") else { return .None }
         argb = x
     } else {
-        return .None
+        let n = std.text.parse_i64(value) catch { _ => return .None }
+        if n < 0 || n > 0xffffffff { return .None }
+        argb = n.to_u32()
     }
+    .Some(premultiplied(argb))
+}
+
+/// `255, 128, 0`, and with four of them the last is the opacity from 0 to 1.
+priv fn numbers(text: str, count: u64) -> Option<u32> {
+    let parts = std.text.split(text, ",")
+    if parts.len() != count { return .None }
+    let x = 0xffu32
+    for i in 0..3u64 {
+        let n = std.text.parse_i64(std.text.trim(parts[i])) catch { _ => return .None }
+        if n < 0 || n > 255 { return .None }
+        x = (x << 8) | n.to_u32()
+    }
+    if count == 3 { return .Some(x) }
+    let a = std.num.parse_f64(std.text.trim(parts[3])) catch { _ => return .None }
+    if !(a >= 0.0 && a <= 1.0) { return .None }
+    .Some((x & 0xffffff) | ((a * 255.0).to_u32() << 24))
+}
+
+priv fn premultiplied(argb: u32) -> u32 {
     let a = argb >> 24
     let r = ((argb >> 16) & 255) * a / 255
     let g = ((argb >> 8) & 255) * a / 255
     let b = (argb & 255) * a / 255
-    .Some((a << 24) | (r << 16) | (g << 8) | b)
+    (a << 24) | (r << 16) | (g << 8) | b
 }
 
 priv fn hex(digits: str) -> Option<u32> {
@@ -156,4 +201,12 @@ test "options are set and wrong ones reported" {
     let more = lua.eval("return { general = { border_size = 1.5, col = { active_border = { colors = { 'rgb(0000ff)', 'rgb(ffffff)' }, angle = 45 } } } }")?
     assert apply(mut c, more).len() == 1
     assert c.active_border == 0xff0000ff
+}
+
+test "colors" {
+    for text in ["#e68e0d", "#e68e0dff", "rgb(e68e0d)", "rgba(e68e0dff)", "rgb(230, 142, 13)", "rgba(230,142,13,1.0)", "0xffe68e0d", "4293299725"] {
+        assert argb(text) == .Some(0xffe68e0d)
+    }
+    assert argb("#f80") == .Some(0xffff8800) && argb("rgba(ff000080)") == .Some(0x80800000) && argb("rgba(255, 0, 0, 0.5)") == .Some(0x7f7f0000)
+    for text in ["", "#", "#12345", "#ggg", "rgb(1,2)", "rgb(256,0,0)", "rgba(0,0,0,2)", "red", "-1"] { assert argb(text).is_none() }
 }

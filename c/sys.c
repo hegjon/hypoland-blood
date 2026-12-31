@@ -14,6 +14,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <xkbcommon/xkbcommon.h>
 
 /* Listens on `path`, guarded by `path`.lock as libwayland does, so a socket left behind by a crash
  * is replaced and one in use fails with EADDRINUSE. The lock is held until the process ends. */
@@ -141,6 +142,32 @@ int32_t hl_spawn(const char *command) {
     setsid();
     execl("/bin/sh", "sh", "-c", command, (char *)NULL);
     _exit(127);
+}
+
+/* The symbol of every key code in the first layout of a keymap, with nothing else down. */
+int32_t hl_symbols(int32_t fd, uint32_t size, uint32_t *out, size_t n) {
+    char *text = size > 0 && size <= (16 << 20) ? malloc(size) : NULL;
+    if (!text)
+        return errno = EINVAL, -1;
+    ssize_t             got     = pread(fd, text, size, 0);
+    struct xkb_context *context = xkb_context_new(XKB_CONTEXT_NO_DEFAULT_INCLUDES);
+    struct xkb_keymap  *keymap  = NULL;
+    if (context && got > 0)
+        keymap = xkb_keymap_new_from_buffer(context, text, strnlen(text, got), XKB_KEYMAP_FORMAT_TEXT_V1, 0);
+    struct xkb_state *state = keymap ? xkb_state_new(keymap) : NULL;
+    for (size_t code = 0; state && code < n; code++)
+        out[code] = xkb_state_key_get_one_sym(state, code);
+    int32_t done = state ? 0 : -1;
+    xkb_state_unref(state);
+    xkb_keymap_unref(keymap);
+    xkb_context_unref(context);
+    free(text);
+    errno = EINVAL;
+    return done;
+}
+
+uint32_t hl_symbol(const char *name, int32_t any_case) {
+    return xkb_keysym_from_name(name, any_case ? XKB_KEYSYM_CASE_INSENSITIVE : XKB_KEYSYM_NO_FLAGS);
 }
 
 /* What a command writes, up to the size of the buffer. The compositor stands still meanwhile, as the

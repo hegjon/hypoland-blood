@@ -460,5 +460,6 @@ def main():
     print("ok the compositor outside goes away")
 
 
-signal.alarm(120)
-main()
+if __name__ == "__main__":
+    signal.alarm(120)
+    main()

@@ -33,6 +33,7 @@ FILES = {
         hl.env("FROM_CONFIG", "caf\\u{e9}")
         assert(os.getenv("FROM_CONFIG") == "caf\\xc3\\xa9")
         hl.bind("SUPER + Q", hl.dsp.window.close())
+        hl.gesture({ fingers = 3 })
         hl.on("hyprland.start", function()
           hl.exec_cmd("printf %s \\"$FROM_CONFIG\\" > started")
           hl.dispatch(hl.dsp.focus({ workspace = 3 }))
@@ -87,7 +88,7 @@ def main():
         assert len(errors.splitlines()) == 5, errors
         assert ctl("repl", "hl.get_config('general.border_size')") == "3"
         assert json.loads(ctl("-j", "configerrors")) == errors.splitlines()
-        assert "not ported: hl.bind\n" in text, text
+        assert "not ported: hl.gesture\n" in text, text
         print("ok errors are told, and the rest of the config counts")
 
         assert (dir / "started").read_text() == "caf\u00e9" and json.loads(ctl("-j", "activeworkspace"))["id"] == 3
@@ -110,7 +111,7 @@ def main():
             "hl.dsp.nope()": "error: ",
         }.items():
             assert ctl("dispatch", code).startswith(reply), (code, ctl("dispatch", code))
-        assert ctl("repl", "tostring(hl.dsp.window.close())") == "HL.Dispatcher(hl.dsp.window.close)"
+        assert ctl("repl", "tostring(hl.dsp.window.close())") == "HL.Dispatcher(close)"
         assert ctl("eval", "while true do end").startswith("error: ")
         assert ctl("repl", "1 + 1") == "2"
         assert ctl("repl", "hl.get_active_workspace().monitor.reserved.top, hl.get_active_monitor().width") == "0\t1920"

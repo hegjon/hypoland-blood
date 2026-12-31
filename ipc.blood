@@ -51,6 +51,11 @@ priv fn single(mut s: hypoland.server.Server, mut p: hypoland.script.Script, req
         "activeworkspace" => return if s.workspace_index(s.active) is .Some(i) { workspace(s, i, f) } else { "internal error" }
         "version" => return version(f)
         "cursorpos" => return pointer(s, f)
+        "binds" => return binds(s, f)
+        "submap" => {
+            let name = if s.binds.submap.is_empty() { "default" } else { s.binds.submap.clone() }
+            return if f == .Json { "\"${esc(name)}\"\n" } else { "$name\n" }
+        }
         _ => {}
     }
     if std.text.starts_with(command, "monitors") { return monitor(s, f) }
@@ -154,6 +159,35 @@ priv fn window(s: hypoland.server.Server, i: u64, f: Format) -> str {
     ])
 }
 
+priv fn binds(s: hypoland.server.Server, f: Format) -> str {
+    let all: Vec<str> = []
+    for one in s.binds.all {
+        let b = one.clone()
+        let (key, code, all_keys) = (b.key_name(), b.key_code(), b.has(hypoland.server.CATCH_ALL))
+        let about = b.description.clone() ?? ""
+        if f == .Text {
+            all.push(std.text.join([
+                "bind", "flags: ${hypoland.server.flag_names(b.flags)}", "modmask: ${b.mods}", "submap: ${b.submap}"
+                "key: ${if key.is_empty() { b.display.clone() } else { key }}", "keycode: $code", "catchall: $all_keys"
+                "description: $about", "dispatcher: ${b.handler}", "arg: ${b.id}\n\n"
+            ], "\n\t"))
+            continue
+        }
+        all.push("\n${object([
+            "\"locked\": ${b.has(hypoland.server.LOCKED)}", "\"mouse\": ${b.has(hypoland.server.MOUSE)}"
+            "\"release\": ${b.has(hypoland.server.RELEASE)}", "\"repeat\": ${b.has(hypoland.server.REPEAT)}"
+            "\"longPress\": ${b.has(hypoland.server.LONG_PRESS)}", "\"non_consuming\": ${b.has(hypoland.server.NON_CONSUMING)}"
+            "\"auto_consuming\": ${b.has(hypoland.server.AUTO_CONSUMING)}", "\"has_description\": ${b.description.is_some()}"
+            "\"modmask\": ${b.mods}", "\"submap\": \"${esc(b.submap)}\""
+            "\"submap_universal\": \"${b.has(hypoland.server.SUBMAP_UNIVERSAL)}\"", "\"key\": \"${esc(key)}\"", "\"keycode\": $code"
+            "\"catch_all\": $all_keys", "\"description\": \"${esc(about)}\""
+            "\"allow_input_capture\": ${b.has(hypoland.server.ALLOW_INPUT_CAPTURE)}", "\"dispatcher\": \"${esc(b.handler)}\""
+            "\"arg\": \"${b.id}\""
+        ])}")
+    }
+    if f == .Text { std.text.join(all, "") } else { "[${std.text.join(all, ",")}]" }
+}
+
 priv fn object(fields: Vec<str>) -> str { "{\n    ${std.text.join(fields, ",\n    ")}\n}" }
 
 priv fn workspaces(s: hypoland.server.Server, f: Format) -> str {
@@ -220,6 +254,11 @@ pub fn dispatch(mut s: hypoland.server.Server, c: hypoland.call.Call) -> str nee
             OK
         }
         "hl.dsp.no_op" => OK
+        "hl.dsp.reload_config" => {
+            s.reload = true
+            OK
+        }
+        "hl.dsp.submap" => s.set_submap(c.arg(0))
         "hl.dsp.exec_cmd" => exec(c.arg(0))
         "hl.dsp.layout" => layout(mut s, c.arg(0))
         "hl.dsp.focus" => focus(mut s, c)
@@ -249,6 +288,35 @@ pub fn dispatch(mut s: hypoland.server.Server, c: hypoland.call.Call) -> str nee
             let .Some(text) = c.get("workspace") else { return "error: hl.window.move: unrecognized arguments" }
             let .Some(to) = workspace_id(s, text) else { return "error: invalid workspace \"$text\"" }
             if window is .Some(id) { s.send_to(id, to, c.get("follow") != .Some("false")) }
+            OK
+        }
+        "hl.dsp.window.resize" => {
+            let x = std.num.parse_f64(c.get("x") ?? "") catch { _ => return "error: ${c.name} with the mouse is not ported" }
+            let y = std.num.parse_f64(c.get("y") ?? "") catch { _ => return "error: ${c.name} with the mouse is not ported" }
+            let relative = c.get("relative") == .Some("true")
+            let .Some(id) = window else { return OK }
+            if !relative && (x < 1.0 || y < 1.0) { return "error: Invalid size" }
+            s.resize_window(id, hypoland.geom.Point { x: x, y: y }, relative)
+            OK
+        }
+        "hl.dsp.window.cycle_next" => {
+            // there are no floating windows to leave out or to look for
+            if c.get("floating") == .Some("true") && c.get("tiled") != .Some("true") { return OK }
+            if s.after(window, c.get("next") != .Some("false")) is .Some(id) {
+                s.focus(id)
+                s.warp(id)
+            }
+            OK
+        }
+        "hl.dsp.window.bring_to_top" => {
+            if s.focused() is .Some(id) { s.alter_order(id, true) }
+            OK
+        }
+        "hl.dsp.window.alter_zorder" => {
+            let mode = c.get("mode") ?? ""
+            let .Some(id) = window else { return OK }
+            if mode != "top" && mode != "bottom" { return "error: Bad z-order position: $mode" }
+            s.alter_order(id, mode == "top")
             OK
         }
         "hl.dsp.window.swap" => {
@@ -281,15 +349,37 @@ priv fn select(s: hypoland.server.Server, sel: str) -> Option<u64> {
     .None
 }
 
-/// `3`, or relative: `+1`, `-1`, `e+1`.
+/// `3`, `+1`, `r+1`, one of those that exist with `m+1` or `e+1`, `m~1` for the first of them, `next`,
+/// `previous`, `empty` or `emptyn`: `getWorkspaceIDNameFromString`, for one monitor.
 priv fn workspace_id(s: hypoland.server.Server, text: str) -> Option<i64> {
-    let from = if std.text.starts_with(text, "e") { 1u64 } else { 0u64 }
+    if std.text.starts_with(text, "prev") { return if s.former == 0 { .None } else { .Some(s.former) } }
+    if text == "next" { return .Some(s.active + 1) }
+    if std.text.starts_with(text, "empty") {
+        let id = if std.text.contains("${text[5..]}", "n") { s.active + 1 } else { 1i64 }
+        while s.first_on(id).is_some() { id += 1 }
+        return .Some(id)
+    }
+    let kind = if text.is_empty() { 0u8 } else { text.byte(0) }
+    let from = if kind == 'm' || kind == 'e' || kind == 'r' { 1u64 } else { 0u64 }
     let sign = if from < text.len() { text.byte(from) } else { 0u8 }
-    let relative = sign == '+' || sign == '-'
-    if relative { from += 1 }
-    let n = std.text.parse_i64("${text[from..]}") catch { _ => return .None }
-    let id = if !relative { n } else if sign == '+' { s.active + n } else { std.num.max(s.active - n, 1) }
-    if id < 1 || id > 0x7fffffff { .None } else { .Some(id) }
+    let signed = sign == '+' || sign == '-' || (sign == '~' && from == 1)
+    if from == 1 && !signed { return .None }
+    let n = std.text.parse_i64("${text[if signed { from + 1 } else { from }..]}") catch { _ => return .None }
+    if n < 0 || n > 0x7fffffff { return .None }
+    if kind != 'm' && kind != 'e' {
+        let id = if sign == '+' { s.active + n } else if sign == '-' { s.active - n } else { n }
+        return .Some(std.num.clamp(id, 1, 0x7fffffff))
+    }
+
+    let ids: Vec<i64> = []
+    for w in s.workspaces { ids.push(w.id) }
+    ids.sort()
+    let count = ids.len().to_i64()
+    if sign == '~' { return .Some(ids[std.num.clamp(n - 1, 0, count - 1).to_u64()]) }
+    let at = 0i64
+    for i in 0..ids.len() { if ids[i] == s.active { at = i.to_i64() } }
+    let step = if sign == '+' { n % count } else { count - n % count }
+    .Some(ids[((at + step) % count).to_u64()])
 }
 
 priv fn direction(d: str) -> Option<hypoland.dwindle.Dir> {
@@ -319,8 +409,13 @@ priv fn focus(mut s: hypoland.server.Server, c: hypoland.call.Call) -> str {
         }
         return OK
     }
+    if c.get("monitor") is .Some(text) {
+        // there is one, so all that is relative is that one
+        let here = std.text.starts_with(text, "+") || std.text.starts_with(text, "-") || text == "current" || text == "0" || text == s.output
+        return if here { OK } else { "warning: hl.focus.monitor: monitor not found" }
+    }
     if c.get("workspace") is .Some(text) {
-        let .Some(id) = workspace_id(s, text) else { return "error: invalid workspace \"$text\"" }
+        let .Some(id) = workspace_id(s, text) else { return "warning: Bad workspace" }
         s.show_workspace(id)
         return OK
     }
@@ -330,7 +425,21 @@ priv fn focus(mut s: hypoland.server.Server, c: hypoland.call.Call) -> str {
         s.warp(id)
         return OK
     }
-    "error: hl.focus: unrecognized arguments. Expected one of: direction, workspace, window"
+    let n = s.history.len()
+    if c.get("urgent_or_last") == .Some("true") {
+        // nothing is urgent. The history starts with the oldest, and the C++ takes the second of it
+        if n == 0 || (n == 1 && s.focused().is_some()) { return "info: Window not found" }
+        let id = s.history[if s.focused().is_some() { 1 } else { 0 }]
+        s.switch_to(id)
+        return OK
+    }
+    if c.get("last") == .Some("true") {
+        if n < 2 { return "info: History too short" }
+        let id = s.history[n - 2]
+        s.switch_to(id)
+        return OK
+    }
+    "error: hl.focus: unrecognized arguments. Expected one of: direction, monitor, window, urgent_or_last, last"
 }
 
 pub fn exec(command: str) -> str needs { hypoland.Sys } {

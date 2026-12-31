@@ -38,6 +38,8 @@ pub struct Script {
     pub errors: Vec<str> = Vec.new<str>()
     /// Parts of the API that the config uses and that do nothing here.
     pub unported: Vec<str> = Vec.new<str>()
+    /// What went wrong in binds, for the log.
+    pub log: Vec<str> = Vec.new<str>()
     vm: lua.Vm
     /// The files it has loaded.
     chunks: Vec<lua.Chunk> = Vec.new<lua.Chunk>()
@@ -63,6 +65,7 @@ pub fn Script.load(mut p: Script, mut s: hypoland.server.Server) needs { hypolan
     let waiting: Vec<Action> = []
     loop {
         s.config = hypoland.server.Config {}
+        s.clear_binds()
         let r = p.start(mut s, main)
         if !r.need.is_empty() && p.chunks.len() < MAX_CHUNKS {
             p.add(r.need)
@@ -147,20 +150,47 @@ pub fn Script.eval(mut p: Script, mut s: hypoland.server.Server, code: str, repl
         .Ok(c) => c
         .Err(_) => lua.compile(source, LIMITS) catch { lua.Error { message, .. } => return "error: $message" }
     }
+    let (issues, prints) = p.finish(mut s, chunk)
+    if repl && issues.is_empty() { return std.text.join(prints, "\n") }
+    if issues.is_empty() { "ok" } else { std.text.join(issues, "\n") }
+}
+
+/// Runs a chunk to its end, with the files it needs, and returns what went wrong and what it printed.
+priv fn Script.finish(mut p: Script, mut s: hypoland.server.Server, chunk: lua.Chunk) -> (Vec<str>, Vec<str>)
+    needs { hypoland.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let none: Vec<str> = []
     loop {
         let r = p.run(mut s, chunk, false)
-        if !r.need.is_empty() {
-            if r.acted { return "error: ${r.need} is needed after something was done already; load it first" }
-            if p.chunks.len() >= MAX_CHUNKS { return "error: too many files" }
-            p.add(r.need)
-            let _ = p.vm.run(p.chunks[p.chunks.len() - 1]) catch { lua.Error { message, .. } => return "error: $message" }
-            continue
+        if r.need.is_empty() {
+            s.update_repeat()
+            for u in r.unported { r.issues.push("error: $u is not ported") }
+            return (r.issues.clone(), r.prints.clone())
         }
-        s.update_repeat()
-        for u in r.unported { r.issues.push("error: $u is not ported") }
-        if repl && r.issues.is_empty() { return std.text.join(r.prints, "\n") }
-        return if r.issues.is_empty() { "ok" } else { std.text.join(r.issues, "\n") }
+        if r.acted { return (["error: ${r.need} is needed after something was done already; load it first"], none) }
+        if p.chunks.len() >= MAX_CHUNKS { return (["error: too many files"], none) }
+        p.add(r.need)
+        let _ = p.vm.run(p.chunks[p.chunks.len() - 1]) catch { lua.Error { message, .. } => return (["error: $message"], none) }
     }
+}
+
+/// How a bind went.
+pub struct Outcome {
+    pub ok: bool
+    /// Clients get the key all the same.
+    pub pass: bool
+}
+
+/// Does what a bind is for: `CConfigManager::callLuaFnBind`.
+pub fn Script.call(mut p: Script, mut s: hypoland.server.Server, id: u64) -> Outcome
+    needs { hypoland.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let chunk = lua.compile(bytes("return __bind($id)"), LIMITS) catch { _ => return Outcome { ok: false, pass: false } }
+    let (issues, prints) = p.finish(mut s, chunk)
+    for i in issues {
+        p.log.push(i.clone())
+        if std.text.starts_with(i, "error: ") && !p.errors.contains(i) { p.errors.push(i.clone()) }
+    }
+    let last = if prints.is_empty() { "" } else { prints[prints.len() - 1].clone() }
+    Outcome { ok: std.text.starts_with(last, "true"), pass: std.text.ends_with(last, "\ttrue") }
 }
 
 /// Calls what the config has set up for an event.
@@ -304,6 +334,46 @@ priv fn answer(mut w: World, args: [lua.Value]) -> Vec<lua.Value>
             w.outputs.insert(command, out.clone())
             return [lua.Value.from_str(out)]
         }
+        "bind" => {
+            w.acted = true
+            let b = hypoland.server.Bind {
+                display: text(args, 1)?, submap: text(args, 2)?, reset: text(args, 3)?, handler: text(args, 4)?, flags: 0
+            }
+            let none: Vec<lua.Entry> = []
+            let options = if args[5] is .Table(entries) { entries.clone() } else { none }
+            return match w.server.add_bind(b, options) {
+                .Ok(id) => [lua.Value.from_i64(id.to_i64())]
+                .Err(why) => [.Nil, lua.Value.from_str(why)]
+            }
+        }
+        "unbind" => {
+            w.acted = true
+            let ids: Vec<lua.Value> = []
+            for id in w.server.remove_binds(text(args, 1)?) { ids.push(lua.Value.from_i64(id.to_i64())) }
+            return [list(ids)]
+        }
+        "clear_binds" => {
+            w.acted = true
+            w.server.clear_binds()
+        }
+        "remove_bind" => w.server.remove_bind(id_of(args))
+        "enable_bind" => {
+            let id = id_of(args)
+            for i in 0..w.server.binds.all.len() {
+                if w.server.binds.all[i].id == id { w.server.binds.all[i].enabled = args[2] is .Bool(true) }
+            }
+        }
+        "bind_info" => {
+            let id = id_of(args)
+            for b in w.server.binds.all { if b.id == id { return [bind_info(b)] } }
+            return [.Nil]
+        }
+        "submap" => return [lua.Value.from_str(w.server.binds.submap)]
+        "is_down" => {
+            if lua.Value.as_i64(args[1]) is .Some(code) { return [.Bool(code > 0 && w.server.is_down(code.to_u32(), 0))] }
+            let sym = hypoland.server.symbol(text(args, 1)?, false)
+            return [if sym == 0 { .Nil } else { .Bool(w.server.is_down(0, sym)) }]
+        }
         "version" => return [lua.Value.from_str(hypoland.ipc.VERSION)]
         "cursor" => return [table([("x", .Num(w.server.pointer.x)), ("y", .Num(w.server.pointer.y))])]
         "windows" => return [windows(w.server)]
@@ -312,6 +382,32 @@ priv fn answer(mut w: World, args: [lua.Value]) -> Vec<lua.Value>
         what => fail lua.Error.host("no such function: $what")
     }
     []
+}
+
+priv fn id_of(args: [lua.Value]) -> u64 { (lua.Value.as_i64(args[1]) ?? 0).to_u64() }
+
+/// The fields of what `hl.bind` returns: `LuaKeybind.cpp`.
+priv fn bind_info(b: hypoland.server.Bind) -> lua.Value {
+    let devices: Vec<lua.Value> = []
+    for d in b.devices { devices.push(lua.Value.from_str(d)) }
+    let fields: Vec<(str, lua.Value)> = [
+        ("enabled", lua.Value.Bool(b.enabled)), ("has_description", .Bool(b.description.is_some())), ("submap", lua.Value.from_str(b.submap))
+        ("description", if b.description is .Some(d) { lua.Value.from_str(d) } else { .Nil })
+        ("display_key", lua.Value.from_str(b.display)), ("handler", lua.Value.from_str(b.handler)), ("arg", lua.Value.from_str("${b.id}"))
+        ("modmask", lua.Value.from_i64(b.mods.to_i64())), ("key", lua.Value.from_str(b.key_name()))
+        ("keycode", lua.Value.from_i64(b.key_code().to_i64())), ("devices", list(devices))
+        ("catchall", .Bool(b.has(hypoland.server.CATCH_ALL))), ("repeating", .Bool(b.has(hypoland.server.REPEAT)))
+    ]
+    let flags = [
+        ("locked", hypoland.server.LOCKED), ("release", hypoland.server.RELEASE), ("non_consuming", hypoland.server.NON_CONSUMING)
+        ("auto_consuming", hypoland.server.AUTO_CONSUMING), ("transparent", hypoland.server.TRANSPARENT)
+        ("ignore_mods", hypoland.server.IGNORE_MODS), ("long_press", hypoland.server.LONG_PRESS)
+        ("dont_inhibit", hypoland.server.DONT_INHIBIT), ("click", hypoland.server.CLICK), ("drag", hypoland.server.DRAG)
+        ("submap_universal", hypoland.server.SUBMAP_UNIVERSAL), ("mouse", hypoland.server.MOUSE)
+        ("device_inclusive", hypoland.server.DEVICE_INCLUSIVE), ("allow_input_capture", hypoland.server.ALLOW_INPUT_CAPTURE)
+    ]
+    for (name, flag) in flags { fields.push((name.clone(), .Bool(b.has(flag)))) }
+    table(fields)
 }
 
 priv fn is_file(path: str) -> bool needs { std.sys.Fs } {

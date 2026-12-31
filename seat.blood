@@ -24,6 +24,8 @@ pub struct Seat {
     /// An XKB keymap in a file, -1 while there is none.
     pub keymap: i32 = -1
     pub keymap_size: u32 = 0
+    /// By key code, for the binds.
+    pub symbols: Vec<u32> = Vec.new<u32>()
     /// Keys and buttons that are down.
     pub keys: Vec<u32> = Vec.new<u32>()
     pub buttons: Vec<u32> = Vec.new<u32>()
@@ -72,6 +74,7 @@ pub fn Server.set_devices(mut s: Server, pointer: bool, keyboard: bool) {
     if !pointer {
         s.point_at(.None)
         s.seat.buttons.clear()
+        s.forget_presses(.Pointer)
     }
     if !keyboard { s.release_keys(0) }
     s.seat.has_pointer = pointer
@@ -97,6 +100,9 @@ pub fn Server.set_keymap(mut s: Server, fd: i32, size: u32) needs { hypoland.Sys
     if s.seat.keymap >= 0 { hypoland.Sys.close(s.seat.keymap) }
     s.seat.keymap = fd
     s.seat.keymap_size = size
+    s.seat.symbols = Vec.filled(1024, 0u32)
+    let read = try hypoland.Sys.symbols(fd, size, mut s.seat.symbols)
+    if read is .Err(_) { s.seat.symbols.clear() }
     for c in 0..s.clients.len() {
         for id in s.clients[c].keyboards.clone() { s.send_keymap(c, id) }
     }
@@ -380,17 +386,24 @@ pub fn Server.refresh_pointer(mut s: Server, ms: u32) {
     s.hover(ms, .Changed)
 }
 
-/// A button goes down or up: `processMouseDownNormal`.
-pub fn Server.button(mut s: Server, ms: u32, button: u32, down: bool) {
+/// A button goes down or up: `onMouseButton` and `processMouseDownNormal`.
+pub fn Server.button(mut s: Server, mut p: hypoland.script.Script, ms: u32, button: u32, down: bool)
+    needs { hypoland.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let was = s.seat.buttons.contains(button)
-    if was == down { return }
+    if down && was { return }
+    let first = s.seat.buttons.is_empty()
+    if down { s.seat.buttons.push(button) } else { s.seat.buttons.retain { b => b != button } }
+    let pass = s.bind_button(mut p, ms, button, down)
+    // the surface it was held on kept the pointer until now
+    if !down && s.seat.buttons.is_empty() { s.seat.stale = true }
+    if !pass || was == down { return }
     if down {
         let w = s.window_at_pointer()
-        let first = s.seat.buttons.is_empty()
-        if first && s.config.follow_mouse != 3 && w.is_some() && w != s.focused() { s.hover(ms, .Clicked) }
-        s.seat.buttons.push(button)
-    } else {
-        s.seat.buttons.retain { b => b != button }
+        if first && s.config.follow_mouse != 3 && w.is_some() && w != s.focused() {
+            let held = std.mem.replace(mut s.seat.buttons, Vec.new<u32>())
+            s.hover(ms, .Clicked)
+            s.seat.buttons = held
+        }
     }
     if s.seat.over is .Some(i) {
         let c = s.surfaces[i].client
@@ -404,8 +417,6 @@ pub fn Server.button(mut s: Server, ms: u32, button: u32, down: bool) {
         let outside = if s.under() is .Some(h) { !s.accepts(h.surface) } else { true }
         if outside { s.end_grab(std.u64.MAX) }
     }
-    // the surface it was held on kept the pointer until now
-    if !down && s.seat.buttons.is_empty() { s.seat.stale = true }
 }
 
 /// One axis of a turn of the wheel or a swipe of two fingers.
@@ -505,6 +516,7 @@ pub fn Server.modifiers(mut s: Server, m: Mods) {
 
 /// The keyboard is no longer ours, so nobody will tell when its keys go up.
 pub fn Server.release_keys(mut s: Server, ms: u32) {
+    s.forget_presses(.Keyboard)
     for k in s.seat.keys.clone() { s.key(ms, k, false) }
     let m = s.seat.mods
     if m.depressed != 0 || m.latched != 0 { s.modifiers(Mods { locked: m.locked, group: m.group }) }

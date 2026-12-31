@@ -10,6 +10,8 @@ pub extern service Sys {
     fn peer_pid(fd: i32) -> i32 = "hl_peer_pid"
     fn close(fd: i32) = "hl_close"
     fn output(command: std.ffi.CStr, mut out: [u8]) -> i64 fails { std.os.Errno } = "hl_output"
+    fn symbols(fd: i32, size: u32, mut out: [u32]) -> i32 fails { std.os.Errno } = "hl_symbols"
+    fn symbol(name: std.ffi.CStr, any_case: i32) -> u32 = "hl_symbol"
     fn dup(fd: i32) -> i32 fails { std.os.Errno } = "hl_dup"
     fn memory(size: i64) -> i32 fails { std.os.Errno } = "hl_memory"
     fn signals() -> i32 fails { std.os.Errno } = "hl_signals"

@@ -95,6 +95,7 @@ def step(rng, windows, size):
         "open": 6 if len(windows) < MAX_WINDOWS else 0,
         "close": 2 if windows else 0,
         "point": 3, "focus": 5, "swap": 3, "move": 3, "layout": 8, "show": 1, "send": 1,
+        "resize": 3, "cycle": 2, "order": 1, "relative": 2, "last": 2, "monitor": 1,
     }
     kind = rng.choices(list(kinds), kinds.values())[0]
     if kind == "open":
@@ -113,6 +114,12 @@ def step(rng, windows, size):
         "swap": f'hl.dsp.window.swap({{ direction = "{direction}" }})',
         "move": f'hl.dsp.window.move({{ direction = "{direction}" }})',
         "show": f"hl.dsp.focus({{ workspace = {rng.randint(1, 3)} }})",
+        "resize": f"hl.dsp.window.resize({{ x = {rng.randrange(-150, 151, 50)}, y = {rng.randrange(-150, 151, 50)}, relative = true }})",
+        "cycle": f"hl.dsp.window.cycle_next({{ next = {rng.choice(['true', 'false'])} }})",
+        "last": f"hl.dsp.focus({{ {rng.choice(['last', 'last', 'urgent_or_last'])} = true }})",
+        "monitor": f'hl.dsp.focus({{ monitor = "{rng.choice(["+1", "-1", "current", "0"])}" }})',
+        "order": f'hl.dsp.window.alter_zorder({{ mode = "{rng.choice(["top", "bottom"])}" }})',
+        "relative": f'hl.dsp.focus({{ workspace = "{rng.choice(["m+1", "m-1", "e+1", "e-1", "m~1", "previous", "r-1", "empty"])}" }})',
         "send": f"hl.dsp.window.move({{ workspace = {rng.randint(1, 3)}, follow = {rng.choice(['true', 'false'])} }})",
     }[kind]
 
@@ -131,7 +138,7 @@ def settle(ref, port, count=None):
 
 def run(ref, port, seed, steps, size):
     rng = random.Random(seed)
-    history, count, differs = [], 0, False
+    history, count, skipped, closed, differs = [], 0, 0, False, False
     for side in (ref, port):
         side.ctl("dispatch", "hl.dsp.focus({ workspace = 1 })")
         side.ctl("dispatch", f"hl.dsp.cursor.move({{ x = {size[0] // 2}, y = {size[1] // 2} }})")
@@ -139,6 +146,12 @@ def run(ref, port, seed, steps, size):
     for _ in range(steps):
         before = a
         kind, code = step(rng, a[0], size)
+        if code and "last = true" in code and closed:
+            # Hypoland keeps the window that was closed last in its history, and then goes to that one
+            recent = {c["focusHistoryID"] for c in ref.json("clients")}
+            if "urgent" in code or not {0, 1} <= recent:
+                skipped += 1
+                continue
         history.append(code or f"open w{count}")
         expected = None
         if kind == "open":
@@ -148,6 +161,7 @@ def run(ref, port, seed, steps, size):
             expected = len(a[0]) + 1
         else:
             if "close" in code:
+                closed = True
                 expected = len(a[0]) - (a[1] is not None)
             replies = [side.ctl("dispatch", code) for side in (ref, port)]
             if (replies[0] == "ok") != (replies[1] == "ok"):
@@ -163,7 +177,7 @@ def run(ref, port, seed, steps, size):
                 print(f"  {title}: ref {x}" + ("" if x == y else f"   port {y}"))
             print(f"  focus: ref {a[1]} port {b[1]}; workspace: ref {a[2]} port {b[2]}; pointer: ref {a[3]} port {b[3]}")
             return False
-    print(f"seed {seed}: the same through {len(history)} steps, {count} windows opened")
+    print(f"seed {seed}: the same through {len(history)} steps, {count} windows opened, {skipped} steps left out")
     return True
 
 
@@ -213,4 +227,5 @@ def main():
     sys.exit(same != o.seeds)
 
 
-main()
+if __name__ == "__main__":
+    main()

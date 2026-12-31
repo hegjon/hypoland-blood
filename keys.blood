@@ -1,0 +1,1012 @@
+/// Key binds: `src/keybinds`. A bind is modifiers and a chord of keys, and what it does is Lua, which
+/// `Script.call` finds by the bind's id. Input capture, inhibitors and the session lock are left out.
+namespace hypoland.server
+
+pub const LOCKED: u32 = 1
+pub const RELEASE: u32 = 2
+pub const REPEAT: u32 = 4
+pub const LONG_PRESS: u32 = 8
+pub const NON_CONSUMING: u32 = 16
+pub const AUTO_CONSUMING: u32 = 32
+pub const TRANSPARENT: u32 = 64
+pub const IGNORE_MODS: u32 = 128
+pub const DONT_INHIBIT: u32 = 256
+pub const CLICK: u32 = 512
+pub const DRAG: u32 = 1024
+pub const SUBMAP_UNIVERSAL: u32 = 2048
+pub const ALLOW_INPUT_CAPTURE: u32 = 4096
+pub const DEVICE_INCLUSIVE: u32 = 8192
+pub const CATCH_ALL: u32 = 16384
+pub const MOUSE: u32 = 32768
+
+/// The bits of the modifiers, which are also XKB's.
+const SHIFT: u32 = 1
+const CAPS: u32 = 2
+const CTRL: u32 = 4
+const ALT: u32 = 8
+const MOD2: u32 = 16
+const MOD3: u32 = 32
+const META: u32 = 64
+const MOD5: u32 = 128
+
+/// What a bind waits for: a symbol, a key code, an event like `mouse:272`, or with `modifier` one side
+/// of a modifier.
+pub struct Key {
+    pub sym: u32 = 0
+    pub code: u32 = 0
+    pub event: str = ""
+    pub modifier: u32 = 0
+}
+
+pub struct Bind {
+    pub id: u64 = 0
+    pub flags: u32
+    pub mods: u32 = 0
+    pub keys: Vec<Key> = Vec.new<Key>()
+    pub names: Vec<str> = Vec.new<str>()
+    pub devices: Vec<str> = Vec.new<str>()
+    pub enabled: bool = true
+    /// The keys as they were written.
+    pub display: str
+    pub description: Option<str> = Option.None
+    pub handler: str = ""
+    pub submap: str = ""
+    /// The submap to go to when the bind is done.
+    pub reset: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum Device { Keyboard, Pointer }
+
+/// A key that went down or up, with its symbol in the first layout while nothing else is down.
+@derive(Eq)
+priv struct Held {
+    sym: u32 = 0
+    code: u32 = 0
+    event: str = ""
+    modifier: u32 = 0
+}
+
+/// A key or button that is down.
+priv struct Press {
+    key: Held
+    device: Device
+    mods: u32
+    /// Clients got it, and have to get its release too.
+    forwarded: bool = true
+    ms: u32
+    submap: str
+    at: hypoland.geom.Point
+    /// Binds that a longer chord may still take the place of, that one did, and release chords that
+    /// were complete.
+    deferred: Vec<u64> = Vec.new<u64>()
+    suppressed: Vec<u64> = Vec.new<u64>()
+    armed: Vec<u64> = Vec.new<u64>()
+}
+
+priv struct Event {
+    held: Vec<Held>
+    trigger: Held
+    now: u32 = 0
+    at_press: u32 = 0
+    pressed: bool = true
+    device: Device = Device.Keyboard
+    submap: str = ""
+}
+
+@derive(Copy, Eq, Show)
+priv enum Match { No, Partial, Full }
+
+/// Binds to run later, for as long as the key is held.
+priv struct Timed {
+    binds: Vec<u64>
+    key: Held
+    device: Device
+    held: bool
+    due: u64
+}
+
+pub struct Binds {
+    pub all: Vec<Bind> = Vec.new<Bind>()
+    pub submap: str = ""
+    next_id: u64 = 1
+    pressed: Vec<Press> = Vec.new<Press>()
+    /// Binds that something held matches already.
+    shadowed: Vec<u64> = Vec.new<u64>()
+    long: Option<Timed> = Option.None
+    repeat: Option<Timed> = Option.None
+    wheel_at: u64 = 0
+}
+
+/// The names `hyprctl binds` gives the flags.
+pub fn flag_names(flags: u32) -> str {
+    let names = [
+        "locked", "release", "repeat", "long_press", "non_consuming", "auto_consuming", "transparent", "ignore_mods"
+        "dont_inhibit", "click", "drag", "submap_universal", "allow_input_capture", "device_inclusive", "catch_all", "mouse"
+    ]
+    let on: Vec<str> = []
+    let bit = 1u32
+    for name in names {
+        if flags & bit != 0 { on.push(name.clone()) }
+        bit *= 2
+    }
+    std.text.join(on, ", ")
+}
+
+priv fn flag_of(option: str) -> u32 {
+    match option {
+        "locked" => LOCKED
+        "release" => RELEASE
+        "repeating" => REPEAT
+        "long_press" => LONG_PRESS
+        "non_consuming" => NON_CONSUMING
+        "auto_consuming" => AUTO_CONSUMING
+        "transparent" => TRANSPARENT
+        "ignore_mods" => IGNORE_MODS
+        "dont_inhibit" => DONT_INHIBIT
+        "click" => CLICK | RELEASE
+        "drag" => DRAG | RELEASE
+        "submap_universal" => SUBMAP_UNIVERSAL
+        "allow_input_capture" => ALLOW_INPUT_CAPTURE
+        "mouse" => MOUSE
+        _ => 0
+    }
+}
+
+priv fn modifier(name: str) -> u32 {
+    match name {
+        "SHIFT" => SHIFT
+        "CAPS" => CAPS
+        "CTRL" | "CONTROL" => CTRL
+        "ALT" | "MOD1" => ALT
+        "MOD2" => MOD2
+        "MOD3" => MOD3
+        "SUPER" | "WIN" | "LOGO" | "MOD4" | "META" => META
+        "MOD5" => MOD5
+        _ => 0
+    }
+}
+
+/// `SHIFT_L` and the like: the modifier and the name of the symbol.
+priv fn sided(name: str) -> Option<(u32, str)> {
+    match name {
+        "SHIFT_L" | "SHIFT_R" => .Some((SHIFT, name.clone()))
+        "CONTROL_L" | "CTRL_L" => .Some((CTRL, "CONTROL_L"))
+        "CONTROL_R" | "CTRL_R" => .Some((CTRL, "CONTROL_R"))
+        "ALT_L" | "ALT_R" => .Some((ALT, name.clone()))
+        "SUPER_L" | "SUPER_R" => .Some((META, name.clone()))
+        _ => .None
+    }
+}
+
+/// The modifier that a key is, by its symbol: `modifierFromXkb`.
+priv fn modifier_of(sym: u32) -> u32 {
+    match sym {
+        0xffeb | 0xffec => META
+        0xffe9 | 0xffea => ALT
+        0xffe3 | 0xffe4 => CTRL
+        0xffe1 | 0xffe2 => SHIFT
+        0xffe5 => CAPS
+        0xff7f => MOD2
+        _ => 0
+    }
+}
+
+/// The symbol with a name, 0 if there is none.
+pub fn symbol(name: str, any_case: bool) -> u32 needs { hypoland.Sys } {
+    provide { std.mem.Arena } {
+        hypoland.Sys.symbol(std.ffi.CStr.from_str(name) catch { _ => return 0 }, if any_case { 1 } else { 0 })
+    }
+}
+
+priv fn key_of(name: str) -> Option<Key> needs { hypoland.Sys } {
+    let event = name == "catchall" || std.text.starts_with(name, "mouse:") || std.text.starts_with(name, "switch:")
+        || name == "mouse_down" || name == "mouse_up" || name == "mouse_left" || name == "mouse_right"
+    if event { return .Some(Key { event: name.clone() }) }
+    if std.text.starts_with(name, "code:") {
+        let code = std.text.parse_i64("${name[5..]}") catch { _ => return .None }
+        return if code >= 0 && code <= 0xffffffff { .Some(Key { code: code.to_u32() }) } else { .None }
+    }
+    let sym = symbol(name, true)
+    if sym == 0 { .None } else { .Some(Key { sym: sym }) }
+}
+
+/// Takes the keys apart: `CBind::make`. Fails with what is wrong.
+priv fn Bind.parse(mut b: Bind) -> Result<(), str> needs { hypoland.Sys } {
+    let parts: Vec<str> = []
+    for part in std.text.split(b.display, "+") {
+        if part.is_empty() { continue }
+        let name = std.text.trim(part)
+        if name.is_empty() { return .Err("failed to parse key string: Empty key in key list") }
+        parts.push(name)
+    }
+    if parts.is_empty() { return .Err("failed to parse key string: A bind requires a key") }
+
+    let events = 0u64
+    let plain = 0u64
+    for name in parts {
+        let upper = std.text.ascii_upper_str(name)
+        let mask = modifier(upper)
+        let side = sided(upper)
+        if mask != 0 || side.is_some() {
+            if events + plain > 0 { return .Err("failed to create bind: Modifiers cannot appear after keys") }
+            b.mods |= mask
+            if side is .Some(m) {
+                b.mods |= m.0
+                b.keys.push(Key { modifier: m.0, sym: symbol(m.1, true) })
+                b.names.push(name.clone())
+            }
+            continue
+        }
+        let .Some(key) = key_of(name) else { return .Err("failed to create bind: Unknown key: $name") }
+        if key.event.is_empty() { plain += 1 } else { events += 1 }
+        b.keys.push(key)
+        b.names.push(name.clone())
+    }
+    if b.keys.is_empty() { return .Err("failed to create bind: A bind requires a trigger") }
+    if events > 1 || (events > 0 && plain > 0) {
+        return .Err("failed to create bind: External events cannot be combined with other keys")
+    }
+    .Ok(())
+}
+
+/// `hl.bind`: returns the id, or what is wrong.
+pub fn Server.add_bind(mut s: Server, move b: Bind, options: [lua.Entry]) -> Result<u64, str> needs { hypoland.Sys } {
+    if b.display == "catchall" {
+        if b.submap.is_empty() { return .Err("catchall keybinds are only allowed in submaps.") }
+        b.flags |= CATCH_ALL
+    }
+    let desc: Option<str> = .None
+    for o in options {
+        let name = hypoland.script.show(o.key)
+        let on = !(o.value is .Nil | .Bool(false))
+        if on { b.flags |= flag_of(name) }
+        match name {
+            "description" => b.description = lua.Value.to_str(o.value)
+            "desc" => desc = lua.Value.to_str(o.value)
+            "device" => if o.value is .Table(entries) {
+                b.flags |= DEVICE_INCLUSIVE
+                for e in entries {
+                    let field = hypoland.script.show(e.key)
+                    if field == "inclusive" && e.value is .Bool(false) { b.flags &= ~DEVICE_INCLUSIVE }
+                    if field == "list" && e.value is .Table(names) {
+                        for n in names { b.devices.push(hypoland.script.show(n.value)) }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if b.description.is_none() { b.description = desc }
+    if b.has(CLICK) && b.has(DRAG) { return .Err("click and drag are exclusive") }
+    if b.has(REPEAT) && (b.has(LONG_PRESS) || b.has(RELEASE)) {
+        return .Err("long_press / release is incompatible with repeat")
+    }
+    if b.has(MOUSE) && (b.has(REPEAT) || b.has(RELEASE) || b.has(LOCKED)) { return .Err("mouse is exclusive") }
+    if b.parse() is .Err(why) { return .Err(why) }
+
+    s.binds.cancel()
+    let id = s.binds.next_id
+    s.binds.next_id += 1
+    b.id = id
+    s.binds.all.push(b)
+    .Ok(id)
+}
+
+/// `hl.unbind`, with the same keys in any case and spacing. Returns the ids.
+pub fn Server.remove_binds(mut s: Server, display: str) -> Vec<u64> {
+    let keys = plain(display)
+    let gone: Vec<u64> = []
+    for b in s.binds.all {
+        if plain(b.display) == keys { gone.push(b.id) }
+    }
+    for id in gone { s.remove_bind(id) }
+    s.shadow(.None)
+    gone
+}
+
+pub fn Server.remove_bind(mut s: Server, id: u64) {
+    s.binds.cancel()
+    s.binds.all.retain { b => b.id != id }
+    s.binds.shadowed.retain { x => x != id }
+}
+
+/// Forgets every bind, but not which keys are down.
+pub fn Server.clear_binds(mut s: Server) {
+    s.binds.cancel()
+    s.binds.all.clear()
+    s.binds.shadowed.clear()
+}
+
+priv fn plain(display: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..display.len() {
+        let c = display.byte(i)
+        if c != ' ' && !(c >= 9 && c <= 13) { out.push(c) }
+    }
+    std.text.ascii_lower_str(std.text.from_utf8_lossy(out))
+}
+
+/// Returns "ok", or a level and a message.
+pub fn Server.set_submap(mut s: Server, name: str) -> str {
+    if name.is_empty() || name == "reset" {
+        s.binds.submap = ""
+        return "ok"
+    }
+    for b in s.binds.all {
+        if b.submap == name {
+            s.binds.submap = name.clone()
+            return "ok"
+        }
+    }
+    "error: Cannot set submap $name, submap doesn't exist (wasn't registered!)"
+}
+
+/// Whether a key is down, by its code or by its symbol.
+pub fn Server.is_down(s: Server, code: u32, sym: u32) -> bool {
+    for p in s.binds.pressed {
+        if (code != 0 && p.key.code == code) || (sym != 0 && p.key.sym == sym) { return true }
+    }
+    false
+}
+
+pub fn Bind.has(b: Bind, flag: u32) -> bool { b.flags & flag != 0 }
+
+/// The last key as it was written, unless it is a code or `catchall`.
+pub fn Bind.key_name(b: Bind) -> str {
+    if b.has(CATCH_ALL) || b.names.is_empty() || b.key_code() != 0 { "" } else { b.names[b.names.len() - 1].clone() }
+}
+
+pub fn Bind.key_code(b: Bind) -> u32 { if b.keys.is_empty() { 0 } else { b.keys[b.keys.len() - 1].code } }
+
+/// The keys that are not modifiers.
+priv fn Bind.chord(b: Bind) -> u64 {
+    let n = 0u64
+    for k in b.keys { if k.modifier == 0 { n += 1 } }
+    n
+}
+
+priv fn Key.matches(k: Key, h: Held) -> bool {
+    if !k.event.is_empty() || !h.event.is_empty() { return k.event == h.event }
+    if k.modifier != 0 { return h.modifier == k.modifier && (k.sym == 0 || h.sym == k.sym) }
+    (k.sym != 0 && h.sym == k.sym) || (k.code != 0 && h.code == k.code)
+}
+
+priv fn Bind.contains(b: Bind, h: Held) -> bool {
+    for k in b.keys { if k.matches(h) { return true } }
+    false
+}
+
+/// All but the keys: `matchesContext`.
+priv fn Bind.fits(b: Bind, e: Event) -> bool {
+    let listed = b.devices.contains(if e.device == .Keyboard { "wl_keyboard" } else { "wl_pointer" })
+    if !b.enabled || listed != b.has(DEVICE_INCLUSIVE) { return false }
+    if !b.has(SUBMAP_UNIVERSAL) && b.submap != e.submap { return false }
+    // a modifier that is the key itself counts, although XKB has it only afterwards
+    let mods = (if e.pressed { e.now } else { e.at_press }) | e.trigger.modifier
+    b.has(IGNORE_MODS) || mods == b.mods
+}
+
+/// How the keys of a bind go with those that are held.
+@derive(Copy)
+priv struct Fit {
+    chord: Match
+    sides: Match
+    has_sides: bool
+}
+
+priv fn Bind.fit(b: Bind, e: Event, in_order: bool) -> Fit {
+    let sides: Vec<Key> = []
+    let keys: Vec<Key> = []
+    for k in b.keys { if k.modifier != 0 { sides.push(k.clone()) } else { keys.push(k.clone()) } }
+    let held_sides: Vec<Held> = []
+    let held: Vec<Held> = []
+    for h in e.held {
+        if !h.event.is_empty() { continue }
+        if h.modifier == 0 {
+            held.push(h.clone())
+            continue
+        }
+        // which side is down only matters for modifiers that the bind has a side for
+        for k in sides {
+            if k.modifier == h.modifier {
+                held_sides.push(h.clone())
+                break
+            }
+        }
+    }
+    Fit {
+        chord: if keys.len() > 1 && in_order { match_chord(keys, held, e.trigger) } else { match_sets(keys, held) }
+        sides: match_sets(sides, held_sides)
+        has_sides: !sides.is_empty()
+    }
+}
+
+/// Full if every key can be given a held key of its own and none is left over.
+priv fn match_sets(keys: Vec<Key>, held: Vec<Held>) -> Match {
+    let owner: Vec<u64> = Vec.filled(held.len(), std.u64.MAX)
+    let n = 0u64
+    for k in 0..keys.len() {
+        let seen: Vec<bool> = Vec.filled(held.len(), false)
+        if give(keys, held, k, mut owner, mut seen) { n += 1 }
+    }
+    if n == keys.len() && n == held.len() { .Full } else if n > 0 { .Partial } else { .No }
+}
+
+/// Finds a held key for `k`, taking it from another key that can have a different one.
+priv fn give(keys: Vec<Key>, held: Vec<Held>, k: u64, mut owner: Vec<u64>, mut seen: Vec<bool>) -> bool {
+    for h in 0..held.len() {
+        if seen[h] || !keys[k].matches(held[h]) { continue }
+        seen[h] = true
+        let from = owner[h]
+        if from == std.u64.MAX || give(keys, held, from, mut owner, mut seen) {
+            owner[h] = k
+            return true
+        }
+    }
+    false
+}
+
+/// As `match_sets`, but in the order of the presses, and only for the key that went on with the chord.
+priv fn match_chord(keys: Vec<Key>, held: Vec<Held>, trigger: Held) -> Match {
+    let n = 0u64
+    let last = false
+    for h in held {
+        if n == keys.len() { break }
+        if !keys[n].matches(h) { continue }
+        n += 1
+        last = h.code == trigger.code && h.sym == trigger.sym
+    }
+    if !last { .No } else if n == keys.len() && n == held.len() { .Full } else { .Partial }
+}
+
+priv fn Bind.matches(b: Bind, e: Event) -> Match {
+    if !b.fits(e) { return .No }
+    let fit = b.fit(e, e.trigger.modifier == 0)
+    if fit.has_sides && fit.sides != .Full { return .No }
+    let chord = b.chord()
+    let last = b.keys[b.keys.len() - 1].matches(e.trigger)
+    let alone = chord == 1 || (b.has(RELEASE) && (chord == 0 || !e.pressed))
+    if fit.chord == .No {
+        for k in b.keys { if k.modifier != 0 && k.matches(e.trigger) { return .Partial } }
+    }
+    if fit.chord != .Full && !(alone && last) { return fit.chord }
+    if !last { return .No }
+    if b.has(RELEASE) { return if e.pressed { .Partial } else { .Full } }
+    if e.pressed { .Full } else { .No }
+}
+
+priv fn Bind.fully_held(b: Bind, e: Event) -> bool {
+    if !b.fits(e) || !b.keys[b.keys.len() - 1].matches(e.trigger) { return false }
+    let fit = b.fit(e, true)
+    fit.sides == .Full && fit.chord == .Full
+}
+
+/// Whether the held keys that complete `b` are also a part of `other`, which is longer.
+priv fn Bind.is_within(b: Bind, other: Bind, held: Vec<Held>) -> bool {
+    if b.chord() >= other.chord() { return false }
+    let used: Vec<bool> = Vec.filled(held.len(), false)
+    let taken: Vec<bool> = Vec.filled(other.keys.len(), false)
+    for k in b.keys {
+        if k.modifier != 0 { continue }
+        let found = false
+        for h in 0..held.len() {
+            if found { break }
+            if used[h] || held[h].modifier != 0 || !k.matches(held[h]) { continue }
+            for o in 0..other.keys.len() {
+                if taken[o] || other.keys[o].modifier != 0 || !other.keys[o].matches(held[h]) { continue }
+                used[h] = true
+                taken[o] = true
+                found = true
+                break
+            }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn Binds.index(b: Binds, id: u64) -> Option<u64> {
+    for i in 0..b.all.len() { if b.all[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Where a key is among those that are down.
+priv fn Binds.find(b: Binds, key: Held, device: Device) -> Option<u64> {
+    for i in 0..b.pressed.len() {
+        let k = b.pressed[i].key.clone()
+        if b.pressed[i].device != device { continue }
+        let same = if !k.event.is_empty() || !key.event.is_empty() { k.event == key.event } else { k.code != 0 && k.code == key.code }
+        if same { return .Some(i) }
+    }
+    .None
+}
+
+/// The keys that are down, oldest first.
+priv fn Binds.held(b: Binds) -> Vec<Held> {
+    let out: Vec<Held> = []
+    for p in b.pressed { if !out.contains(p.key) { out.push(p.key.clone()) } }
+    out
+}
+
+/// `canInvokeNow`
+priv fn Binds.is_ready(b: Binds, id: u64) -> bool {
+    let .Some(i) = b.index(id) else { return false }
+    b.all[i].enabled && !b.shadowed.contains(id)
+}
+
+priv fn Binds.cancel(mut b: Binds) {
+    b.long = .None
+    b.repeat = .None
+}
+
+priv fn add(mut to: Vec<u64>, id: u64) { if !to.contains(id) { to.push(id) } }
+
+/// The modifiers that are held. Locked ones, like Num Lock, do not count.
+priv fn Server.held_mods(s: Server) -> u32 { s.seat.mods.depressed & 0xff }
+
+/// Runs what a key is bound to, and returns whether clients get it: `onKeyEvent`.
+pub fn Server.bind_key(mut s: Server, mut p: hypoland.script.Script, ms: u32, key: u32, down: bool) -> bool
+    needs { hypoland.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let code = key.to_u64() + 8
+    if s.seat.symbols.is_empty() || code >= s.seat.symbols.len() { return true }
+    let sym = s.seat.symbols[code]
+    s.bind_event(mut p, ms, Held { sym: sym, code: code.to_u32(), modifier: modifier_of(sym) }, .Keyboard, down)
+}
+
+/// The same for a button: `onMouseEvent`.
+pub fn Server.bind_button(mut s: Server, mut p: hypoland.script.Script, ms: u32, button: u32, down: bool) -> bool
+    needs { hypoland.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    s.bind_event(mut p, ms, Held { event: "mouse:$button" }, .Pointer, down)
+}
+
+/// The same for the wheel: `onAxisEvent`.
+pub fn Server.bind_wheel(mut s: Server, mut p: hypoland.script.Script, a: Scroll) -> bool
+    needs { hypoland.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if a.value == 0.0 || now - s.binds.wheel_at < s.config.scroll_event_delay.to_u64() * 1000000 { return true }
+    s.binds.wheel_at = now
+    s.binds.cancel()
+    if a.source != hypoland.proto.WL_POINTER_AXIS_SOURCE_WHEEL { return true }
+    let up = a.value < 0.0
+    let event = if a.axis == hypoland.proto.WL_POINTER_AXIS_VERTICAL_SCROLL {
+        if up { "mouse_up" } else { "mouse_down" }
+    } else {
+        if up { "mouse_left" } else { "mouse_right" }
+    }
+    let e = Event {
+        held: s.binds.held(), trigger: Held { event: event }, now: s.held_mods(), device: .Pointer, submap: s.binds.submap.clone()
+    }
+    let pass = s.process(mut p, e, false)
+    if !pass { s.shadow(.None) }
+    pass
+}
+
+priv fn Server.bind_event(mut s: Server, mut p: hypoland.script.Script, ms: u32, key: Held, device: Device, down: bool) -> bool
+    needs { hypoland.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    s.binds.cancel()
+    let mods = s.held_mods()
+    let submap = s.binds.submap.clone()
+    if down {
+        if s.binds.find(key, device) is .Some(i) { return s.binds.pressed[i].forwarded }
+        s.binds.pressed.push(Press { key: key.clone(), device: device, mods: mods, ms: ms, submap: submap.clone(), at: s.pointer })
+        let e = Event { held: s.binds.held(), trigger: key.clone(), now: mods, at_press: mods, device: device, submap: submap }
+        let pass = s.process(mut p, e, true)
+        if s.binds.find(key, device) is .Some(i) { s.binds.pressed[i].forwarded = pass }
+        if !pass { s.shadow(if device == .Keyboard { .Some(key.code) } else { .None }) }
+        return pass
+    }
+
+    let .Some(at) = s.binds.find(key, device) else {
+        if device == .Pointer { return true }
+        let e = Event {
+            held: s.binds.held(), trigger: key.clone(), now: mods, at_press: mods, pressed: false, device: device, submap: submap
+        }
+        return s.process(mut p, e, false)
+    }
+    let forwarded = s.binds.pressed[at].forwarded
+    s.run_deferred(mut p, ms, key, device)
+    if s.binds.find(key, device) is .Some(i) {
+        let e = Event {
+            held: s.binds.held(), trigger: s.binds.pressed[i].key.clone(), now: mods, at_press: s.binds.pressed[i].mods
+            pressed: false, device: device, submap: s.binds.pressed[i].submap.clone()
+        }
+        let _ = s.process(mut p, e, true)
+        if s.binds.find(key, device) is .Some(k) { let _ = s.binds.pressed.try_remove(k) }
+    }
+    s.shadow(.None)
+    forwarded
+}
+
+/// Runs what an event completes: `processEvent`. `held` is whether its key is among those that are
+/// down. Returns whether clients get it.
+priv fn Server.process(mut s: Server, mut p: hypoland.script.Script, e: Event, held: bool) -> bool
+    needs { hypoland.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let at: Option<u64> = if held { s.binds.find(e.trigger, e.device) } else { .None }
+    let ids: Vec<u64> = []
+    let found: Vec<Match> = []
+    let catch_alls: Vec<u64> = []
+    for b in s.binds.all {
+        if !b.enabled || s.binds.shadowed.contains(b.id) { continue }
+        if !e.pressed {
+            if at is .Some(i) { if s.binds.pressed[i].suppressed.contains(b.id) { continue } }
+            if b.has(RELEASE) && b.chord() > 1 {
+                let armed = if at is .Some(i) { s.binds.pressed[i].armed.contains(b.id) } else { false }
+                if !armed { continue }
+            }
+        }
+        if b.has(CATCH_ALL) {
+            if e.pressed && b.fits(e) { catch_alls.push(b.id) }
+            continue
+        }
+        let m = b.matches(e)
+        if m == .No { continue }
+        if m == .Full && !e.pressed && at is .Some(i) {
+            let (dx, dy) = (s.pointer.x - s.binds.pressed[i].at.x, s.pointer.y - s.binds.pressed[i].at.y)
+            let far = s.config.drag_threshold.to_f64()
+            let moved = dx * dx + dy * dy > far * far
+            if (b.has(CLICK) && moved) || (b.has(DRAG) && !moved) { continue }
+        }
+        ids.push(b.id)
+        found.push(m)
+    }
+
+    let claimed = false
+    let hits: Vec<u64> = []
+    let long: Vec<u64> = []
+    let deferred: Vec<u64> = []
+    for k in 0..ids.len() {
+        let .Some(i) = s.binds.index(ids[k]) else { continue }
+        if found[k] == .Partial {
+            let b = s.binds.all[i].clone()
+            if e.pressed && at is .Some(n) && b.has(RELEASE) && b.chord() > 1 && b.fully_held(e) {
+                add(mut s.binds.pressed[n].armed, b.id)
+                s.binds.suppress(b, e.held)
+            }
+            if !e.pressed || !(b.has(NON_CONSUMING) || b.has(AUTO_CONSUMING)) { claimed = true }
+        }
+    }
+    for k in 0..ids.len() {
+        if found[k] != .Full { continue }
+        // a longer chord goes first, and one that is not complete yet is waited for
+        match s.binds.longer(ids, found, k, e) {
+            .Full => {}
+            .Partial => if e.pressed { deferred.push(ids[k]) } else { hits.push(ids[k]) }
+            .No => hits.push(ids[k])
+        }
+    }
+    if at is .Some(n) {
+        if e.pressed {
+            for id in deferred {
+                s.suppress_for(id, e.held)
+                add(mut s.binds.pressed[n].deferred, id)
+                claimed = true
+            }
+        }
+    }
+    for id in hits.clone() {
+        s.suppress_for(id, e.held)
+        let .Some(i) = s.binds.index(id) else { continue }
+        if e.pressed && s.binds.all[i].has(LONG_PRESS) { long.push(id) }
+    }
+    hits.retain { id => !long.contains(id) }
+    if ids.is_empty() { hits = catch_alls }
+
+    if !long.is_empty() && s.seat.has_keyboard {
+        s.binds.long = .Some(Timed {
+            binds: long, key: e.trigger.clone(), device: e.device, held: held
+            due: std.sys.Clock.now() + s.config.repeat_delay.to_u64() * 1000000
+        })
+    }
+    let repeat: Vec<u64> = []
+    for id in hits {
+        if !s.binds.is_ready(id) { continue }
+        let .Some(i) = s.binds.index(id) else { continue }
+        let flags = s.binds.all[i].flags
+        let done = s.invoke(mut p, id)
+        if flags & NON_CONSUMING == 0 && (flags & AUTO_CONSUMING == 0 || done.ok) && !done.pass { claimed = true }
+        if e.pressed && flags & REPEAT != 0 && s.binds.is_ready(id) { repeat.push(id) }
+    }
+    if !repeat.is_empty() && s.seat.has_keyboard && s.config.repeat_rate > 0 {
+        s.binds.repeat = .Some(Timed {
+            binds: repeat, key: e.trigger.clone(), device: e.device, held: held
+            due: std.sys.Clock.now() + s.config.repeat_delay.to_u64() * 1000000
+        })
+    }
+    !claimed
+}
+
+/// Whether another match has the keys of match `k` and more: `resolveChordMatches`.
+priv fn Binds.longer(b: Binds, ids: Vec<u64>, found: Vec<Match>, k: u64, e: Event) -> Match {
+    let .Some(i) = b.index(ids[k]) else { return .No }
+    let best = Match.No
+    for o in 0..ids.len() {
+        if o == k { continue }
+        let .Some(n) = b.index(ids[o]) else { continue }
+        if !b.all[i].is_within(b.all[n], e.held) { continue }
+        if found[o] == .Full { return .Full }
+        best = .Partial
+    }
+    best
+}
+
+/// Runs a bind, and then leaves the submap if that is what the submap is for.
+priv fn Server.invoke(mut s: Server, mut p: hypoland.script.Script, id: u64) -> hypoland.script.Outcome
+    needs { hypoland.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let reset = if s.binds.index(id) is .Some(i) { s.binds.all[i].reset.clone() } else { "" }
+    let before = s.binds.submap.clone()
+    let done = p.call(mut s, id)
+    if !reset.is_empty() && before == s.binds.submap { let _ = s.set_submap(reset) }
+    done
+}
+
+/// The key of a chord goes up before the chord went on, so what it is bound to alone runs after all.
+priv fn Server.run_deferred(mut s: Server, mut p: hypoland.script.Script, ms: u32, key: Held, device: Device)
+    needs { hypoland.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let .Some(at) = s.binds.find(key, device) else { return }
+    let since = s.binds.pressed[at].ms
+    let ids = std.mem.replace(mut s.binds.pressed[at].deferred, Vec.new<u64>())
+    for id in ids {
+        if !s.binds.is_ready(id) { continue }
+        let .Some(i) = s.binds.index(id) else { continue }
+        if s.binds.all[i].has(LONG_PRESS) {
+            let held = (ms.to_u64() + 0x100000000 - since.to_u64()) & 0xffffffff
+            if !s.seat.has_keyboard || held < s.config.repeat_delay.to_u64() { continue }
+        }
+        if s.binds.find(key, device).is_none() { return }
+        s.suppress_for(id, s.binds.held())
+        let _ = s.invoke(mut p, id)
+    }
+}
+
+priv fn Server.suppress_for(mut s: Server, id: u64, held: Vec<Held>) {
+    let .Some(i) = s.binds.index(id) else { return }
+    if s.binds.all[i].chord() <= 1 { return }
+    let done = s.binds.all[i].clone()
+    s.binds.suppress(done, held)
+}
+
+/// A chord is complete, so what its keys are bound to alone or in shorter chords is off until they go up.
+priv fn Binds.suppress(mut b: Binds, done: Bind, held: Vec<Held>) {
+    for i in 0..b.all.len() {
+        let id = b.all[i].id
+        if id == done.id || !b.all[i].is_within(done, held) { continue }
+        for n in 0..b.pressed.len() {
+            if !done.contains(b.pressed[n].key) || !b.all[i].contains(b.pressed[n].key) { continue }
+            b.pressed[n].deferred.retain { x => x != id }
+            add(mut b.pressed[n].suppressed, id)
+        }
+    }
+}
+
+/// Binds that a held key matches in the present state do not run until it goes up, so that letting go of
+/// a modifier does not start another bind: `shadowBinds`. `but` is the code of a key to leave out.
+priv fn Server.shadow(mut s: Server, but: Option<u32>) {
+    s.binds.shadowed.clear()
+    let mods = s.held_mods()
+    let held = s.binds.held()
+    for b in s.binds.all {
+        if !b.enabled || b.has(TRANSPARENT) { continue }
+        let waits = false
+        for p in s.binds.pressed { if p.deferred.contains(b.id) { waits = true } }
+        if waits { continue }
+        let release = b.has(RELEASE) && b.chord() <= 1
+        for p in s.binds.pressed {
+            if !p.key.event.is_empty() || but == .Some(p.key.code) { continue }
+            let e = Event {
+                held: held.clone(), trigger: p.key.clone(), now: mods, at_press: p.mods, pressed: !release
+                device: p.device, submap: p.submap.clone()
+            }
+            if b.matches(e) == .Full {
+                s.binds.shadowed.push(b.id)
+                break
+            }
+        }
+    }
+}
+
+/// The device is gone or elsewhere, and will not tell when its keys go up: `onDeviceRemoved`.
+pub fn Server.forget_presses(mut s: Server, device: Device) {
+    s.binds.cancel()
+    s.binds.pressed.retain { p => p.device != device }
+    s.shadow(.None)
+}
+
+/// When `run_timers` is due next.
+pub fn Server.next_timer(s: Server) -> Option<u64> {
+    let due: Option<u64> = .None
+    if s.binds.long is .Some(t) { due = .Some(t.due) }
+    if s.binds.repeat is .Some(t) { if due.is_none() || t.due < (due ?? 0) { due = .Some(t.due) } }
+    due
+}
+
+/// Long presses and repeats.
+pub fn Server.run_timers(mut s: Server, mut p: hypoland.script.Script, now: u64)
+    needs { hypoland.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if s.binds.long is .Some(t) {
+        if t.due <= now {
+            let timed = std.mem.replace(mut s.binds.long, Option.None)
+            if timed is .Some(l) { let _ = s.run_timed(mut p, l.binds, l.key, l.device, l.held) }
+        }
+    }
+    if s.binds.repeat is .Some(t) {
+        if t.due <= now {
+            let (ids, key, device, held) = (t.binds.clone(), t.key.clone(), t.device, t.held)
+            let on = s.run_timed(mut p, ids, key, device, held)
+            if !on { s.binds.repeat = .None }
+            // unless a bind has put an end to it
+            let next = std.sys.Clock.now() + (1000 / std.num.max(s.config.repeat_rate, 1)).to_u64() * 1000000
+            if std.mem.replace(mut s.binds.repeat, Option.None) is .Some(r) {
+                s.binds.repeat = .Some(Timed { binds: r.binds, key: r.key, device: r.device, held: r.held, due: next })
+            }
+        }
+    }
+}
+
+/// Returns whether the key is still held.
+priv fn Server.run_timed(mut s: Server, mut p: hypoland.script.Script, ids: Vec<u64>, key: Held, device: Device, held: bool) -> bool
+    needs { hypoland.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    for id in ids {
+        if held && s.binds.find(key, device).is_none() { return false }
+        if s.binds.is_ready(id) { let _ = s.invoke(mut p, id) }
+    }
+    true
+}
+
+// `tests/keybinds` of the C++, as far as the port has the same parts.
+
+/// Keys by name, and with `@` by another code than their own.
+priv fn keys(names: str) -> Vec<Held> needs { hypoland.Sys } {
+    let out: Vec<Held> = []
+    for word in std.text.split(names, " ") {
+        let parts = std.text.split(word, "@")
+        let code = match parts[0] {
+            "SHIFT_L" => 50i64
+            "SHIFT_R" => 62
+            "SUPER_L" => 133
+            "Caps_Lock" => 66
+            "TAB" => 23
+            "A" => 38
+            "B" => 56
+            "C" => 54
+            "D" => 40
+            "K" => 45
+            "Q" => 24
+            "T" => 28
+            "W" => 25
+            _ => 53
+        }
+        if parts.len() > 1 { code = std.text.parse_i64(parts[1]) ?? 0 }
+        let sym = symbol(parts[0], true)
+        out.push(Held { sym: sym, code: code.to_u32(), modifier: modifier_of(sym) })
+    }
+    out
+}
+
+priv fn bind(names: str, flags: u32) -> Bind needs { hypoland.Sys } fails { std.NotFound } {
+    let b = Bind { display: names.clone(), flags: flags }
+    if b.parse() is .Err(_) { fail std.NotFound {} }
+    b
+}
+
+/// `trigger` goes down, and then `held` are.
+priv fn event(held: str, trigger: str, mods: u32) -> Event needs { hypoland.Sys } {
+    Event { held: keys(held), trigger: keys(trigger)[0].clone(), now: mods }
+}
+
+priv fn down(b: Bind, held: str, trigger: str, mods: u32) -> Match needs { hypoland.Sys } { b.matches(event(held, trigger, mods)) }
+
+/// The first of `held` goes up.
+priv fn up(b: Bind, held: str, now: u32, at_press: u32) -> Match needs { hypoland.Sys } {
+    b.matches(Event { held: keys(held), trigger: keys(held)[0].clone(), now: now, at_press: at_press, pressed: false })
+}
+
+test "keys are taken apart" {
+    provide { hypoland.Sys } {
+        let b = bind("SUPER + shift + code:24", 0)?
+        assert b.mods == META | SHIFT && b.keys.len() == 1 && b.key_code() == 24 && b.key_name() == ""
+        assert bind("CTRL + Return", 0)?.key_name() == "Return" && bind("mouse_down", 0)?.keys[0].event == "mouse_down"
+        let side = bind("SHIFT_L + K", 0)?
+        assert side.mods == SHIFT && side.chord() == 1 && side.keys.len() == 2
+        for wrong in ["", "SUPER", "K + SUPER", "SUPER + NoSuchKey", "A + + B", "A + mouse:272", "mouse:272 + mouse:273", "code:x"] {
+            assert (try bind(wrong, 0)) is .Err(_)
+        }
+        assert plain(" SuPeR + k ") == plain("super+K")
+    }
+}
+
+test "a side of a modifier" {
+    provide { hypoland.Sys } {
+        let b = bind("SHIFT_L + K", 0)?
+        assert down(b, "SHIFT_L K", "K", SHIFT) == .Full && down(b, "SHIFT_R K", "K", SHIFT) == .No
+        assert down(b, "SHIFT_L SHIFT_R K", "K", SHIFT) == .No && down(b, "SHIFT_L", "SHIFT_L", 0) == .Partial
+        assert down(bind("SHIFT + K", 0)?, "SHIFT_R K", "K", SHIFT) == .Full
+        assert down(bind("SHIFT_L + A + B", 0)?, "A B SHIFT_L", "SHIFT_L", 0) == .No
+        assert down(bind("SUPER + K", 0)?, "SUPER_L", "SUPER_L", META) == .No
+    }
+}
+
+test "XKB says which modifiers are on, not the keys" {
+    provide { hypoland.Sys } {
+        let (control, caps) = (bind("SUPER + CONTROL + W", 0)?, bind("SUPER + CAPS + W", 0)?)
+        let held = "SUPER_L Caps_Lock W"
+        assert down(control, held, "W", META | CTRL) == .Full && down(caps, held, "W", META | CTRL) == .No
+        assert down(control, held, "W", META | CAPS) == .No && down(caps, held, "W", META | CAPS) == .Full
+        assert down(control, held, "W", META | CAPS | CTRL) == .No && down(caps, held, "W", META | CAPS | CTRL) == .No
+    }
+}
+
+test "chords go in order" {
+    provide { hypoland.Sys } {
+        assert down(bind("K", 0)?, "A K", "K", 0) == .Full
+        let two = bind("A + K", 0)?
+        assert down(two, "A", "A", 0) == .Partial && down(two, "A K", "K", 0) == .Full
+        assert down(two, "A K", "A", 0) == .No && down(two, "A K X", "K", 0) == .Partial
+        let same = bind("A + code:38", 0)?
+        assert down(same, "A", "A", 0) == .Partial
+        assert down(same, "A@39 A", "A", 0) == .Full && down(same, "A A@39", "A@39", 0) == .No
+        for flags in [0u32, NON_CONSUMING, RELEASE] {
+            let three = bind("A + B + C", flags)?
+            assert down(three, "A", "A", 0) == .Partial && down(three, "A B", "B", 0) == .Partial
+            assert down(three, "A C", "C", 0) == .No && down(three, "B A C", "C", 0) == .No
+            assert down(three, "A B C", "C", 0) == if flags == RELEASE { Match.Partial } else { Match.Full }
+            assert down(three, "A C B", "B", 0) == .Partial
+            assert three.fully_held(event("A B C", "C", 0))
+            assert !three.fully_held(event("B A C", "C", 0)) && !three.fully_held(event("A C B", "C", 0))
+        }
+        let b = bind("TAB + T", 0)?
+        assert down(b, "TAB", "TAB", 0) == .Partial && down(b, "T", "T", 0) == .No && down(b, "TAB X", "X", 0) == .No
+        assert down(b, "T TAB", "TAB", 0) == .Partial && !b.fully_held(event("T TAB", "T", 0)) && down(b, "TAB T", "T", 0) == .Full
+    }
+}
+
+test "release binds" {
+    provide { hypoland.Sys } {
+        assert down(bind("K", RELEASE)?, "K", "K", 0) == .Partial && up(bind("K", RELEASE)?, "K", 0, 0) == .Full
+        assert up(bind("SUPER + K", RELEASE)?, "K", 0, META) == .Full && up(bind("SUPER + K", RELEASE)?, "K SUPER_L", META, 0) == .No
+        assert up(bind("SUPER + SUPER_L", RELEASE)?, "SUPER_L", 0, 0) == .Full
+        let chord = bind("A + B + C", RELEASE)?
+        assert down(chord, "C", "C", 0) == .No && !chord.fully_held(event("C", "C", 0)) && up(chord, "C", 0, 0) == .Full
+        assert !bind("SUPER + Q + K", RELEASE)?.fully_held(event("K", "K", META))
+        assert bind("SUPER + Q + K", RELEASE)?.fully_held(event("Q K", "K", META))
+    }
+}
+
+test "submaps and catchall" {
+    provide { hypoland.Sys } {
+        let b = bind("SUPER + catchall", CATCH_ALL)?
+        b.submap = "resize"
+        let e = Event { held: [], trigger: Held {}, now: META, submap: "resize" }
+        assert b.fits(e)
+        e.now = 0
+        assert !b.fits(e)
+        e.now = META
+        e.submap = "other"
+        assert !b.fits(e)
+        b.flags |= SUBMAP_UNIVERSAL
+        assert b.fits(e)
+    }
+}
+
+/// What the first bind has to wait for when `trigger` goes down.
+priv fn rival(short: Bind, long: Bind, held: str, trigger: str, mods: u32) -> Match needs { hypoland.Sys } {
+    let all = Binds { all: [short.clone(), long.clone()] }
+    all.all[0].id = 1
+    all.all[1].id = 2
+    let e = event(held, trigger, mods)
+    all.longer([1, 2], [short.matches(e), long.matches(e)], 0, e)
+}
+
+test "the longer chord goes first" {
+    provide { hypoland.Sys } {
+        let long = bind("SUPER + Q + K", 0)?
+        assert rival(bind("SUPER + K", 0)?, long, "Q K", "K", META) == .Full
+        assert rival(bind("SUPER + Q", 0)?, long, "Q", "Q", META) == .Partial
+        assert rival(bind("SUPER + Q", LONG_PRESS)?, long, "Q", "Q", META) == .Partial
+        assert rival(bind("SUPER + D", 0)?, bind("SUPER + X + D + W", 0)?, "X D", "D", META) == .Partial
+        assert rival(bind("SHIFT_L + Q", 0)?, bind("SHIFT + Q + K", 0)?, "SHIFT_L Q", "Q", SHIFT) == .Partial
+        assert bind("SHIFT_L + K", 0)?.is_within(bind("SHIFT + Q + K", 0)?, keys("SHIFT_L Q K"))
+        // the Q is down already, so this one cannot come any more
+        assert down(bind("SUPER + K + Q", 0)?, "Q", "Q", META) == .No
+    }
+}
