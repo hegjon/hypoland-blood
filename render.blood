@@ -1,5 +1,5 @@
-/// Software rendering into one ARGB image with premultiplied alpha.
-/// Stands in for `src/render`, which draws with OpenGL.
+/// What there is to draw, and drawing it without a GPU: into one ARGB image with premultiplied alpha.
+/// `gpu.blood` does the same with GLES2, as `src/render` does.
 namespace hypoland.render
 
 pub struct Image {
@@ -27,6 +27,15 @@ pub struct Source {
     pub to_h: i64
     /// The alpha channel is to be ignored.
     pub opaque: bool = false
+}
+
+/// One step of drawing a frame.
+@derive(Copy)
+pub enum Op {
+    /// The colour's alpha is not multiplied in yet, as in the config.
+    Fill { area: Clip, color: u32 }
+    /// What a surface shows, with its top left corner at `x`, `y`.
+    Draw { surface: u64, src: Source, x: i64, y: i64, clip: Clip }
 }
 
 /// A whole buffer with `scale` pixels to each of the surface's.
@@ -57,17 +66,28 @@ pub fn clip_of(r: hypoland.geom.Rect) -> Clip {
 
 pub fn Image.fill(mut i: Image, area: Clip, color: u32) {
     let c = area.and(i.clip())
+    let p = premultiplied(color)
     for y in c.y0..c.y1 {
-        for x in c.x0..c.x1 { i.px[(y * i.w + x).to_u64()] = color }
+        for x in c.x0..c.x1 {
+            let at = (y * i.w + x).to_u64()
+            i.px[at] = over(p, i.px[at])
+        }
     }
 }
 
+pub fn premultiplied(color: u32) -> u32 {
+    let a = color >> 24
+    (a << 24) | (times(color, 16, a) << 16) | (times(color, 8, a) << 8) | times(color, 0, a)
+}
+
+priv fn times(color: u32, shift: u32, a: u32) -> u32 { (((color >> shift) & 255) * a + 127) / 255 }
+
 /// A frame of `size` pixels around `r`.
-pub fn Image.border(mut i: Image, r: Clip, size: i64, color: u32) {
-    i.fill(Clip { x0: r.x0 - size, y0: r.y0 - size, x1: r.x1 + size, y1: r.y0 }, color)
-    i.fill(Clip { x0: r.x0 - size, y0: r.y1, x1: r.x1 + size, y1: r.y1 + size }, color)
-    i.fill(Clip { x0: r.x0 - size, y0: r.y0, x1: r.x0, y1: r.y1 }, color)
-    i.fill(Clip { x0: r.x1, y0: r.y0, x1: r.x1 + size, y1: r.y1 }, color)
+pub fn border(mut ops: Vec<Op>, r: Clip, size: i64, color: u32) {
+    ops.push(Op.Fill { area: Clip { x0: r.x0 - size, y0: r.y0 - size, x1: r.x1 + size, y1: r.y0 }, color: color })
+    ops.push(Op.Fill { area: Clip { x0: r.x0 - size, y0: r.y1, x1: r.x1 + size, y1: r.y1 + size }, color: color })
+    ops.push(Op.Fill { area: Clip { x0: r.x0 - size, y0: r.y0, x1: r.x0, y1: r.y1 }, color: color })
+    ops.push(Op.Fill { area: Clip { x0: r.x1, y0: r.y0, x1: r.x1 + size, y1: r.y1 }, color: color })
 }
 
 /// Draws a buffer with its top left corner at `x`, `y`.
@@ -107,6 +127,14 @@ test "opaque replaces, transparent keeps, half mixes" {
     assert over(0xff102030, 0xffffffff) == 0xff102030
     assert over(0, 0xff123456) == 0xff123456
     assert over(0x80800000, 0xff0000ff) == 0xff80007f
+}
+
+test "a colour with alpha is mixed in" {
+    assert premultiplied(0xff102030) == 0xff102030
+    assert premultiplied(0x80ff0000) == 0x80800000
+    let i = Image.new(1, 1)
+    i.fill(i.clip(), 0x80ffffff)
+    assert i.px[0] == 0xff808080
 }
 
 test "a colour brighter than its alpha does not spill over" {

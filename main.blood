@@ -1,7 +1,7 @@
 /// The command line, the sockets and the event loop.
 namespace hypoland
 
-const USAGE: str = "usage: hypoland [--headless] [--size WIDTHxHEIGHT] [--config FILE] [--exec COMMAND]"
+const USAGE: str = "usage: hypoland [--headless] [--software] [--size WIDTHxHEIGHT] [--config FILE] [--exec COMMAND]"
 const WAYLAND: u64 = 0
 const IPC: u64 = 1
 const SIGNALS: u64 = 2
@@ -23,10 +23,12 @@ priv struct Options {
     exec: str = ""
     /// Without a window, even when there is a compositor to have one in.
     headless: bool = false
+    /// Without a GPU, even when there is one.
+    software: bool = false
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Process } {
-    provide { Sys } {
+    provide { Sys, hypoland.server.Gl } {
         try {
             run(options(std.os.args())?)?
             0
@@ -43,8 +45,8 @@ priv fn options(args: Vec<str>) -> Options fails { Fatal } {
     let o = Options {}
     let i = 0u64
     while i < args.len() {
-        if args[i] == "--headless" {
-            o.headless = true
+        if args[i] == "--headless" || args[i] == "--software" {
+            if args[i] == "--headless" { o.headless = true } else { o.software = true }
             i += 1
             continue
         }
@@ -103,7 +105,7 @@ priv fn spawn(command: str) needs { Sys } fails { Fatal } {
     }
 }
 
-priv fn run(o: Options) needs { Sys, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Process }
+priv fn run(o: Options) needs { Sys, hypoland.server.Gl, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Process }
     fails { Fatal } {
     let .Some(runtime) = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") else {
         fail Fatal { message: "XDG_RUNTIME_DIR is not set" }
@@ -114,7 +116,10 @@ priv fn run(o: Options) needs { Sys, std.sys.Env, std.sys.Stdio, std.sys.Fs, std
     if !o.headless && std.sys.Env.var_non_empty("WAYLAND_DISPLAY") is .Some(other) {
         let fd = connect(if std.text.starts_with(other, "/") { other } else { "$runtime/$other" })?
         s.output = "WL-1"
+        s.host.software = o.software
         let _ = s.start_host(fd, o.w, o.h)
+    } else if !o.software {
+        s.open_gpu(0)
     }
 
     let display = ""
@@ -155,6 +160,7 @@ priv fn run(o: Options) needs { Sys, std.sys.Env, std.sys.Stdio, std.sys.Fs, std
 
     serve(mut s, mut script, wayland, ipc, signals) catch { _ => fail Fatal { message: "the event loop failed" } }
     for c in 0..s.clients.len() { drop_client(mut s, c) }
+    hypoland.server.Gl.shut()
     if !s.host.error.is_empty() { fail Fatal { message: "the compositor outside: ${s.host.error}" } }
 }
 
@@ -165,9 +171,10 @@ priv fn remove_tree(dir: str) needs { std.sys.Fs } {
 priv fn readable() -> std.sys.Interest { std.sys.Interest.of(.Readable) }
 
 priv fn serve(mut s: hypoland.server.Server, mut script: hypoland.script.Script, wayland: i32, ipc: i32, signals: i32)
-    needs { Sys, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
+    needs { Sys, hypoland.server.Gl, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
     let p = std.sys.Poll.open()?
-    std.sys.Poll.register(mut p, wayland, std.sys.Token { raw: WAYLAND }, readable())?
+    // clients are told of the GPU when they come, so they wait until the compositor outside has named it
+    let listening = false
     std.sys.Poll.register(mut p, ipc, std.sys.Token { raw: IPC }, readable())?
     std.sys.Poll.register(mut p, signals, std.sys.Token { raw: SIGNALS }, readable())?
     for c in 0..s.clients.len() {
@@ -181,6 +188,11 @@ priv fn serve(mut s: hypoland.server.Server, mut script: hypoland.script.Script,
     let next_frame = start
 
     while !s.quit {
+        if !listening && s.is_ready() {
+            std.sys.Poll.register(mut p, wayland, std.sys.Token { raw: WAYLAND }, readable())?
+            if s.gpu.on { std.sys.Stdio.eprintln("drawing with ${s.gpu.name}") }
+            listening = true
+        }
         let due = s.next_timer()
         if !s.host.on && s.wants_frame() { due = .Some(std.num.min(due ?? next_frame, next_frame)) }
         let timeout: Option<u64> = .None
@@ -227,6 +239,7 @@ priv fn serve(mut s: hypoland.server.Server, mut script: hypoland.script.Script,
             s.send_frames(ms)
             next_frame = now + FRAME_NS
         }
+        s.sweep_textures()
         for c in 0..s.clients.len() {
             if !s.clients[c].alive { continue }
             let was = s.clients[c].blocked
@@ -261,7 +274,7 @@ priv fn drop_client(mut s: hypoland.server.Server, c: u64) needs { Sys } {
 
 /// Reads once and handles the whole messages; the poller comes back for the rest.
 priv fn read_client(mut s: hypoland.server.Server, mut script: hypoland.script.Script, c: u64, mut buf: Vec<u8>, ms: u32)
-    needs { Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    needs { Sys, hypoland.server.Gl, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     if !s.clients[c].alive || s.clients[c].closing { return }
     let got: Vec<i32> = Vec.filled(28, 0i32)
     let n_fds = 0u32

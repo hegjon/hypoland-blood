@@ -18,6 +18,8 @@ pub enum Kind {
     Decoration { at: u64 }
     Viewport { at: u64 }
     Frame { at: u64 }
+    Dmabuf, Feedback
+    Params { at: u64 }
 }
 
 @derive(Copy)
@@ -58,6 +60,8 @@ pub struct Client {
     pub regions: Map<u32, Vec<Piece>>
     pub pointers: Vec<u32> = Vec.new<u32>()
     pub keyboards: Vec<u32> = Vec.new<u32>()
+    /// How many ids it got from us.
+    pub given: u32 = 0
     /// The kernel's buffer is full, and the poller tells when it is not.
     pub blocked: bool = false
     /// To be closed once everything is sent.
@@ -82,6 +86,8 @@ pub struct Buffer {
     pub h: i64
     pub stride: i64
     pub opaque: bool
+    /// For one in GPU memory, which has no pool.
+    pub dma: Option<u64> = Option.None
 }
 
 /// The crop and size of a `wp_viewport`; a width of 0 is unset.
@@ -113,16 +119,21 @@ pub struct Content {
     pub w: i64 = 0
     pub h: i64 = 0
     pub opaque: bool = false
+    /// Of a buffer in shared memory.
     pub pixels: Vec<u32> = Vec.new<u32>()
+    /// One in GPU memory instead.
+    pub dma: Option<u64> = Option.None
     pub scale: i64 = 0
     pub view: Option<View> = Option.None
     pub input: Option<Area> = Option.None
     pub callbacks: Vec<u32> = Vec.new<u32>()
 }
 
+pub fn Content.is_empty(c: Content) -> bool { c.w == 0 }
+
 /// The size on the output.
 pub fn Content.size(c: Content) -> (i64, i64) {
-    if c.pixels.is_empty() { return (0, 0) }
+    if c.is_empty() { return (0, 0) }
     let v = c.view ?? View {}
     if v.w > 0 { return (v.w, v.h) }
     if v.part.w > 0.0 { return (v.part.w.to_i64(), v.part.h.to_i64()) }
@@ -150,6 +161,12 @@ pub struct Surface {
     /// Commits of a synchronised subsurface, until its parent commits.
     pub cached: Content
     pub now: Content
+    /// Of the pixels in `now`, 0 until they are drawn, and its size.
+    pub texture: u32 = 0
+    pub texture_w: i64 = 0
+    pub texture_h: i64 = 0
+    /// The texture does not have them yet.
+    pub fresh: bool = true
     pub parent: Option<u64> = Option.None
     pub x: i64 = 0
     pub y: i64 = 0
@@ -245,6 +262,8 @@ pub struct Server {
     pub surfaces: Vec<Surface>
     pub positioners: Vec<Positioner>
     pub captures: Vec<Capture>
+    pub dmabufs: Vec<Dma> = Vec.new<Dma>()
+    pub params: Vec<Params> = Vec.new<Params>()
     pub windows: Vec<Window>
     pub workspaces: Vec<Workspace>
     pub active: i64 = 1
@@ -264,6 +283,8 @@ pub struct Server {
     /// The window we are in, if any. Without one the output is only seen in screenshots.
     pub host: Host
     pub output: str = "HEADLESS-1"
+    pub gpu: Gpu = Gpu {}
+    /// The size of the output. Without a GPU, also what is on it.
     pub frame: hypoland.render.Image
     /// The frame is out of date.
     pub dirty: bool = true
@@ -337,6 +358,12 @@ pub fn Server.disconnect(mut s: Server, c: u64) needs { hypoland.Sys } {
     for i in 0..s.pools.len() {
         if s.pools[i].client == c && !s.pools[i].destroyed { s.destroy_pool(i) }
     }
+    for i in 0..s.dmabufs.len() {
+        if s.dmabufs[i].client == c { s.free_dma(i) }
+    }
+    for i in 0..s.params.len() {
+        if s.params[i].alive && s.params[i].client == c { s.drop_params(i) }
+    }
     for i in 0..s.positioners.len() {
         if s.positioners[i].client == c { s.positioners[i].alive = false }
     }
@@ -364,6 +391,10 @@ pub fn Server.object(s: Server, c: u64, id: u32) -> Option<Object> {
 pub fn Server.destroy_buffer(mut s: Server, i: u64) needs { hypoland.Sys } {
     let pool = s.buffers[i].pool
     s.buffers[i].alive = false
+    if s.buffers[i].dma is .Some(at) {
+        s.orphan_dma(at)
+        return
+    }
     s.pools[pool].buffers -= 1
     s.release_pool(pool)
 }
@@ -392,8 +423,12 @@ pub fn Server.destroy_surface(mut s: Server, i: u64) {
     s.surfaces[i].alive = false
     s.surfaces[i].stack.clear()
     s.surfaces[i].pending = Content {}
-    s.surfaces[i].cached = Content {}
-    s.surfaces[i].now = Content {}
+    let waiting = std.mem.replace(mut s.surfaces[i].cached, Content {})
+    s.release_dma(waiting.dma)
+    let shown = std.mem.replace(mut s.surfaces[i].now, Content {})
+    s.release_dma(shown.dma)
+    if s.surfaces[i].texture != 0 { s.gpu.dead.push(s.surfaces[i].texture) }
+    s.surfaces[i].texture = 0
     s.dirty = true
 }
 
@@ -856,23 +891,34 @@ priv fn Surface.view_state(f: Surface) -> Sent {
     }
 }
 
-/// Draws the active workspace.
-pub fn Server.render(mut s: Server) {
+/// What there is to draw of the active workspace, from the back to the front.
+pub fn Server.scene(s: Server) -> Vec<hypoland.render.Op> {
     let all = s.frame.clip()
-    s.frame.fill(all, s.config.background)
+    let ops: Vec<hypoland.render.Op> = [hypoland.render.Op.Fill { area: all, color: 0xff000000 | s.config.background }]
     let focused = s.focused()
     for i in 0..s.windows.len() {
         if s.windows[i].workspace != s.active { continue }
         let clip = hypoland.render.clip_of(s.windows[i].rect)
         let color = if focused == .Some(s.windows[i].id) { s.config.active_border } else { s.config.inactive_border }
-        s.frame.border(clip, s.config.border_size, color)
+        hypoland.render.border(mut ops, clip, s.config.border_size, color)
         let (x, y) = s.origin(s.windows[i].surface)
-        draw_tree(mut s.frame, s.surfaces, s.windows[i].surface, x, y, clip)
+        draw_tree(mut ops, s.surfaces, s.windows[i].surface, x, y, clip)
     }
     for i in s.popups {
         if !s.is_shown(i) { continue }
         let (x, y) = s.origin(i)
-        draw_tree(mut s.frame, s.surfaces, i, x, y, all)
+        draw_tree(mut ops, s.surfaces, i, x, y, all)
+    }
+    ops
+}
+
+/// Draws the frame without a GPU.
+pub fn Server.render(mut s: Server) {
+    for op in s.scene() {
+        match op {
+            .Fill { area, color } => s.frame.fill(area, color)
+            .Draw { surface, src, x, y, clip } => s.frame.draw(s.surfaces[surface].now.pixels, src, x, y, clip)
+        }
     }
     s.dirty = false
     s.unseen = true
@@ -907,11 +953,11 @@ pub fn Server.is_shown(s: Server, i: u64) -> bool {
     s.windows[w].workspace == s.active
 }
 
-priv fn draw_tree(mut frame: hypoland.render.Image, surfaces: Vec<Surface>, i: u64, x: i64, y: i64, clip: hypoland.render.Clip) {
+priv fn draw_tree(mut ops: Vec<hypoland.render.Op>, surfaces: Vec<Surface>, i: u64, x: i64, y: i64, clip: hypoland.render.Clip) {
     for k in surfaces[i].stack {
         if k != i {
-            draw_tree(mut frame, surfaces, k, x + surfaces[k].x, y + surfaces[k].y, clip)
-        } else if !surfaces[i].now.pixels.is_empty() {
+            draw_tree(mut ops, surfaces, k, x + surfaces[k].x, y + surfaces[k].y, clip)
+        } else if !surfaces[i].now.is_empty() {
             let scale = std.num.max(surfaces[i].now.scale, 1)
             let src = hypoland.render.whole(surfaces[i].now.w, surfaces[i].now.h, scale)
             src.opaque = surfaces[i].now.opaque
@@ -926,7 +972,7 @@ priv fn draw_tree(mut frame: hypoland.render.Image, surfaces: Vec<Surface>, i: u
                 src.to_w = v.w
                 src.to_h = v.h
             }
-            frame.draw(surfaces[i].now.pixels, src, x, y, clip)
+            ops.push(hypoland.render.Op.Draw { surface: i, src: src, x: x, y: y, clip: clip })
         }
     }
 }

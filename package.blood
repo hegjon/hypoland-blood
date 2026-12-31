@@ -3,8 +3,12 @@ Package {
     version: "0.1.0"
     entry: "hypoland.main"
     ffi: Ffi {
-        symbols: ["hl_*"]
-        common: Link { c_sources: ["c/sock.c", "c/sys.c"], libs: ["xkbcommon"] }
+        symbols: ["hl_*", "gl*"]
+        common: Link {
+            c_sources: ["c/sock.c", "c/sys.c", "c/gpu.c"]
+            include_dirs: ["c/include"]
+            libs: ["xkbcommon", "gbm", "EGL", "GLESv2", "drm"]
+        }
     }
     toolchain: "0.0.28"
     deps: [Dep { name: "lua", source: .Blood }]

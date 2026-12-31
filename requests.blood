@@ -9,8 +9,8 @@ pub struct Global {
 }
 
 /// A global's name is its place here plus one.
-pub fn globals() -> Vec<Global> {
-    [
+pub fn Server.globals(s: Server) -> Vec<Global> {
+    let all = [
         Global { kind: Kind.Compositor, version: 6 }
         Global { kind: Kind.Subcompositor, version: 1 }
         Global { kind: Kind.Shm, version: 2 }
@@ -22,7 +22,9 @@ pub fn globals() -> Vec<Global> {
         Global { kind: Kind.ScreencopyManager, version: 3 }
         Global { kind: Kind.DataDeviceManager, version: 3 }
         Global { kind: Kind.Viewporter, version: 1 }
-    ]
+    ].to_vec()
+    if s.gpu.on && !s.gpu.formats.is_empty() { all.push(Global { kind: Kind.Dmabuf, version: 5 }) }
+    all
 }
 
 pub fn interface_of(k: Kind) -> str {
@@ -38,13 +40,14 @@ pub fn interface_of(k: Kind) -> str {
         .ScreencopyManager => hypoland.proto.ZWLR_SCREENCOPY_MANAGER_V1
         .DataDeviceManager => hypoland.proto.WL_DATA_DEVICE_MANAGER
         .Viewporter => hypoland.proto.WP_VIEWPORTER
+        .Dmabuf => hypoland.proto.ZWP_LINUX_DMABUF_V1
         _ => ""
     }
 }
 
 /// Handles every whole message in `data` and returns how many bytes that was.
 pub fn Server.receive(mut s: Server, c: u64, data: [u8], mut fds: hypoland.wire.Fds, ms: u32) -> u64
-    needs { hypoland.Sys } fails { ProtoError } {
+    needs { hypoland.Sys, Gl } fails { ProtoError } {
     let at = 0u64
     while at < data.len() {
         let id = 1u32
@@ -64,7 +67,7 @@ pub fn Server.receive(mut s: Server, c: u64, data: [u8], mut fds: hypoland.wire.
 }
 
 priv fn Server.dispatch(mut s: Server, c: u64, h: hypoland.wire.Header, body: [u8], mut fds: hypoland.wire.Fds, ms: u32)
-    needs { hypoland.Sys } fails { ProtoError, hypoland.wire.WireError } {
+    needs { hypoland.Sys, Gl } fails { ProtoError, hypoland.wire.WireError } {
     let id = h.object
     let op = h.opcode
     let .Some(o) = s.object(c, id) else {
@@ -76,6 +79,12 @@ priv fn Server.dispatch(mut s: Server, c: u64, h: hypoland.wire.Header, body: [u
         .Registry => s.on_registry(c, hypoland.proto.WlRegistry.decode(op, mut r, mut fds)?)?
         .Compositor => s.on_compositor(c, id, o.version, hypoland.proto.WlCompositor.decode(op, mut r, mut fds)?)?
         .Subcompositor => s.on_subcompositor(c, id, hypoland.proto.WlSubcompositor.decode(op, mut r, mut fds)?)?
+        .Dmabuf => s.on_dmabuf(c, id, o.version, hypoland.proto.ZwpLinuxDmabufV1.decode(op, mut r, mut fds)?)?
+        .Params { at } => s.on_params(c, id, o.version, at, hypoland.proto.ZwpLinuxBufferParamsV1.decode(op, mut r, mut fds)?)?
+        .Feedback => {
+            let _ = hypoland.proto.ZwpLinuxDmabufFeedbackV1.decode(op, mut r, mut fds)?
+            s.forget(c, id)
+        }
         .Region => s.on_region(c, id, hypoland.proto.WlRegion.decode(op, mut r, mut fds)?)
         .Shm => s.on_shm(c, id, hypoland.proto.WlShm.decode(op, mut r, mut fds)?)?
         .Pool { at } => s.on_pool(c, id, at, hypoland.proto.WlShmPool.decode(op, mut r, mut fds)?)?
@@ -197,16 +206,17 @@ priv fn no_object(on: u32, id: u32) -> ProtoError {
 }
 
 /// Registers an object under an id the client chose.
-priv fn Server.add(mut s: Server, c: u64, id: u32, kind: Kind, version: u32) fails { ProtoError } {
+pub fn Server.add(mut s: Server, c: u64, id: u32, kind: Kind, version: u32) fails { ProtoError } {
     if id == 0 || id >= 0xff000000 || s.clients[c].objects.contains(id) {
         fail ProtoError { object: 1, code: 0, message: "invalid new id $id" }
     }
     s.clients[c].objects.insert(id, Object { kind: kind, version: version })
 }
 
-priv fn Server.forget(mut s: Server, c: u64, id: u32) {
+pub fn Server.forget(mut s: Server, c: u64, id: u32) {
     let _ = s.clients[c].objects.remove(id)
-    hypoland.proto.WlDisplay.send_delete_id(mut s.clients[c].out, 1, id)
+    // the client does not give out the others
+    if id < 0xff000000 { hypoland.proto.WlDisplay.send_delete_id(mut s.clients[c].out, 1, id) }
 }
 
 priv fn Server.surface_of(s: Server, c: u64, on: u32, id: u32) -> u64 fails { ProtoError } {
@@ -224,7 +234,7 @@ priv fn Server.on_display(mut s: Server, c: u64, q: hypoland.proto.WlDisplay, ms
         .GetRegistry { registry } => {
             s.add(c, registry, Kind.Registry, 1)?
             let name = 1u32
-            for g in globals() {
+            for g in s.globals() {
                 hypoland.proto.WlRegistry.send_global(mut s.clients[c].out, registry, name, interface_of(g.kind), g.version)
                 name += 1
             }
@@ -234,7 +244,7 @@ priv fn Server.on_display(mut s: Server, c: u64, q: hypoland.proto.WlDisplay, ms
 
 priv fn Server.on_registry(mut s: Server, c: u64, q: hypoland.proto.WlRegistry) fails { ProtoError } {
     let .Bind { name, interface, version, id_ } = q
-    let all = globals()
+    let all = s.globals()
     if name == 0 || name.to_u64() > all.len() {
         fail ProtoError { object: 1, code: 0, message: "no global $name" }
     }
@@ -244,6 +254,7 @@ priv fn Server.on_registry(mut s: Server, c: u64, q: hypoland.proto.WlRegistry) 
     }
     s.add(c, id_, g.kind, version)?
     match g.kind {
+        .Dmabuf => s.send_formats(c, id_, version)
         .Shm => {
             hypoland.proto.WlShm.send_format(mut s.clients[c].out, id_, hypoland.proto.WL_SHM_FORMAT_ARGB8888)
             hypoland.proto.WlShm.send_format(mut s.clients[c].out, id_, hypoland.proto.WL_SHM_FORMAT_XRGB8888)
@@ -383,18 +394,22 @@ priv fn Server.on_pool(mut s: Server, c: u64, id: u32, at: u64, q: hypoland.prot
                 client: c, pool: at, offset: offset.to_i64(), w: width.to_i64(), h: height.to_i64(), stride: stride.to_i64()
                 opaque: format == hypoland.proto.WL_SHM_FORMAT_XRGB8888
             }
-            let slot = s.buffers.len()
-            for i in 0..s.buffers.len() {
-                if !s.buffers[i].alive {
-                    slot = i
-                    break
-                }
-            }
-            s.add(c, id_, Kind.Buffer { at: slot }, 1)?
-            if slot == s.buffers.len() { s.buffers.push(b) } else { s.buffers[slot] = b }
+            let slot = s.new_buffer(b)
             s.pools[at].buffers += 1
+            s.add(c, id_, Kind.Buffer { at: slot }, 1)?
         }
     }
+}
+
+pub fn Server.new_buffer(mut s: Server, b: Buffer) -> u64 {
+    for i in 0..s.buffers.len() {
+        if !s.buffers[i].alive {
+            s.buffers[i] = b
+            return i
+        }
+    }
+    s.buffers.push(b)
+    s.buffers.len() - 1
 }
 
 priv fn Server.on_surface(mut s: Server, c: u64, id: u32, at: u64, q: hypoland.proto.WlSurface)
@@ -443,7 +458,7 @@ priv fn Server.on_surface(mut s: Server, c: u64, id: u32, at: u64, q: hypoland.p
     }
 }
 
-/// Copies the pixels of a buffer, so that the client gets it back at once.
+/// Copies the pixels of a buffer in shared memory, so that the client gets it back at once.
 priv fn Server.read_buffer(mut s: Server, c: u64, buffer: u32) -> Content
     needs { hypoland.Sys } fails { ProtoError } {
     if buffer == 0 { return Content { attached: true } }
@@ -451,6 +466,10 @@ priv fn Server.read_buffer(mut s: Server, c: u64, buffer: u32) -> Content
     let .Some(o) = s.object(c, buffer) else { return Content {} }
     let .Buffer { at } = o.kind else { return Content {} }
     let b = s.buffers[at]
+    if b.dma is .Some(d) {
+        s.dmabufs[d].uses += 1
+        return Content { attached: true, w: b.w, h: b.h, opaque: b.opaque, dma: b.dma }
+    }
     let px: Vec<u32> = Vec.filled((b.w * b.h).to_u64(), 0u32)
     let _ = hypoland.Sys.shm_read(s.pools[b.pool].fd, b.offset, b.stride, b.w, mut px) catch {
         _ => fail ProtoError { object: buffer, code: hypoland.proto.WL_SHM_ERROR_INVALID_FD, message: "cannot read the buffer" }
@@ -459,20 +478,24 @@ priv fn Server.read_buffer(mut s: Server, c: u64, buffer: u32) -> Content
     Content { attached: true, w: b.w, h: b.h, opaque: b.opaque, pixels: px }
 }
 
-/// Puts a newer commit on top of an older one.
-pub fn Content.absorb(mut old: Content, move new: Content) {
-    let Content { attached, w, h, opaque, pixels, scale, view, input, callbacks } = move new
+/// Puts a newer commit on top of an older one. Returns the GPU memory that is not shown for it.
+pub fn Content.absorb(mut old: Content, move new: Content) -> Option<u64> {
+    let gone: Option<u64> = .None
+    let Content { attached, w, h, opaque, pixels, dma, scale, view, input, callbacks } = move new
     if attached {
         old.attached = true
         old.w = w
         old.h = h
         old.opaque = opaque
         old.pixels = pixels
+        gone = old.dma
+        old.dma = dma
     }
     if scale != 0 { old.scale = scale }
     if view.is_some() { old.view = view }
     if input.is_some() { old.input = input }
     for id in callbacks { old.callbacks.push(id) }
+    gone
 }
 
 priv fn Server.commit(mut s: Server, c: u64, i: u64) needs { hypoland.Sys } fails { ProtoError } {
@@ -484,7 +507,7 @@ priv fn Server.commit(mut s: Server, c: u64, i: u64) needs { hypoland.Sys } fail
             fail ProtoError { object: xdg, code: hypoland.proto.XDG_SURFACE_ERROR_UNCONFIGURED_BUFFER, message: "a buffer before the first configure" }
         }
         let read = s.read_buffer(c, buffer)?
-        new.absorb(move read)
+        let _ = new.absorb(move read)
         let v = s.surfaces[i].next_view
         let scale = std.num.max(if new.scale != 0 { new.scale } else { s.surfaces[i].now.scale }, 1).to_f64()
         let fits = v.part.x + v.part.w <= new.w.to_f64() / scale + 1.0 && v.part.y + v.part.h <= new.h.to_f64() / scale + 1.0
@@ -492,7 +515,8 @@ priv fn Server.commit(mut s: Server, c: u64, i: u64) needs { hypoland.Sys } fail
             fail ProtoError { object: s.surfaces[i].viewport, code: hypoland.proto.WP_VIEWPORT_ERROR_OUT_OF_BUFFER, message: "the source is not inside the buffer" }
         }
     }
-    s.surfaces[i].cached.absorb(move new)
+    let gone = s.surfaces[i].cached.absorb(move new)
+    s.release_dma(gone)
     if s.is_synced(i) { return }
     s.apply(i)
     match s.surfaces[i].role {
@@ -553,7 +577,9 @@ priv fn Server.apply(mut s: Server, i: u64) {
     if new.attached || new.view.is_some() { s.dirty = true }
     let (w, h) = s.surfaces[i].now.size()
     let moved = new.input.is_some()
-    s.surfaces[i].now.absorb(move new)
+    if new.attached { s.surfaces[i].fresh = true }
+    let gone = s.surfaces[i].now.absorb(move new)
+    s.release_dma(gone)
     let (new_w, new_h) = s.surfaces[i].now.size()
     if moved || w != new_w || h != new_h { s.seat.stale = true }
     if s.surfaces[i].next_geometry != s.surfaces[i].geometry {
@@ -791,7 +817,7 @@ priv fn Server.commit_popup(mut s: Server, i: u64) {
         s.configure_popup(i)
     }
     let shown = s.popups.contains(i)
-    let empty = s.surfaces[i].now.pixels.is_empty()
+    let empty = s.surfaces[i].now.is_empty()
     if !empty && !shown { s.popups.push(i) }
     if empty && shown { s.unmap(i) }
 }
@@ -850,7 +876,7 @@ priv fn Server.on_toplevel(mut s: Server, c: u64, id: u32, i: u64, q: hypoland.p
 /// The first commit asks for a size, the first content opens the window, no content closes it.
 priv fn Server.commit_toplevel(mut s: Server, i: u64) {
     if s.surfaces[i].role_object == 0 { return }
-    let empty = s.surfaces[i].now.pixels.is_empty()
+    let empty = s.surfaces[i].now.is_empty()
     if !s.surfaces[i].configured {
         s.surfaces[i].configured = true
         let c = s.surfaces[i].client
@@ -904,21 +930,17 @@ priv fn Server.new_capture(mut s: Server, c: u64, id: u32, version: u32, area: h
 }
 
 priv fn Server.copy_frame(mut s: Server, c: u64, id: u32, at: u64, buffer: u32, damage: bool, ms: u32)
-    needs { hypoland.Sys } fails { ProtoError } {
+    needs { hypoland.Sys, Gl } fails { ProtoError } {
     let a = s.captures[at].area
     let w = a.x1 - a.x0
     let h = a.y1 - a.y0
     let .Some(o) = s.object(c, buffer) else { fail no_object(id, buffer) }
     let .Buffer { at: slot } = o.kind else { fail no_object(id, buffer) }
     let b = s.buffers[slot]
-    if b.w != w || b.h != h || !b.opaque {
+    if b.w != w || b.h != h || !b.opaque || b.dma.is_some() {
         fail ProtoError { object: id, code: hypoland.proto.ZWLR_SCREENCOPY_FRAME_V1_ERROR_INVALID_BUFFER, message: "the buffer does not match the frame" }
     }
-    if s.dirty { s.render() }
-    let px: Vec<u32> = Vec.with_capacity<u32>((w * h).to_u64())
-    for y in a.y0..a.y1 {
-        for x in a.x0..a.x1 { px.push(s.frame.px[(y * s.frame.w + x).to_u64()]) }
-    }
+    let px = s.picture(a)
     let sent = try hypoland.Sys.shm_write(s.pools[b.pool].fd, b.offset, b.stride, b.w, px)
     if sent is .Err(_) {
         hypoland.proto.ZwlrScreencopyFrameV1.send_failed(mut s.clients[c].out, id)

@@ -22,15 +22,20 @@ W, H = 1280, 720
 
 
 class Session:
-    def __init__(self, keep=None):
+    def __init__(self, keep=None, options=(), outside=None):
+        """Without a window, or in a window of the session `outside`."""
         self.dir = pathlib.Path(keep or tempfile.mkdtemp(prefix="hl-"))
         self.run = self.dir / "run"
         self.run.mkdir(mode=0o700, parents=True)
         self.env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE")}
         self.env["XDG_RUNTIME_DIR"] = str(self.run)
+        where = ["--headless", "--size", f"{W}x{H}"]
+        if outside:
+            self.env["WAYLAND_DISPLAY"] = str(outside.run / outside.env["WAYLAND_DISPLAY"])
+            where = []
         self.log = open(self.dir / "log", "w+")
         self.server = subprocess.Popen(
-            [ROOT / "build/hypoland", "--headless", "--size", f"{W}x{H}"], env=self.env, stdout=self.log, stderr=self.log
+            [ROOT / "build/hypoland", *where, *options], env=self.env, stdout=self.log, stderr=self.log
         )
         self.wait(lambda: list(self.run.glob("hypr/*/.socket.sock")), "the sockets")
         self.env["HYPRLAND_INSTANCE_SIGNATURE"] = next(self.run.glob("hypr/*")).name

@@ -18,9 +18,11 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 
+import gbm
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SEARCH = [pathlib.Path("/usr/share/wayland"), pathlib.Path("/usr/share/wayland-protocols"), ROOT / "build/protocols"]
-FILES = ["wayland", "xdg-shell", "xdg-output-unstable-v1", "xdg-decoration-unstable-v1", "viewporter", "wlr-screencopy-unstable-v1"]
+FILES = ["wayland", "xdg-shell", "xdg-output-unstable-v1", "xdg-decoration-unstable-v1", "viewporter", "wlr-screencopy-unstable-v1", "linux-dmabuf-v1"]
 NUMBERS = [0, 1, 2, 3, 4, 7, 16, 64, 100, 255, 256, 4096, 65536, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0xFFFFFF00]
 
 
@@ -39,6 +41,9 @@ def protocols():
     return found
 
 
+PICTURE = gbm.Buffer(64, 64, 0xFF00FF00)
+
+
 class Client:
     def __init__(self, path, rng, interfaces):
         self.rng, self.interfaces = rng, interfaces
@@ -49,6 +54,9 @@ class Client:
         self.next = 2
         self.memory = os.memfd_create("fuzz")
         os.ftruncate(self.memory, 65536)
+        self.picture = PICTURE
+        # the buffer params that have one
+        self.planes = set()
 
     def new(self, interface):
         self.objects[self.next] = interface
@@ -65,9 +73,12 @@ class Client:
     def bind_all(self):
         registry = self.new("wl_registry")
         self.send(1, 1, struct.pack("<I", registry))
+        done = self.new("wl_callback")
+        self.send(1, 0, struct.pack("<I", done))
         got = b""
-        while b"wp_viewporter" not in got:
+        while struct.pack("<II", done, 12 << 16) not in got:
             got += self.sock.recv(65536)
+        del self.objects[done]
         at = 0
         while at + 8 <= len(got):
             obj, word = struct.unpack_from("<II", got, at)
@@ -94,14 +105,21 @@ class Client:
         name, args = requests[op]
         # mostly sense, or the connection is over before anything interesting has happened
         wild = r.random() < 0.004
-        if not wild and (self.objects[obj] == "wl_registry" or name == "get_release"):
+        if not wild and (self.objects[obj] == "wl_registry" or name in ("get_release", "set_sampling_device")):
             return False
+        if not wild and name in ("create", "create_immed") and obj not in self.planes:
+            return False
+        if name == "add":
+            self.planes.add(obj)
         if name in ("destroy", "release") and r.random() < 0.7:
             return False
         have = set(self.objects.values())
         if not wild and any(kind == "object" and interface not in have and arg != "source" for kind, interface, arg in args):
             return False
         body, fds = b"", []
+        # real GPU memory only with a size that it has: what drivers do beyond is not ours to test
+        dmabuf = self.objects[obj] == "zwp_linux_buffer_params_v1"
+        real = dmabuf and self.picture.fd is not None and r.random() < 0.9
         for kind, interface, arg in args:
             if kind == "new_id" and interface:
                 body += struct.pack("<I", self.number() if wild else self.new(interface))
@@ -114,7 +132,15 @@ class Client:
             elif kind == "array":
                 body += struct.pack("<I", 4) + b"abcd"
             elif kind == "fd":
-                fds.append(self.memory)
+                fds.append(self.picture.fd if real else self.memory)
+            elif dmabuf and arg in ("width", "height"):
+                body += struct.pack("<I", r.choice([1, 16, 63, 64]) if r.random() < 0.95 else r.choice([0, 0x80000000]))
+            elif dmabuf and arg == "stride":
+                body += struct.pack("<I", self.picture.stride if real else 256)
+            elif dmabuf and arg == "format":
+                body += struct.pack("<I", r.choice([gbm.XRGB8888, gbm.ARGB8888]) if r.random() < 0.95 else self.number())
+            elif dmabuf and arg in ("plane_idx", "offset", "modifier_hi", "modifier_lo", "flags"):
+                body += struct.pack("<I", 0 if arg == "offset" or r.random() < 0.97 else r.randrange(5))
             elif arg == "format":
                 body += struct.pack("<I", self.number() if wild else r.randrange(2))
             elif arg == "stride":

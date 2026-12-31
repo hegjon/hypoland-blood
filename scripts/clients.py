@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Starts clients one at a time and tells which of them get a window with something in it.
+"""Starts clients one at a time and tells which of them get a window with something in it, and whether they
+send it in GPU memory.
 
-    scripts/clients.py [--shots DIR] "weston-simple-shm" "firefox --new-instance" ...
+    scripts/clients.py [--software] [--shots DIR] "weston-simple-shm" "firefox --new-instance" ...
 """
 import os
 import pathlib
@@ -16,16 +17,19 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
 def main():
-    args, shots = sys.argv[1:], None
+    args, shots, options = sys.argv[1:], None, []
+    if args[:1] == ["--software"]:
+        options, args = args[:1], args[1:]
     if args[:1] == ["--shots"]:
         shots, args = pathlib.Path(args[1]), args[2:]
         shots.mkdir(parents=True, exist_ok=True)
     run = pathlib.Path(tempfile.mkdtemp(prefix="hl-"))
     env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE")}
-    env.update(XDG_RUNTIME_DIR=str(run), WAYLAND_DISPLAY="wayland-1", GDK_BACKEND="wayland", QT_QPA_PLATFORM="wayland",
-               LIBGL_ALWAYS_SOFTWARE="1", GSK_RENDERER="cairo", QT_QUICK_BACKEND="software")
+    env.update(XDG_RUNTIME_DIR=str(run), WAYLAND_DISPLAY="wayland-1", GDK_BACKEND="wayland", QT_QPA_PLATFORM="wayland", WAYLAND_DEBUG="1")
+    if options:
+        env.update(LIBGL_ALWAYS_SOFTWARE="1", GSK_RENDERER="cairo", QT_QUICK_BACKEND="software")
     log = open(run / "log", "w")
-    server = subprocess.Popen([ROOT / "build/hypoland", "--headless", "--size", "1280x720"], env=env, stderr=log)
+    server = subprocess.Popen([ROOT / "build/hypoland", "--headless", "--size", "1280x720", *options], env=env, stderr=log)
     time.sleep(0.5)
     env["HYPRLAND_INSTANCE_SIGNATURE"] = next(run.glob("hypr/*")).name
     ctl = lambda *a: subprocess.run(["hyprctl", *a], env=env, capture_output=True, text=True, timeout=10).stdout
@@ -40,13 +44,15 @@ def main():
             window = next((l for l in ctl("clients").splitlines() if l.startswith("Window")), "")
         time.sleep(3 if window else 0)
         path = (shots or run) / f"{name}.ppm"
-        subprocess.run(["grim", "-t", "ppm", path], env=env, check=True, timeout=10)
+        subprocess.run(["grim", "-t", "ppm", path], env=env | {"WAYLAND_DEBUG": "0"}, check=True, timeout=10)
         px = path.read_bytes().split(b"\n", 3)[3]
         inside = {px[(y * 1280 + x) * 3:][:3] for y in range(40, 680, 4) for x in range(40, 1240, 4)}
         still = client.poll() is None
         out.seek(0)
-        said = [l for l in out.read().splitlines() if l.strip()][-1:]
-        print(f"{'ok  ' if window and still and len(inside) > 1 else 'FAIL'} {command}: {window or 'no window'}, {len(inside)} colours"
+        text = out.read()
+        said = [l for l in text.splitlines() if l.strip() and not l.startswith("[")][-1:]
+        gpu = "GPU memory" if ".create_immed(" in text or ".created(" in text else "shared memory"
+        print(f"{'ok  ' if window and still and len(inside) > 1 else 'FAIL'} {command}: {window or 'no window'}, {len(inside)} colours, {gpu}"
               + ("" if still else f", ended with {client.returncode}") + ("" if window and still else f": {said}"))
         try:
             os.killpg(client.pid, signal.SIGKILL)

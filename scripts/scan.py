@@ -26,12 +26,14 @@ PROTOCOLS = [
     "xdg-output-unstable-v1",
     "xdg-decoration-unstable-v1",
     "viewporter",
+    "linux-dmabuf-v1",
     "wlr-screencopy-unstable-v1",
 ]
 CLIENT = {
     "wayland": ["wl_display", "wl_registry", "wl_callback", "wl_compositor", "wl_shm", "wl_shm_pool", "wl_buffer",
                 "wl_surface", "wl_seat", "wl_pointer", "wl_keyboard"],
     "xdg-shell": ["xdg_wm_base", "xdg_surface", "xdg_toplevel"],
+    "linux-dmabuf-v1": ["zwp_linux_dmabuf_v1", "zwp_linux_buffer_params_v1", "zwp_linux_dmabuf_feedback_v1"],
     "cursor-shape-v1": ["wp_cursor_shape_manager_v1", "wp_cursor_shape_device_v1"],
 }
 KEYWORDS = set(

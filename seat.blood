@@ -458,7 +458,7 @@ pub fn Server.sync_keyboard(mut s: Server) {
     let to: Option<u64> = .None
     if s.window_index(s.current) is .Some(w) { to = .Some(s.windows[w].surface) }
     for i in s.seat.grab {
-        if !s.surfaces[i].now.pixels.is_empty() { to = .Some(i) }
+        if !s.surfaces[i].now.is_empty() { to = .Some(i) }
     }
     s.type_to(to)
 }

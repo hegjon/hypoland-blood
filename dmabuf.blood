@@ -1,0 +1,294 @@
+/// Buffers in GPU memory: `src/protocols/LinuxDMABUF.cpp` and `types/DMABuffer.cpp`.
+/// Unlike shared memory they are not copied, so a client gets one back once nothing shows it any more.
+namespace hypoland.server
+
+/// The memory behind a `wl_buffer`, as a texture. Its slot is free once `texture` is 0.
+@derive(Copy)
+pub struct Dma {
+    pub client: u64
+    /// The `wl_buffer`, 0 once the client has destroyed it.
+    pub id: u32
+    pub texture: u32
+    /// How many contents of surfaces have it.
+    pub uses: u64 = 0
+}
+
+/// The planes a client has named for a buffer.
+pub struct Params {
+    pub alive: bool = true
+    pub client: u64
+    pub used: bool = false
+    /// Of the four planes, -1 for none.
+    pub fds: Vec<i32> = Vec.filled(4, -1i32)
+    pub offsets: Vec<u32> = Vec.filled(4, 0u32)
+    pub strides: Vec<u32> = Vec.filled(4, 0u32)
+    pub modifier: u64 = 0
+}
+
+/// Ids from here on are given out by the server.
+const SERVER_IDS: u32 = 0xff000000
+/// `DRM_FORMAT_MOD_INVALID`: the driver knows the layout.
+pub const IMPLICIT: u64 = 0x00ffffffffffffff
+
+pub fn device_bytes(device: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push_u32_le((device & 0xffffffff).to_u32())
+    v.push_u32_le((device >> 32).to_u32())
+    v
+}
+
+/// The modifier of an entry in a table of formats.
+pub fn modifier_at(table: [u32], entry: u64) -> u64 {
+    table[entry * 4 + 2].to_u64() | (table[entry * 4 + 3].to_u64() << 32)
+}
+
+/// What versions before feedback get: `CLinuxDMABUFResource::sendMods`.
+pub fn Server.send_formats(mut s: Server, c: u64, id: u32, version: u32) {
+    if version >= 4 { return }
+    for i in 0..s.gpu.formats.len() / 4 {
+        let format = s.gpu.formats[i * 4]
+        let modifier = modifier_at(s.gpu.formats, i)
+        if version >= 3 {
+            hypoland.proto.ZwpLinuxDmabufV1.send_modifier(
+                mut s.clients[c].out, id, format, (modifier >> 32).to_u32(), (modifier & 0xffffffff).to_u32()
+            )
+        } else if modifier == 0 || modifier == IMPLICIT {
+            hypoland.proto.ZwpLinuxDmabufV1.send_format(mut s.clients[c].out, id, format)
+        }
+    }
+}
+
+pub fn Server.on_dmabuf(mut s: Server, c: u64, id: u32, version: u32, q: hypoland.proto.ZwpLinuxDmabufV1)
+    needs { hypoland.Sys } fails { ProtoError } {
+    match q {
+        .Destroy => s.forget(c, id)
+        .CreateParams { params_id } => {
+            let at = s.params.len()
+            for i in 0..s.params.len() {
+                if !s.params[i].alive {
+                    at = i
+                    break
+                }
+            }
+            s.add(c, params_id, Kind.Params { at: at }, version)?
+            let p = Params { client: c }
+            if at == s.params.len() { s.params.push(p) } else { s.params[at] = p }
+        }
+        // there is nothing that suits one surface better than another
+        .GetDefaultFeedback { id_ } | .GetSurfaceFeedback { id_, .. } => {
+            s.add(c, id_, Kind.Feedback, version)?
+            s.send_feedback(c, id_)?
+        }
+    }
+}
+
+priv fn Server.send_feedback(mut s: Server, c: u64, id: u32) needs { hypoland.Sys } fails { ProtoError } {
+    let words = s.gpu.formats.len().to_i64()
+    let fd = try {
+        let fd = hypoland.Sys.memory(words * 4)?
+        let _ = hypoland.Sys.shm_write(fd, 0, words * 4, words, s.gpu.formats)?
+        fd
+    } catch { _ => fail ProtoError { object: 1, code: 2, message: "no memory" } }
+    let device = device_bytes(s.gpu.device)
+    let indices: Vec<u8> = []
+    for i in 0..s.gpu.formats.len() / 4 { indices.push_u16_le(i.to_u16()) }
+    hypoland.proto.ZwpLinuxDmabufFeedbackV1.send_format_table(mut s.clients[c].out, id, fd, (words * 4).to_u32())
+    hypoland.proto.ZwpLinuxDmabufFeedbackV1.send_main_device(mut s.clients[c].out, id, device)
+    hypoland.proto.ZwpLinuxDmabufFeedbackV1.send_tranche_target_device(mut s.clients[c].out, id, device)
+    hypoland.proto.ZwpLinuxDmabufFeedbackV1.send_tranche_flags(mut s.clients[c].out, id, 0)
+    hypoland.proto.ZwpLinuxDmabufFeedbackV1.send_tranche_formats(mut s.clients[c].out, id, indices)
+    hypoland.proto.ZwpLinuxDmabufFeedbackV1.send_tranche_done(mut s.clients[c].out, id)
+    hypoland.proto.ZwpLinuxDmabufFeedbackV1.send_done(mut s.clients[c].out, id)
+}
+
+pub fn Server.on_params(mut s: Server, c: u64, id: u32, version: u32, at: u64, q: hypoland.proto.ZwpLinuxBufferParamsV1)
+    needs { hypoland.Sys, Gl } fails { ProtoError } {
+    match q {
+        .Destroy => {
+            s.drop_params(at)
+            s.forget(c, id)
+        }
+        .Add { fd, plane_idx, offset, stride, modifier_hi, modifier_lo } => {
+            let plane = plane_idx.to_u64()
+            let modifier = (modifier_hi.to_u64() << 32) | modifier_lo.to_u64()
+            let wrong: Option<(u32, str)> = .None
+            if s.params[at].used {
+                wrong = .Some((hypoland.proto.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_ALREADY_USED, "Already used"))
+            } else if plane > 3 {
+                wrong = .Some((hypoland.proto.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_PLANE_IDX, "plane > 3"))
+            } else if s.params[at].fds[plane] >= 0 {
+                wrong = .Some((hypoland.proto.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_PLANE_IDX, "plane used"))
+            } else if version >= 5 && s.params[at].planes() > 0 && s.params[at].modifier != modifier {
+                wrong = .Some((hypoland.proto.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_FORMAT, "planes have different modifiers"))
+            }
+            if wrong is .Some((code, message)) {
+                hypoland.Sys.close(fd)
+                fail ProtoError { object: id, code: code, message: message }
+            }
+            s.params[at].fds[plane] = fd
+            s.params[at].offsets[plane] = offset
+            s.params[at].strides[plane] = stride
+            s.params[at].modifier = modifier
+        }
+        .Create { width, height, format, flags } => s.create_dma(c, id, version, at, 0, width, height, format, flags)?
+        .CreateImmed { buffer_id, width, height, format, flags } => {
+            s.create_dma(c, id, version, at, buffer_id, width, height, format, flags)?
+        }
+        // above the advertised version
+        .SetSamplingDevice { .. } => fail ProtoError { object: id, code: 1, message: "no such request" }
+    }
+}
+
+pub fn Params.planes(p: Params) -> u64 {
+    let n = 0u64
+    for fd in p.fds {
+        if fd >= 0 { n += 1 }
+    }
+    n
+}
+
+/// Makes a buffer of the planes, with an id of ours if `buffer` is 0.
+priv fn Server.create_dma(
+    mut s: Server, c: u64, id: u32, version: u32, at: u64, buffer: u32, w: i32, h: i32, format: u32, flags: u32
+) needs { hypoland.Sys, Gl } fails { ProtoError } {
+    if s.params[at].used {
+        fail ProtoError { object: id, code: hypoland.proto.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_ALREADY_USED, message: "Already used" }
+    }
+    if flags > 0 {
+        hypoland.proto.ZwpLinuxBufferParamsV1.send_failed(mut s.clients[c].out, id)
+        return
+    }
+    // as there, a format that can be linear passes with any modifier, and importing it decides
+    let modifier = s.params[at].modifier
+    if buffer == 0 && version >= 4 && !s.can_show(format, modifier) && !s.can_show(format, 0) {
+        fail ProtoError {
+            object: id, code: hypoland.proto.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_FORMAT, message: "format + modifier pair is not supported"
+        }
+    }
+    s.params[at].used = true
+    let n = s.params[at].planes()
+    if s.params[at].wrong(n, w, h) is .Some((code, message)) { fail ProtoError { object: id, code: code, message: message } }
+    let texture = s.import(at, n, w, h, format, modifier)
+    if texture == 0 && modifier != IMPLICIT { texture = s.import(at, n, w, h, format, IMPLICIT) }
+    s.close_planes(at)
+    if texture == 0 {
+        hypoland.proto.ZwpLinuxBufferParamsV1.send_failed(mut s.clients[c].out, id)
+        return
+    }
+    let new = buffer
+    if new == 0 {
+        new = SERVER_IDS + s.clients[c].given
+        s.clients[c].given += 1
+    }
+    let dma = Dma { client: c, id: new, texture: texture }
+    let place = s.dmabufs.len()
+    for i in 0..s.dmabufs.len() {
+        if s.dmabufs[i].texture == 0 {
+            place = i
+            break
+        }
+    }
+    if place == s.dmabufs.len() { s.dmabufs.push(dma) } else { s.dmabufs[place] = dma }
+    let slot = s.new_buffer(Buffer {
+        client: c, pool: 0, offset: 0, w: w.to_i64(), h: h.to_i64(), stride: 0, opaque: false, dma: .Some(place)
+    })
+    if buffer == 0 {
+        s.clients[c].objects.insert(new, Object { kind: Kind.Buffer { at: slot }, version: 1 })
+        hypoland.proto.ZwpLinuxBufferParamsV1.send_created(mut s.clients[c].out, id, new)
+    } else {
+        s.add(c, new, Kind.Buffer { at: slot }, 1)?
+    }
+}
+
+/// What is the matter with `n` planes for a picture of this size: `CLinuxDMABUFParamsResource::verify`.
+priv fn Params.wrong(p: Params, n: u64, w: i32, h: i32) -> Option<(u32, str)> {
+    if n == 0 { return .Some((hypoland.proto.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INCOMPLETE, "No planes added")) }
+    if p.fds[0] < 0 { return .Some((hypoland.proto.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INCOMPLETE, "No plane 0")) }
+    for i in 0..n {
+        if p.fds[i] < 0 { return .Some((hypoland.proto.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_FORMAT, "Gap in planes")) }
+    }
+    if w < 1 || h < 1 { return .Some((hypoland.proto.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_DIMENSIONS, "x/y < 1")) }
+    for i in 0..n {
+        let (offset, stride) = (p.offsets[i].to_u64(), p.strides[i].to_u64())
+        let size = offset + stride * h.to_u64()
+        if size > 0xffffffff {
+            return .Some((
+                hypoland.proto.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_OUT_OF_BOUNDS,
+                "size overflow on plane $i: offset $offset + stride $stride * height $h = $size, overflows UINT32_MAX"
+            ))
+        }
+    }
+    .None
+}
+
+test "planes have to fit the picture" {
+    let p = Params { client: 0 }
+    assert p.wrong(p.planes(), 1, 1) is .Some((3, _))
+    p.fds[1] = 9
+    assert p.wrong(p.planes(), 1, 1) is .Some((3, _))
+    p.fds[0] = 9
+    p.fds[1] = -1
+    p.fds[2] = 9
+    assert p.wrong(p.planes(), 1, 1) is .Some((4, _))
+    p.fds[2] = -1
+    p.strides[0] = 0x10000
+    assert p.wrong(p.planes(), 0, 1) is .Some((5, _))
+    assert p.wrong(p.planes(), 1, 0xffff) is .None
+    assert p.wrong(p.planes(), 1, 0x10000) is .Some((6, _))
+}
+
+test "a table of formats has both halves of a modifier" {
+    let table: Vec<u32> = [1, 0, 2, 3, 4, 0, 0xffffffff, 0x00ffffff]
+    assert modifier_at(table, 0) == 0x300000002
+    assert modifier_at(table, 1) == IMPLICIT
+    assert device_bytes(0x0102) == [2u8, 1, 0, 0, 0, 0, 0, 0].to_vec()
+}
+
+/// Whether the GPU can draw from such a buffer.
+pub fn Server.can_show(s: Server, format: u32, modifier: u64) -> bool {
+    for i in 0..s.gpu.formats.len() / 4 {
+        if s.gpu.formats[i * 4] == format && modifier_at(s.gpu.formats, i) == modifier { return true }
+    }
+    false
+}
+
+/// 0 if the GPU does not take it.
+priv fn Server.import(s: Server, at: u64, planes: u64, w: i32, h: i32, format: u32, modifier: u64) -> u32 needs { Gl } {
+    let id = Gl.texture_of(w, h, format, modifier, s.params[at].fds[0..planes], s.params[at].offsets, s.params[at].strides) catch { _ => return 0 }
+    id.to_u32()
+}
+
+priv fn Server.close_planes(mut s: Server, at: u64) needs { hypoland.Sys } {
+    for i in 0..4u64 {
+        if s.params[at].fds[i] >= 0 { hypoland.Sys.close(s.params[at].fds[i]) }
+        s.params[at].fds[i] = -1
+    }
+}
+
+pub fn Server.drop_params(mut s: Server, at: u64) needs { hypoland.Sys } {
+    s.close_planes(at)
+    s.params[at].alive = false
+}
+
+/// A surface shows something else now.
+pub fn Server.release_dma(mut s: Server, from: Option<u64>) {
+    let .Some(at) = from else { return }
+    s.dmabufs[at].uses -= 1
+    if s.dmabufs[at].uses > 0 { return }
+    if s.dmabufs[at].id != 0 {
+        hypoland.proto.WlBuffer.send_release(mut s.clients[s.dmabufs[at].client].out, s.dmabufs[at].id)
+    } else {
+        s.free_dma(at)
+    }
+}
+
+/// The client has destroyed the buffer. What shows it goes on doing so.
+pub fn Server.orphan_dma(mut s: Server, at: u64) {
+    s.dmabufs[at].id = 0
+    if s.dmabufs[at].uses == 0 { s.free_dma(at) }
+}
+
+pub fn Server.free_dma(mut s: Server, at: u64) {
+    if s.dmabufs[at].texture != 0 { s.gpu.dead.push(s.dmabufs[at].texture) }
+    s.dmabufs[at].texture = 0
+}

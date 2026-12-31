@@ -1,5 +1,5 @@
 /// The output as a window of another compositor, with that one's pointer and keyboard as ours.
-/// Follows aquamarine's `src/backend/Wayland.cpp`, with shared memory in the place of dmabufs.
+/// Follows aquamarine's `src/backend/Wayland.cpp`, but does with shared memory if there are no dmabufs.
 /// The connection has a slot among the clients, with us at the other end of it.
 namespace hypoland.server
 
@@ -8,6 +8,7 @@ priv enum Remote {
     Display, Registry, Globals, Seat, Pointer, Keyboard, WmBase, XdgSurface, Toplevel, Frame
     Buffer { at: u64 }
     CursorBuffer
+    Feedback
     /// Has no events that matter here.
     Other
 }
@@ -16,7 +17,9 @@ priv enum Remote {
 @derive(Copy)
 priv struct Swap {
     id: u32
+    /// Of shared memory, or -1 for a texture.
     fd: i32
+    texture: u32 = 0
     w: i64
     h: i64
     busy: bool
@@ -27,6 +30,8 @@ pub struct Host {
     pub slot: u64 = 0
     /// Why it ended, if that was not wanted.
     pub error: str = ""
+    /// Not to use a GPU.
+    pub software: bool = false
     objects: Map<u32, Remote> = Map.new<u32, Remote>()
     free: Vec<u32> = Vec.new<u32>()
     next_id: u32 = 3
@@ -35,6 +40,13 @@ pub struct Host {
     seat: u32 = 0
     wm_base: u32 = 0
     shapes: u32 = 0
+    dmabuf: u32 = 0
+    /// What it says about its GPU and what that takes: the table of formats, and the entries that count.
+    device: u64 = 0
+    table: Vec<u32> = Vec.new<u32>()
+    entries: Vec<u8> = Vec.new<u8>()
+    /// For the format of our frames. Without any, frames go through shared memory.
+    modifiers: Vec<u64> = Vec.new<u64>()
     surface: u32 = 0
     xdg_surface: u32 = 0
     toplevel: u32 = 0
@@ -57,6 +69,8 @@ pub struct Host {
 }
 
 const REGISTRY: u32 = 2
+/// The name that the format has for GPUs.
+const XRGB8888: u32 = 0x34325258
 
 /// Starts talking to the compositor at the other end of `fd`. `w` and `h` are for when it leaves
 /// the size to us.
@@ -98,7 +112,7 @@ pub fn Server.lose_host(mut s: Server, why: str) {
 
 /// Handles every whole message in `data` and returns how many bytes that was.
 pub fn Server.receive_host(mut s: Server, mut p: hypoland.script.Script, data: [u8], mut fds: hypoland.wire.Fds, ms: u32) -> u64
-    needs { hypoland.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ProtoError } {
+    needs { hypoland.Sys, Gl, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ProtoError } {
     let at = 0u64
     while at < data.len() {
         try {
@@ -116,7 +130,7 @@ pub fn Server.receive_host(mut s: Server, mut p: hypoland.script.Script, data: [
 /// Handles one event of the other compositor.
 priv fn Server.on_host(
     mut s: Server, mut p: hypoland.script.Script, h: hypoland.wire.Header, body: [u8], mut fds: hypoland.wire.Fds, ms: u32
-) needs { hypoland.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ProtoError, hypoland.wire.WireError } {
+) needs { hypoland.Sys, Gl, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ProtoError, hypoland.wire.WireError } {
     let c = s.host.slot
     let op = h.opcode
     let id = h.object
@@ -134,7 +148,34 @@ priv fn Server.on_host(
         .Registry => if hypoland.client.WlRegistry.decode(op, mut r, mut fds)? is .Global { name, interface, version } {
             s.host_global(name, interface, version)
         }
-        .Globals => s.open_window()?
+        .Globals => if s.host.dmabuf != 0 {
+            let feedback = s.host_object(Remote.Feedback)
+            hypoland.client.ZwpLinuxDmabufV1.send_get_default_feedback(mut s.clients[c].out, s.host.dmabuf, feedback)
+        } else {
+            if !s.host.software { s.open_gpu(0) }
+            s.open_window()?
+        }
+        .Feedback => match hypoland.client.ZwpLinuxDmabufFeedbackV1.decode(op, mut r, mut fds)? {
+            .FormatTable { fd, size } => {
+                defer hypoland.Sys.close(fd)
+                let words = (size / 4).to_i64()
+                s.host.table = Vec.filled(words.to_u64(), 0u32)
+                let _ = hypoland.Sys.shm_read(fd, 0, words * 4, words, mut s.host.table) catch { _ => fail broken("cannot read its table of formats") }
+            }
+            .MainDevice { device } => {
+                let d = std.bytes.Reader.new(device)
+                let low = hypoland.wire.get_u32(mut d)?
+                s.host.device = low.to_u64() | (hypoland.wire.get_u32(mut d)?.to_u64() << 32)
+            }
+            .TrancheFormats { indices } => s.host.entries.push_bytes(indices)
+            // it can say so again, but then the window is there
+            .Done => if s.host.surface == 0 {
+                s.open_gpu(s.host.device)
+                s.choose_modifiers()
+                s.open_window()?
+            }
+            _ => {}
+        }
         .Frame => s.host.in_flight = false
         .WmBase => {
             let .Ping { serial } = hypoland.client.XdgWmBase.decode(op, mut r, mut fds)?
@@ -174,10 +215,13 @@ priv fn Server.host_global(mut s: Server, name: u32, interface: str, version: u3
         "wl_seat" => (Remote.Seat, 9u32)
         "xdg_wm_base" => (Remote.WmBase, 6u32)
         "wp_cursor_shape_manager_v1" => (Remote.Other, 1u32)
+        "zwp_linux_dmabuf_v1" => (Remote.Other, 4u32)
         _ => return
     }
     // the first seat is the one that is used
     if interface == "wl_seat" && s.host.seat != 0 { return }
+    // before feedback it does not say which GPU it has
+    if interface == "zwp_linux_dmabuf_v1" && (version < 4 || s.host.software) { return }
     let id = s.host_object(kind)
     hypoland.client.WlRegistry.send_bind(mut s.clients[c].out, REGISTRY, name, interface, std.num.min(version, up_to), id)
     match interface {
@@ -185,7 +229,24 @@ priv fn Server.host_global(mut s: Server, name: u32, interface: str, version: u3
         "wl_shm" => s.host.shm = id
         "wl_seat" => s.host.seat = if version >= 5 { id } else { 0 }
         "xdg_wm_base" => s.host.wm_base = id
+        "zwp_linux_dmabuf_v1" => s.host.dmabuf = id
         _ => s.host.shapes = id
+    }
+}
+
+/// Everything that clients are told is known.
+pub fn Server.is_ready(s: Server) -> bool { !s.host.on || s.host.surface != 0 }
+
+/// Those that both it and our GPU take for the format of the frames.
+priv fn Server.choose_modifiers(mut s: Server) {
+    if !s.gpu.on { return }
+    let r = std.bytes.Reader.new(s.host.entries)
+    let n = s.host.table.len() / 4
+    while r.u16_le() is .Some(entry) {
+        let i = entry.to_u64()
+        if i >= n || s.host.table[i * 4] != XRGB8888 { continue }
+        let m = modifier_at(s.host.table, i)
+        if s.can_show(XRGB8888, m) && !s.host.modifiers.contains(m) { s.host.modifiers.push(m) }
     }
 }
 
@@ -313,16 +374,21 @@ priv fn Server.on_host_keyboard(mut s: Server, mut p: hypoland.script.Script, e:
 }
 
 /// Shows the next frame, if the other compositor is ready for it and there is a reason to.
-pub fn Server.present(mut s: Server, ms: u32) needs { hypoland.Sys } fails { std.os.Errno } {
+pub fn Server.present(mut s: Server, ms: u32) needs { hypoland.Sys, Gl } fails { std.os.Errno } {
     if !s.host.configured || s.host.in_flight { return }
     if !s.dirty && !s.unseen && !s.wants_frame() { return }
     let c = s.host.slot
     let surface = s.host.surface
     if s.dirty || s.unseen {
         let .Some(at) = s.free_swap()? else { return }
-        if s.dirty { s.render() }
+        if s.host.swaps[at].texture != 0 {
+            s.paint_out(s.host.swaps[at].texture)
+        } else {
+            let px = s.picture(s.frame.clip())
+            let _ = hypoland.Sys.shm_write(s.host.swaps[at].fd, 0, s.frame.w * 4, s.frame.w, px)?
+        }
+        s.dirty = false
         s.unseen = false
-        let _ = hypoland.Sys.shm_write(s.host.swaps[at].fd, 0, s.frame.w * 4, s.frame.w, s.frame.px)?
         s.host.swaps[at].busy = true
         hypoland.client.WlSurface.send_attach(mut s.clients[c].out, surface, s.host.swaps[at].id, 0, 0)
         hypoland.client.WlSurface.send_damage_buffer(mut s.clients[c].out, surface, 0, 0, 0x7fffffff, 0x7fffffff)
@@ -335,9 +401,8 @@ pub fn Server.present(mut s: Server, ms: u32) needs { hypoland.Sys } fails { std
 }
 
 /// A buffer of the size of the output that the other compositor does not use. There are two.
-priv fn Server.free_swap(mut s: Server) -> Option<u64> needs { hypoland.Sys } fails { std.os.Errno } {
+priv fn Server.free_swap(mut s: Server) -> Option<u64> needs { hypoland.Sys, Gl } fails { std.os.Errno } {
     let (w, h) = (s.frame.w, s.frame.h)
-    let c = s.host.slot
     let at = s.host.swaps.len()
     for i in 0..s.host.swaps.len() {
         if s.host.swaps[i].busy { continue }
@@ -346,14 +411,48 @@ priv fn Server.free_swap(mut s: Server) -> Option<u64> needs { hypoland.Sys } fa
     }
     if at == 2 { return .None }
     if at < s.host.swaps.len() {
-        hypoland.Sys.close(s.host.swaps[at].fd)
+        if s.host.swaps[at].texture != 0 { s.gpu.dead.push(s.host.swaps[at].texture) } else { hypoland.Sys.close(s.host.swaps[at].fd) }
         s.drop_buffer(s.host.swaps[at].id)
+    }
+    if s.gpu_swap(at, w, h) is .Some(swap) {
+        if at == s.host.swaps.len() { s.host.swaps.push(swap) } else { s.host.swaps[at] = swap }
+        return .Some(at)
     }
     let fd = hypoland.Sys.memory(w * h * 4)?
     let id = s.host_buffer(Remote.Buffer { at: at }, hypoland.Sys.dup(fd)?, w, h, hypoland.proto.WL_SHM_FORMAT_XRGB8888)
     let swap = Swap { id: id, fd: fd, w: w, h: h, busy: false }
     if at == s.host.swaps.len() { s.host.swaps.push(swap) } else { s.host.swaps[at] = swap }
     .Some(at)
+}
+
+/// One in GPU memory, if the other compositor takes that.
+priv fn Server.gpu_swap(mut s: Server, at: u64, w: i64, h: i64) -> Option<Swap> needs { hypoland.Sys, Gl } {
+    if s.host.modifiers.is_empty() { return .None }
+    let c = s.host.slot
+    let modifier = 0u64
+    let fds: Vec<i32> = Vec.filled(4, -1i32)
+    let offsets: Vec<u32> = Vec.filled(4, 0u32)
+    let strides: Vec<u32> = Vec.filled(4, 0u32)
+    let (iw, ih) = (w.to_i32(), h.to_i32())
+    let got = Gl.allocate(iw, ih, XRGB8888, s.host.modifiers, mut modifier, mut fds, mut offsets, mut strides) catch { _ => return .None }
+    let n = got.to_u64()
+    let texture = Gl.texture_of(iw, ih, XRGB8888, modifier, fds[0..n], offsets, strides) catch {
+        _ => {
+            for i in 0..n { hypoland.Sys.close(fds[i]) }
+            return .None
+        }
+    }
+    let params = s.host_object(Remote.Other)
+    let id = s.host_object(Remote.Buffer { at: at })
+    hypoland.client.ZwpLinuxDmabufV1.send_create_params(mut s.clients[c].out, s.host.dmabuf, params)
+    for i in 0..n {
+        hypoland.client.ZwpLinuxBufferParamsV1.send_add(
+            mut s.clients[c].out, params, fds[i], i.to_u32(), offsets[i], strides[i], (modifier >> 32).to_u32(), (modifier & 0xffffffff).to_u32()
+        )
+    }
+    hypoland.client.ZwpLinuxBufferParamsV1.send_create_immed(mut s.clients[c].out, params, id, iw, ih, XRGB8888, 0)
+    hypoland.client.ZwpLinuxBufferParamsV1.send_destroy(mut s.clients[c].out, params)
+    .Some(Swap { id: id, fd: -1, texture: texture.to_u32(), w: w, h: h, busy: false })
 }
 
 /// It may be released once more before the other compositor knows, which is then for nobody.
@@ -388,7 +487,7 @@ pub fn Server.redraw_cursor(mut s: Server, i: u64) {
 }
 
 /// Makes the other compositor's cursor look as ours should: `CWaylandOutput::setCursor`.
-pub fn Server.update_cursor(mut s: Server) needs { hypoland.Sys } fails { std.os.Errno } {
+pub fn Server.update_cursor(mut s: Server) needs { hypoland.Sys, Gl } fails { std.os.Errno } {
     if s.host.enter == 0 || s.host.pointer == 0 { return }
     let cursor = s.shown_cursor()
     if s.host.shown == .Some(cursor) { return }
@@ -409,7 +508,7 @@ pub fn Server.update_cursor(mut s: Server) needs { hypoland.Sys } fails { std.os
             let buffer = 0u32
             if w > 0 && h > 0 {
                 let fd = hypoland.Sys.memory(w * h * 4)?
-                let _ = hypoland.Sys.shm_write(fd, 0, w * 4, w, s.surfaces[at].now.pixels)?
+                let _ = hypoland.Sys.shm_write(fd, 0, w * 4, w, s.pixels_of(at))?
                 buffer = s.host_buffer(Remote.CursorBuffer, fd, w, h, hypoland.proto.WL_SHM_FORMAT_ARGB8888)
             }
             let scale = std.num.max(s.surfaces[at].now.scale, 1).to_i32()

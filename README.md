@@ -15,6 +15,9 @@ with `--size 1920x1080` for the size of the output. It prints the `WAYLAND_DISPL
 
     WAYLAND_DISPLAY=wayland-2 HYPRLAND_INSTANCE_SIGNATURE=blood_... grim shot.png
 
+It draws with GLES2, on the GPU of the compositor outside or else the first that works, and says which at
+the start. Without one, or with `--software`, it draws on the CPU, and clients can only use shared memory.
+
 `BLOOD_CPU=generic` builds for CPUs older than the build machine's.
 
 ## What is ported
@@ -24,12 +27,14 @@ with `--size 1920x1080` for the size of the output. It prints the `WAYLAND_DISPL
 | `dwindle.blood` | `src/layout/algorithm/tiled/dwindle` |
 | `server.blood` | windows, workspaces and focus from `src/desktop`, `src/state`, `src/config/shared/actions` |
 | `seat.blood` | `src/managers/SeatManager.cpp`, `src/managers/input/InputManager.cpp`, `src/protocols/core/Seat.cpp` |
-| `host.blood` | `subprojects/aquamarine/src/backend/Wayland.cpp`, with shared memory for dmabufs |
+| `host.blood` | `subprojects/aquamarine/src/backend/Wayland.cpp`; frames go out as dmabufs, or in shared memory if there is no GPU |
 | `keys.blood` | `src/keybinds`, with the parts of `tests/keybinds` that apply |
 | `requests.blood` | `src/protocols`: core, xdg-shell, xdg-output, xdg-decoration, viewporter, wlr-screencopy |
 | `ipc.blood` | `src/ipc/s1`: `clients`, `activewindow`, `workspaces`, `activeworkspace`, `monitors`, `cursorpos`, `binds`, `submap`, `version`, `--batch`, each also with `-j` |
 | `script.blood`, `prelude.blood`, `config.blood` | `src/config/lua`: the config file, `eval`, `repl`, `dispatch`, `reload` and `configerrors` |
-| `render.blood` | `src/render`, in software |
+| `gpu.blood`, `c/gpu.c` | `src/render/OpenGL.cpp`: surfaces, borders and the background; `subprojects/aquamarine/src/allocator/GBM.cpp` |
+| `render.blood` | what there is to draw, and drawing it on the CPU |
+| `dmabuf.blood` | `src/protocols/LinuxDMABUF.cpp`, `src/protocols/types/DMABuffer.cpp` |
 | `wire.blood`, `proto/` | libwayland and hyprwayland-scanner |
 | `c/` | what Blood's std lacks: descriptors over sockets, client memory, signals; and libxkbcommon for the names of keys |
 
@@ -54,8 +59,8 @@ they make a difference to. The compositor outside comes first: keys that it bind
 
 ## What is not
 
-Output on a screen (DRM/KMS), GPU rendering and client GPU buffers (dmabuf), so EGL and Vulkan
-clients fall back or fail; libinput, so input only comes from the compositor outside; touch,
+Output on a screen (DRM/KMS); explicit sync, YUV buffers, screenshots into GPU memory and drawing only
+what has changed; libinput, so input only comes from the compositor outside; touch,
 the clipboard, dragging, pointer locks and cursor themes; focus going to what ends up under the pointer
 when the layout changes;
 floating, fullscreen, pinned, grouped and special-workspace windows; the master, scrolling and
@@ -71,11 +76,14 @@ lock; the event socket (`.socket2.sock`); plugins.
 - `scripts/nested.py`: the window, keyboard and mouse, in a compositor that is part of the test and
   strict about the protocol. foot runs inside and writes down what it gets.
 - `scripts/binds.py`: key binds in that same compositor: which run, and which keys foot still gets.
+- `scripts/gpu.py`: that the GPU draws what the CPU does, clients that use EGL and Vulkan, wrong dmabufs, and
+  frames going out both ways, in a window of another one of these.
 - `scripts/lua.py`: configs with modules, errors and commands, and Lua from hyprctl.
 - `scripts/fuzz.py`: many clients sending well-formed messages with random contents. The server must
   not end, hang or leak.
 - `scripts/clients.py "firefox" "mpv ..."`: which clients get a window with something in it, with
-  screenshots. These did on 2026-12-31: foot, Alacritty, kitty, imv, mpv (`--vo=wlshm`), Chromium,
+  screenshots, and whether they send it in GPU memory. Alacritty, mpv with OpenGL and Vulkan, vkcube and
+  Chromium do. With `--software`, these got a window on 2026-12-31: foot, Alacritty, kitty, imv, mpv (`--vo=wlshm`), Chromium,
   Firefox, Ladybird, Folio, Flea, a GTK 4 window and twelve of weston's demos.
 - `scripts/compare.py`: runs a C++ Hypoland nested beside the port, sends both the same random
   dispatches, and compares every window's position and size, the focus, the workspace and the
