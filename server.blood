@@ -292,7 +292,13 @@ pub struct Server {
     pub reload: bool = false
     /// The window we are in, if any. Without one the output is only seen in screenshots.
     pub host: Host
+    /// The screen we are on, if any.
+    pub drm: Drm = Drm {}
     pub output: str = "HEADLESS-1"
+    /// Its size in millimetres, and how often it shows a frame in thousandths of a hertz.
+    pub physical_w: i32 = 0
+    pub physical_h: i32 = 0
+    pub refresh: i32 = 60000
     pub gpu: Gpu = Gpu {}
     /// The size of the output. Without a GPU, also what is on it.
     pub frame: hypoland.render.Image

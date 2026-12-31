@@ -5,9 +5,9 @@ Package {
     ffi: Ffi {
         symbols: ["hl_*", "gl*"]
         common: Link {
-            c_sources: ["c/sock.c", "c/sys.c", "c/gpu.c"]
+            c_sources: ["c/sock.c", "c/sys.c", "c/gpu.c", "c/drm.c"]
             include_dirs: ["c/include"]
-            libs: ["xkbcommon", "gbm", "EGL", "GLESv2", "drm"]
+            libs: ["xkbcommon", "gbm", "EGL", "GLESv2", "drm", "seat", "udev"]
         }
     }
     toolchain: "0.0.28"

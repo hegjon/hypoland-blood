@@ -11,7 +11,7 @@ pub extern service Gl {
     fn texture_of(w: i32, h: i32, format: u32, modifier: u64, fds: [i32], @ptr offsets: [u32], @ptr strides: [u32]) -> i32
         fails { std.os.Errno } = "hl_gpu_import"
     fn allocate(
-        w: i32, h: i32, format: u32, modifiers: [u64], mut modifier: u64, mut fds: [i32], @ptr mut offsets: [u32], @ptr mut strides: [u32]
+        w: i32, h: i32, format: u32, scanout: i32, modifiers: [u64], mut modifier: u64, mut fds: [i32], @ptr mut offsets: [u32], @ptr mut strides: [u32]
     ) -> i32 fails { std.os.Errno } = "hl_gpu_allocate"
     fn program(vertex: std.ffi.CStr, fragment: std.ffi.CStr) -> i32 fails { std.os.Errno } = "hl_gpu_program"
 

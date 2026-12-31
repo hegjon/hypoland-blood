@@ -246,21 +246,22 @@ int32_t hl_gpu_import(int32_t w, int32_t h, uint32_t format, uint64_t modifier, 
     return (int32_t)texture;
 }
 
-/* New memory to draw into, with one of these modifiers. DRM_FORMAT_MOD_INVALID among them allows a
+/* New memory to draw into, and to show on a screen if `scanout`, with one of these modifiers. DRM_FORMAT_MOD_INVALID among them allows a
  * layout that only the driver knows. Returns how many planes it
  * has; the caller closes their descriptors, and the memory lives as long as one of them or a texture. */
-int32_t hl_gpu_allocate(int32_t w, int32_t h, uint32_t format, const uint64_t *modifiers, size_t n, uint64_t *modifier, int32_t *fds, size_t planes,
+int32_t hl_gpu_allocate(int32_t w, int32_t h, uint32_t format, int32_t scanout, const uint64_t *modifiers, size_t n, uint64_t *modifier, int32_t *fds, size_t planes,
                         uint32_t *offsets, uint32_t *strides) {
     struct gbm_bo *bo       = NULL;
     int            implicit = 0;
+    uint32_t       use      = GBM_BO_USE_RENDERING | (scanout ? GBM_BO_USE_SCANOUT : 0);
 
     *modifier = DRM_FORMAT_MOD_INVALID;
-    if (n > 0 && (bo = gbm_bo_create_with_modifiers2(gpu.gbm, (uint32_t)w, (uint32_t)h, format, modifiers, (unsigned)n, GBM_BO_USE_RENDERING)))
+    if (n > 0 && (bo = gbm_bo_create_with_modifiers2(gpu.gbm, (uint32_t)w, (uint32_t)h, format, modifiers, (unsigned)n, use)))
         *modifier = gbm_bo_get_modifier(bo);
     for (size_t i = 0; i < n; i++)
         implicit |= modifiers[i] == DRM_FORMAT_MOD_INVALID;
     if (!bo && implicit)
-        bo = gbm_bo_create(gpu.gbm, (uint32_t)w, (uint32_t)h, format, GBM_BO_USE_RENDERING);
+        bo = gbm_bo_create(gpu.gbm, (uint32_t)w, (uint32_t)h, format, use);
     if (!bo)
         return errno = ENOMEM, -1;
     int count = gbm_bo_get_plane_count(bo);

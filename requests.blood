@@ -273,7 +273,7 @@ priv fn Server.on_registry(mut s: Server, c: u64, q: hypoland.proto.WlRegistry) 
 }
 
 priv fn Server.send_output(mut s: Server, c: u64, id: u32, version: u32) {
-    hypoland.proto.WlOutput.send_geometry(mut s.clients[c].out, id, 0, 0, 0, 0, 0, "Hypoland", s.model(), 0)
+    hypoland.proto.WlOutput.send_geometry(mut s.clients[c].out, id, 0, 0, s.physical_w, s.physical_h, 0, "Hypoland", s.model(), 0)
     if version >= 4 {
         hypoland.proto.WlOutput.send_name(mut s.clients[c].out, id, s.output)
         hypoland.proto.WlOutput.send_description(mut s.clients[c].out, id, s.description())
@@ -289,7 +289,7 @@ pub fn Server.description(s: Server) -> str { "Hypoland ${s.model()} output" }
 pub fn Server.send_mode(mut s: Server, c: u64, id: u32) {
     let (w, h) = (s.frame.w.to_i32(), s.frame.h.to_i32())
     // current and preferred
-    hypoland.proto.WlOutput.send_mode(mut s.clients[c].out, id, 3, w, h, 60000)
+    hypoland.proto.WlOutput.send_mode(mut s.clients[c].out, id, 3, w, h, s.refresh)
     if s.version_of(c, id) >= 2 { hypoland.proto.WlOutput.send_done(mut s.clients[c].out, id) }
 }
 

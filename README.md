@@ -2,16 +2,17 @@
 
 A port of [Hypoland](https://github.com/hegjon/hypoland), a Wayland compositor in C++, to
 [Blood](https://github.com/anomalyco/blood). It is a **tiling compositor in a window** of another one,
-or without any output but screenshots: real clients connect, get tiled, are drawn and take keyboard and
-mouse input, and the stock `hyprctl` drives it. It cannot drive a screen or input devices itself yet, so
-it cannot be a desktop session.
+on a screen of its own, or without any output but screenshots: real clients connect, get tiled, are drawn
+and take keyboard and mouse input, and the stock `hyprctl` drives it. It cannot read input devices itself
+yet, so on a screen of its own only `hyprctl` works, and it cannot be a desktop session.
 
     blood test
     blood build -o build/hypoland
     build/hypoland --config my.lua --exec foot
 
-With `WAYLAND_DISPLAY` set it opens a window there, and closing that ends it. `--headless` goes without,
-with `--size 1920x1080` for the size of the output. It prints the `WAYLAND_DISPLAY` and `HYPRLAND_INSTANCE_SIGNATURE` to use:
+With `WAYLAND_DISPLAY` set it opens a window there, and closing that ends it. Without, it takes the seat
+through libseat and the first connected screen; `AQ_DRM_DEVICES` says which card. `--headless` goes without
+either, with `--size 1920x1080` for the size of the output. It prints the `WAYLAND_DISPLAY` and `HYPRLAND_INSTANCE_SIGNATURE` to use:
 
     WAYLAND_DISPLAY=wayland-2 HYPRLAND_INSTANCE_SIGNATURE=blood_... grim shot.png
 
@@ -28,6 +29,7 @@ the start. Without one, or with `--software`, it draws on the CPU, and clients c
 | `server.blood` | windows, workspaces and focus from `src/desktop`, `src/state`, `src/config/shared/actions` |
 | `seat.blood` | `src/managers/SeatManager.cpp`, `src/managers/input/InputManager.cpp`, `src/protocols/core/Seat.cpp` |
 | `host.blood` | `subprojects/aquamarine/src/backend/Wayland.cpp`; frames go out as dmabufs, or in shared memory if there is no GPU |
+| `drm.blood`, `c/drm.c` | `subprojects/aquamarine/src/backend`: the seat of `Session.cpp`; from `drm/` the choice of card, CRTC, plane and mode, and atomic commits |
 | `layers.blood` | `src/protocols/LayerShell.cpp`, `src/desktop/view/LayerSurface.cpp`, and from `src/render/Renderer.cpp` where layers go |
 | `popup.blood` | the positioner of `src/protocols/XDGShell.cpp` |
 | `keys.blood` | `src/keybinds`, with the parts of `tests/keybinds` that apply |
@@ -61,7 +63,9 @@ they make a difference to. The compositor outside comes first: keys that it bind
 
 ## What is not
 
-Output on a screen (DRM/KMS); explicit sync, YUV buffers, screenshots into GPU memory and drawing only
+On a screen: more than one, screens that come and go, the cursor (also not drawn), choosing the mode, gamma,
+HDR and VRR, showing a client's buffer directly, and frames for a card from the GPU of another; a card without
+atomic commits. Explicit sync, YUV buffers, screenshots into GPU memory and drawing only
 what has changed; libinput, so input only comes from the compositor outside; touch,
 the clipboard, dragging, pointer locks and cursor themes; focus going to what ends up under the pointer
 when the layout changes;
@@ -82,6 +86,9 @@ lock; the event socket (`.socket2.sock`); plugins.
   frames going out both ways, in a window of another one of these.
 - `scripts/layers.py`: bars, wallpapers and launchers: where they go, what they reserve, their popups, and
   who has the keyboard. Most are made by hand with `scripts/wl.py`; quickshell and slurp are tried if they are here.
+- `scripts/screen.py`: a screen of its own, in a virtual machine with this machine's kernel and files
+  (`scripts/vm.py`), with a GPU and without: that it shows what our screenshots do, switching consoles, and
+  ending and starting again. Needs qemu, virtiofsd, KVM and seatd, but no root.
 - `scripts/lua.py`: configs with modules, errors and commands, and Lua from hyprctl.
 - `scripts/fuzz.py`: many clients sending well-formed messages with random contents. The server must
   not end, hang or leak.

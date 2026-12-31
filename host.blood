@@ -434,7 +434,7 @@ priv fn Server.gpu_swap(mut s: Server, at: u64, w: i64, h: i64) -> Option<Swap> 
     let offsets: Vec<u32> = Vec.filled(4, 0u32)
     let strides: Vec<u32> = Vec.filled(4, 0u32)
     let (iw, ih) = (w.to_i32(), h.to_i32())
-    let got = Gl.allocate(iw, ih, XRGB8888, s.host.modifiers, mut modifier, mut fds, mut offsets, mut strides) catch { _ => return .None }
+    let got = Gl.allocate(iw, ih, XRGB8888, 0, s.host.modifiers, mut modifier, mut fds, mut offsets, mut strides) catch { _ => return .None }
     let n = got.to_u64()
     let texture = Gl.texture_of(iw, ih, XRGB8888, modifier, fds[0..n], offsets, strides) catch {
         _ => {

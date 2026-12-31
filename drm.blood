@@ -1,0 +1,666 @@
+/// The output as a screen of this machine, when there is no other compositor: the seat of aquamarine's
+/// `src/backend/Session.cpp` and the atomic commits of its `src/backend/drm/`. There is one output, so this takes the
+/// first screen that is connected.
+namespace hypoland.server
+
+pub extern service Kms {
+    fn open_seat() -> i32 fails { std.os.Errno } = "hl_seat_open"
+    fn close_seat() = "hl_seat_close"
+    fn dispatch_seat() -> i32 fails { std.os.Errno } = "hl_seat_dispatch"
+    fn open_device(path: std.ffi.CStr, mut id: i32) -> i32 fails { std.os.Errno } = "hl_seat_open_device"
+    fn close_device(id: i32, fd: i32) = "hl_seat_close_device"
+    fn cards(mut out: [u8]) -> i64 fails { std.os.Errno } = "hl_cards"
+    fn device_of(fd: i32) -> u64 = "hl_device_of"
+
+    fn start(fd: i32, mut modifiers: i32) -> i32 fails { std.os.Errno } = "hl_kms_start"
+    fn list(fd: i32, kind: i32, mut out: [u32]) -> i32 fails { std.os.Errno } = "hl_kms_list"
+    fn plane(fd: i32, id: u32, mut crtcs: u32, mut formats: [u32]) -> i32 fails { std.os.Errno } = "hl_kms_plane"
+    fn connector(fd: i32, id: u32, mut name: [u8], @ptr mut about: [u32], mut modes: [u8]) -> i32 fails { std.os.Errno } = "hl_kms_connector"
+    fn property(fd: i32, object: u32, name: std.ffi.CStr, mut value: u64) -> u32 = "hl_kms_property"
+    fn read_blob(fd: i32, id: u32, mut out: [u8]) -> i32 fails { std.os.Errno } = "hl_kms_read_blob"
+    fn blob(fd: i32, data: [u8]) -> i32 fails { std.os.Errno } = "hl_kms_blob"
+    fn drop_blob(fd: i32, id: u32) = "hl_kms_drop_blob"
+    fn framebuffer(
+        fd: i32, w: i32, h: i32, format: u32, modifier: u64, with_modifier: i32, fds: [i32], @ptr offsets: [u32], @ptr strides: [u32]
+    ) -> i32 fails { std.os.Errno } = "hl_kms_framebuffer"
+    fn dumb(fd: i32, w: i32, h: i32, format: u32, mut handle: u32, mut stride: u32) -> i32 fails { std.os.Errno } = "hl_kms_dumb"
+    fn write_dumb(fd: i32, handle: u32, stride: u32, w: i32, px: [u32]) -> i32 fails { std.os.Errno } = "hl_kms_dumb_write"
+    fn drop_framebuffer(fd: i32, id: u32, handle: u32) = "hl_kms_drop_framebuffer"
+    fn commit(fd: i32, flags: u32, @ptr objects: [u32], @ptr properties: [u32], values: [u64]) -> i32 fails { std.os.Errno } = "hl_kms_commit"
+    fn events(fd: i32, mut out: [u64]) -> i32 fails { std.os.Errno } = "hl_kms_events"
+}
+
+const ENODEV: i32 = 19
+const CRTCS: i32 = 0
+const CONNECTORS: i32 = 1
+const PLANES: i32 = 2
+/// The size of a `drmModeModeInfo`.
+const MODE_SIZE: u64 = 68
+const PRIMARY_PLANE: u64 = 1
+const FLIP_EVENT: u32 = 0x1
+const NONBLOCK: u32 = 0x200
+const ALLOW_MODESET: u32 = 0x400
+/// How long to wait after the screen did not take a frame.
+const RETRY_NS: u64 = 100000000
+
+/// Why there is no screen.
+@derive(Show)
+pub struct ScreenError { pub message: str }
+
+@derive(Eq, Show)
+pub struct Mode {
+    pub w: i64
+    pub h: i64
+    /// In thousandths of a hertz.
+    pub refresh: i64
+    preferred: bool
+    interlaced: bool
+    /// The `drmModeModeInfo` it is from.
+    info: Vec<u8>
+}
+
+/// The ids of the properties that are set, 0 for those that the card does not have.
+@derive(Copy)
+priv struct Props {
+    connector_crtc: u32 = 0
+    link_status: u32 = 0
+    mode: u32 = 0
+    active: u32 = 0
+    vrr: u32 = 0
+    gamma: u32 = 0
+    degamma: u32 = 0
+    ctm: u32 = 0
+    framebuffer: u32 = 0
+    plane_crtc: u32 = 0
+    src_x: u32 = 0
+    src_y: u32 = 0
+    src_w: u32 = 0
+    src_h: u32 = 0
+    x: u32 = 0
+    y: u32 = 0
+    w: u32 = 0
+    h: u32 = 0
+}
+
+/// An image that the screen can show.
+@derive(Copy)
+priv struct Scanout {
+    framebuffer: u32
+    /// 0 for one that the CPU writes to, which then has a handle.
+    texture: u32 = 0
+    handle: u32 = 0
+    stride: u32 = 0
+    w: i64
+    h: i64
+}
+
+pub struct Drm {
+    pub on: bool = false
+    /// Why it ended, if that was not wanted.
+    pub error: str = ""
+    /// For people.
+    pub log: Vec<str> = Vec.new<str>()
+    pub seat: i32 = -1
+    pub fd: i32 = -1
+    id: i32 = -1
+    /// Our console is the one that is shown.
+    active: bool = false
+    connector: u32 = 0
+    crtc: u32 = 0
+    plane: u32 = 0
+    props: Props = Props {}
+    /// Whether framebuffers can have a modifier, and those that both the screen and the GPU take.
+    with_modifiers: bool = false
+    modifiers: Vec<u64> = Vec.new<u64>()
+    /// All that the screen has.
+    pub all: Vec<Mode> = Vec.new<Mode>()
+    /// In the order they are tried in, and the one that is used.
+    modes: Vec<Mode> = Vec.new<Mode>()
+    mode: u64 = 0
+    /// The next frame has to set the mode too.
+    modeset: bool = true
+    buffers: Vec<Scanout> = Vec.new<Scanout>()
+    /// The one that is shown, or that will be once the flip is done.
+    front: u64 = 1
+    /// The card has not said yet that the last frame is on the screen.
+    pending: bool = false
+    /// Nothing is tried before this.
+    pub after: u64 = 0
+}
+
+priv struct Request {
+    objects: Vec<u32>
+    properties: Vec<u32>
+    values: Vec<u64>
+}
+
+/// Leaves out what the card does not have.
+priv fn Request.set(mut r: Request, object: u32, property: u32, value: u64) {
+    if property == 0 { return }
+    r.objects.push(object)
+    r.properties.push(property)
+    r.values.push(value)
+}
+
+/// Reads a `drmModeModeInfo`; the refresh rate is as in `calculateRefresh`.
+priv fn mode_of(info: [u8]) -> Option<Mode> {
+    let r = std.bytes.Reader.new(info)
+    let clock = r.u32_le()?.to_i64()
+    let w = r.u16_le()?.to_i64()
+    r.skip(4)?
+    let htotal = r.u16_le()?.to_i64()
+    r.skip(2)?
+    let h = r.u16_le()?.to_i64()
+    r.skip(4)?
+    let vtotal = r.u16_le()?.to_i64()
+    let vscan = r.u16_le()?.to_i64()
+    r.skip(4)?
+    let flags = r.u32_le()?
+    let kind = r.u32_le()?
+    if htotal == 0 || vtotal == 0 { return .None }
+    let refresh = (clock * 1000000 / htotal + vtotal / 2) / vtotal
+    if flags & 0x10 != 0 { refresh *= 2 }
+    if flags & 0x20 != 0 { refresh /= 2 }
+    if vscan > 1 { refresh /= vscan }
+    .Some(Mode { w: w, h: h, refresh: refresh, preferred: kind & 8 != 0, interlaced: flags & 0x10 != 0, info: info.to_vec() })
+}
+
+/// The preferred mode and then the first three, as `CMonitor::applyMonitorRule` tries them without a rule.
+priv fn modes_to_try(move all: Vec<Mode>) -> Vec<Mode> {
+    let out: Vec<Mode> = []
+    for m in all {
+        if m.preferred && !m.interlaced && out.is_empty() { out.push(m.clone()) }
+    }
+    let n = 0u32
+    for m in all {
+        if m.interlaced || n == 3 { continue }
+        n += 1
+        if !out.contains(m) { out.push(m.clone()) }
+    }
+    out
+}
+
+/// The modifiers that a plane takes for a format, from its `IN_FORMATS`.
+priv fn modifiers_in(blob: [u8], format: u32) -> Option<Vec<u64>> {
+    let r = std.bytes.Reader.new(blob)
+    r.skip(8)?
+    let n_formats = r.u32_le()?.to_u64()
+    let formats_at = r.u32_le()?.to_u64()
+    let n = r.u32_le()?.to_u64()
+    let at = r.u32_le()?.to_u64()
+    r.seek(formats_at)?
+    let index: Option<u64> = .None
+    for i in 0..n_formats {
+        if r.u32_le()? == format { index = .Some(i) }
+    }
+    let i = index?
+    let out: Vec<u64> = []
+    r.seek(at)?
+    for _ in 0..n {
+        // a bit for each of 64 formats, from this one on
+        let bits = r.u64_le()?
+        let first = r.u32_le()?.to_u64()
+        r.skip(4)?
+        let modifier = r.u64_le()?
+        if i >= first && i < first + 64 && (bits >> (i - first)) & 1 != 0 { out.push(modifier) }
+    }
+    .Some(out)
+}
+
+priv fn is_builtin(name: str) -> bool {
+    std.text.starts_with(name, "eDP") || std.text.starts_with(name, "LVDS") || std.text.starts_with(name, "DSI")
+}
+
+priv struct Connector {
+    id: u32
+    name: str
+    connected: bool
+    /// In millimetres.
+    w: u32
+    h: u32
+    crtcs: u32
+    modes: Vec<Mode>
+}
+
+priv fn connector(fd: i32, id: u32) -> Connector needs { Kms } fails { std.os.Errno } {
+    let name: Vec<u8> = Vec.filled(32, 0u8)
+    let about: Vec<u32> = Vec.filled(4, 0u32)
+    let data: Vec<u8> = Vec.filled(MODE_SIZE * 256, 0u8)
+    let n = Kms.connector(fd, id, mut name, mut about, mut data)?.to_u64()
+    let modes: Vec<Mode> = []
+    for i in 0..n {
+        if mode_of(data[i * MODE_SIZE..(i + 1) * MODE_SIZE]) is .Some(m) { modes.push(m) }
+    }
+    let end = 0u64
+    while end < name.len() && name[end] != 0 { end += 1 }
+    Connector {
+        id: id, name: std.text.from_utf8_lossy(name[0..end]), connected: about[0] != 0, w: about[1], h: about[2], crtcs: about[3], modes: modes
+    }
+}
+
+priv fn ids(fd: i32, kind: i32) -> Vec<u32> needs { Kms } fails { std.os.Errno } {
+    let out: Vec<u32> = Vec.filled(128, 0u32)
+    let n = Kms.list(fd, kind, mut out)?.to_u64()
+    out.truncate(n)
+    out
+}
+
+priv struct Card {
+    path: str
+    fd: i32
+    id: i32
+    with_modifiers: bool
+    connectors: Vec<Connector>
+}
+
+priv fn open_card(path: str) -> Card needs { Kms } fails { std.os.Errno } {
+    let id = -1i32
+    let fd = provide { std.mem.Arena } {
+        let p = std.ffi.CStr.from_str(path) catch { _ => fail std.os.Errno { code: std.os.EINVAL } }
+        Kms.open_device(p, mut id)?
+    }
+    try {
+        let modifiers = 0i32
+        let _ = Kms.start(fd, mut modifiers)?
+        let all: Vec<Connector> = []
+        for c in ids(fd, CONNECTORS)? { all.push(connector(fd, c)?) }
+        Card { path: path.clone(), fd: fd, id: id, with_modifiers: modifiers != 0, connectors: all }
+    } catch {
+        std.os.Errno { code } => {
+            Kms.close_device(id, fd)
+            fail std.os.Errno { code: code }
+        }
+    }
+}
+
+/// The paths of the cards, the one to prefer first: `scanGPUs`. `wanted` is `AQ_DRM_DEVICES`, or empty.
+priv fn card_paths(wanted: str) -> Vec<str> needs { Kms } {
+    let out: Vec<str> = []
+    if !wanted.is_empty() {
+        for path in std.text.split(wanted, ":") {
+            if !path.is_empty() { out.push(path.clone()) }
+        }
+        return out
+    }
+    let text: Vec<u8> = Vec.filled(4096, 0u8)
+    let n = Kms.cards(mut text) catch { _ => return out }
+    let rest: Vec<str> = []
+    for line in std.text.split(std.text.from_utf8_lossy(text[0..n.to_u64()]), "\n") {
+        if std.text.starts_with(line, "1 ") { out.push("${line[2..]}") } else if line.len() > 2 { rest.push("${line[2..]}") }
+    }
+    for path in rest { out.push(path.clone()) }
+    out
+}
+
+/// Takes the seat, a card and its first connected screen.
+pub fn Server.start_screen(mut s: Server, software: bool, wanted: str) needs { Kms, Gl } fails { ScreenError } {
+    s.drm.seat = Kms.open_seat() catch {
+        std.os.Errno { code } => fail ScreenError { message: "cannot take the seat (errno $code)" }
+    }
+    s.drm.active = true
+    let best: Option<Card> = .None
+    let most = 0u32
+    for path in card_paths(wanted) {
+        let card = open_card(path) catch {
+            std.os.Errno { code } => {
+                s.drm.log.push("cannot use $path (errno $code)")
+                continue
+            }
+        }
+        let connected = 0u32
+        let builtin = 0u32
+        for c in card.connectors {
+            if !c.connected || c.modes.is_empty() { continue }
+            connected += 1
+            if is_builtin(c.name) { builtin += 1 }
+        }
+        // the one with the most panels of its own, or else the first
+        if connected == 0 || (best.is_some() && (builtin <= most || !wanted.is_empty())) {
+            Kms.close_device(card.id, card.fd)
+            continue
+        }
+        if best is .Some(old) { Kms.close_device(old.id, old.fd) }
+        most = builtin
+        best = .Some(card)
+    }
+    let .Some(card) = best else {
+        Kms.close_seat()
+        fail ScreenError { message: "no card with a connected screen" }
+    }
+    s.drm.fd = card.fd
+    s.drm.id = card.id
+    s.drm.with_modifiers = card.with_modifiers
+    s.take_connector(card) catch {
+        std.os.Errno { code } => {
+            s.stop_screen()
+            fail ScreenError { message: "cannot use the screens of ${card.path} (errno $code)" }
+        }
+    }
+    s.drm.on = true
+    if !software {
+        s.open_gpu(Kms.device_of(card.fd))
+        s.screen_modifiers()
+    }
+    s.use_mode()
+}
+
+/// Gives everything back.
+pub fn Server.stop_screen(mut s: Server) needs { Kms } {
+    if s.drm.seat < 0 { return }
+    for b in s.drm.buffers { Kms.drop_framebuffer(s.drm.fd, b.framebuffer, b.handle) }
+    s.drm.buffers.clear()
+    if s.drm.fd >= 0 { Kms.close_device(s.drm.id, s.drm.fd) }
+    Kms.close_seat()
+    s.drm.seat = -1
+    s.drm.fd = -1
+    s.drm.active = false
+}
+
+/// Finds a CRTC and its plane for a screen: `recheckCRTCs` and `SDRMPlane::init`.
+priv fn Server.take_connector(mut s: Server, card: Card) needs { Kms } fails { std.os.Errno } {
+    let fd = card.fd
+    let crtcs = ids(fd, CRTCS)?
+    // what each plane is for: a CRTC gets the first that nobody has
+    let primary: Vec<u32> = Vec.filled(crtcs.len(), 0u32)
+    let formats: Vec<u32> = Vec.filled(512, 0u32)
+    for id in ids(fd, PLANES)? {
+        let on = 0u32
+        let _ = Kms.plane(fd, id, mut on, mut formats)?
+        let kind = 0u64
+        if Kms.property(fd, id, c"type", mut kind) == 0 || kind != PRIMARY_PLANE { continue }
+        for i in 0..crtcs.len() {
+            if (on >> i.to_u32()) & 1 != 0 && primary[i] == 0 {
+                primary[i] = id
+                break
+            }
+        }
+    }
+    // those that light other screens stay with them
+    let now: Vec<u64> = []
+    for c in card.connectors {
+        let crtc = 0u64
+        let _ = Kms.property(fd, c.id, c"CRTC_ID", mut crtc)
+        now.push(if c.connected { crtc } else { 0 })
+    }
+    for k in 0..card.connectors.len() {
+        let c = card.connectors[k]
+        if !c.connected || c.modes.is_empty() { continue }
+        let found: Option<u64> = .None
+        for i in 0..crtcs.len() {
+            if (c.crtcs >> i.to_u32()) & 1 == 0 || primary[i] == 0 { continue }
+            let id = crtcs[i].to_u64()
+            if now[k] == id {
+                found = .Some(i)
+                break
+            }
+            if found.is_none() && !now.contains(id) { found = .Some(i) }
+        }
+        let .Some(i) = found else { continue }
+        let modes = modes_to_try(c.modes.clone())
+        if modes.is_empty() { continue }
+        s.drm.connector = c.id
+        s.drm.crtc = crtcs[i]
+        s.drm.plane = primary[i]
+        s.drm.modes = modes
+        for m in c.modes {
+            if !m.interlaced { s.drm.all.push(m.clone()) }
+        }
+        s.output = c.name.clone()
+        s.physical_w = c.w.to_i32()
+        s.physical_h = c.h.to_i32()
+        s.drm.props = props(fd, c.id, crtcs[i], primary[i])
+        return
+    }
+    fail std.os.Errno { code: ENODEV }
+}
+
+priv fn props(fd: i32, connector: u32, crtc: u32, plane: u32) -> Props needs { Kms } {
+    let v = 0u64
+    Props {
+        connector_crtc: Kms.property(fd, connector, c"CRTC_ID", mut v)
+        link_status: Kms.property(fd, connector, c"link-status", mut v)
+        mode: Kms.property(fd, crtc, c"MODE_ID", mut v)
+        active: Kms.property(fd, crtc, c"ACTIVE", mut v)
+        vrr: Kms.property(fd, crtc, c"VRR_ENABLED", mut v)
+        gamma: Kms.property(fd, crtc, c"GAMMA_LUT", mut v)
+        degamma: Kms.property(fd, crtc, c"DEGAMMA_LUT", mut v)
+        ctm: Kms.property(fd, crtc, c"CTM", mut v)
+        framebuffer: Kms.property(fd, plane, c"FB_ID", mut v)
+        plane_crtc: Kms.property(fd, plane, c"CRTC_ID", mut v)
+        src_x: Kms.property(fd, plane, c"SRC_X", mut v)
+        src_y: Kms.property(fd, plane, c"SRC_Y", mut v)
+        src_w: Kms.property(fd, plane, c"SRC_W", mut v)
+        src_h: Kms.property(fd, plane, c"SRC_H", mut v)
+        x: Kms.property(fd, plane, c"CRTC_X", mut v)
+        y: Kms.property(fd, plane, c"CRTC_Y", mut v)
+        w: Kms.property(fd, plane, c"CRTC_W", mut v)
+        h: Kms.property(fd, plane, c"CRTC_H", mut v)
+    }
+}
+
+/// What the GPU may use for frames, so that the screen can show them.
+priv fn Server.screen_modifiers(mut s: Server) needs { Kms } {
+    if !s.gpu.on { return }
+    let blob = 0u64
+    if s.drm.with_modifiers && Kms.property(s.drm.fd, s.drm.plane, c"IN_FORMATS", mut blob) != 0 && blob != 0 {
+        let data: Vec<u8> = Vec.filled(65536, 0u8)
+        let n = Kms.read_blob(s.drm.fd, blob.to_u32(), mut data) catch { _ => 0i32 }
+        for m in modifiers_in(data[0..n.to_u64()], XRGB8888) ?? Vec.new<u64>() {
+            if s.can_show(XRGB8888, m) { s.drm.modifiers.push(m) }
+        }
+    }
+    // a layout that only the driver knows
+    if s.drm.modifiers.is_empty() { s.drm.modifiers.push(IMPLICIT) }
+}
+
+priv fn Server.use_mode(mut s: Server) {
+    let (w, h, refresh) = (s.drm.modes[s.drm.mode].w, s.drm.modes[s.drm.mode].h, s.drm.modes[s.drm.mode].refresh)
+    s.refresh = refresh.to_i32()
+    s.resize(w, h)
+    s.drm.modeset = true
+    s.unseen = true
+}
+
+/// The console has been switched, or something else has happened to the seat: `restoreAfterVT`.
+pub fn Server.on_seat(mut s: Server) needs { Kms } {
+    let active = Kms.dispatch_seat() catch {
+        _ => {
+            s.drm.error = "the seat is gone"
+            s.quit = true
+            return
+        }
+    }
+    if (active != 0) == s.drm.active { return }
+    s.drm.active = active != 0
+    if !s.drm.active { return }
+    // whoever had the screen in between may have set another mode, and what was on its way does not arrive any more
+    s.drm.pending = false
+    s.drm.after = 0
+    s.drm.modeset = true
+}
+
+/// A frame is on the screen.
+pub fn Server.on_flip(mut s: Server) needs { Kms } {
+    let done: Vec<u64> = Vec.filled(32, 0u64)
+    let n = Kms.events(s.drm.fd, mut done) catch { _ => return }
+    for i in 0..n.to_u64() {
+        if done[i * 2] == s.drm.crtc.to_u64() { s.drm.pending = false }
+    }
+}
+
+/// Shows the next frame, if the screen is ready for it and there is a reason to: `CDRMOutput::commitState`.
+pub fn Server.scan_out(mut s: Server, ms: u32, now: u64) needs { hypoland.Sys, Kms, Gl } {
+    if !s.drm.active || s.drm.pending || now < s.drm.after { return }
+    let changed = s.dirty || s.unseen || s.drm.modeset
+    if !changed && !s.wants_frame() { return }
+    // without a change the same frame again, which tells when it is time for the next one
+    let at = if changed { 1 - s.drm.front } else { s.drm.front }
+    try {
+        if changed { s.draw_scanout(at)? }
+        s.flip(at)?
+    } catch {
+        std.os.Errno { code } => {
+            // once more with everything set, then with a lesser mode
+            if !s.drm.modeset {
+                s.drm.modeset = true
+            } else {
+                let m = s.drm.modes[s.drm.mode].clone()
+                s.drm.log.push("the screen does not take ${m.w}x${m.h}@${m.refresh / 1000} (errno $code)")
+                s.drm.mode = (s.drm.mode + 1) % s.drm.modes.len()
+                s.use_mode()
+                s.drm.after = now + RETRY_NS
+            }
+            return
+        }
+    }
+    s.drm.after = 0
+    s.drm.front = at
+    s.drm.pending = true
+    s.dirty = false
+    s.unseen = false
+    s.send_frames(ms)
+}
+
+/// Draws into one of the two images, after making it if it does not have the size of the output.
+priv fn Server.draw_scanout(mut s: Server, at: u64) needs { hypoland.Sys, Kms, Gl } fails { std.os.Errno } {
+    let (w, h) = (s.frame.w, s.frame.h)
+    let fd = s.drm.fd
+    if s.drm.buffers.is_empty() || s.drm.buffers[0].w != w || s.drm.buffers[0].h != h {
+        for b in s.drm.buffers {
+            if b.texture != 0 { s.gpu.dead.push(b.texture) }
+            Kms.drop_framebuffer(fd, b.framebuffer, b.handle)
+        }
+        s.drm.buffers.clear()
+        for _ in 0..2 {
+            let b = s.gpu_scanout(w, h) ?? cpu_scanout(fd, w, h)?
+            s.drm.buffers.push(b)
+        }
+    }
+    let b = s.drm.buffers[at]
+    if b.texture != 0 {
+        s.paint_out(b.texture)
+    } else {
+        let px = s.picture(s.frame.clip())
+        let _ = Kms.write_dumb(fd, b.handle, b.stride, w.to_i32(), px)?
+    }
+}
+
+priv fn cpu_scanout(fd: i32, w: i64, h: i64) -> Scanout needs { Kms } fails { std.os.Errno } {
+    let handle = 0u32
+    let stride = 0u32
+    let id = Kms.dumb(fd, w.to_i32(), h.to_i32(), XRGB8888, mut handle, mut stride)?
+    Scanout { framebuffer: id.to_u32(), handle: handle, stride: stride, w: w, h: h }
+}
+
+/// One that the GPU draws into, if the screen takes that: `CDRMFB::import`.
+priv fn Server.gpu_scanout(mut s: Server, w: i64, h: i64) -> Option<Scanout> needs { hypoland.Sys, Kms, Gl } {
+    if s.drm.modifiers.is_empty() { return .None }
+    let modifier = 0u64
+    let fds: Vec<i32> = Vec.filled(4, -1i32)
+    let offsets: Vec<u32> = Vec.filled(4, 0u32)
+    let strides: Vec<u32> = Vec.filled(4, 0u32)
+    let (iw, ih) = (w.to_i32(), h.to_i32())
+    try {
+        let n = Gl.allocate(iw, ih, XRGB8888, 1, s.drm.modifiers, mut modifier, mut fds, mut offsets, mut strides)?.to_u64()
+        defer { for i in 0..n { hypoland.Sys.close(fds[i]) } }
+        let with = if s.drm.with_modifiers && modifier != IMPLICIT { 1i32 } else { 0i32 }
+        let id = Kms.framebuffer(s.drm.fd, iw, ih, XRGB8888, modifier, with, fds[0..n], offsets, strides)?.to_u32()
+        let texture = Gl.texture_of(iw, ih, XRGB8888, modifier, fds[0..n], offsets, strides) catch {
+            _ => {
+                Kms.drop_framebuffer(s.drm.fd, id, 0)
+                return .None
+            }
+        }
+        .Some(Scanout { framebuffer: id, texture: texture.to_u32(), w: w, h: h })
+    } catch {
+        std.os.Errno { code } => {
+            s.drm.log.push("frames go through the CPU: the screen does not take what the GPU draws into (errno $code)")
+            s.drm.modifiers.clear()
+            .None
+        }
+    }
+}
+
+/// Tells the card to show an image from the next refresh on: `CDRMAtomicRequest::addConnector`.
+priv fn Server.flip(mut s: Server, at: u64) needs { Kms } fails { std.os.Errno } {
+    let (fd, crtc, plane, p) = (s.drm.fd, s.drm.crtc, s.drm.plane, s.drm.props)
+    let b = s.drm.buffers[at]
+    let r = Request { objects: [], properties: [], values: [] }
+    let flags = FLIP_EVENT
+    let mode = 0u32
+    if s.drm.modeset {
+        flags |= ALLOW_MODESET
+        mode = Kms.blob(fd, s.drm.modes[s.drm.mode].info)?.to_u32()
+        r.set(crtc, p.mode, mode.to_u64())
+        r.set(s.drm.connector, p.connector_crtc, crtc.to_u64())
+        r.set(s.drm.connector, p.link_status, 0)
+        // the colours of whoever had the screen before
+        r.set(crtc, p.gamma, 0)
+        r.set(crtc, p.degamma, 0)
+        r.set(crtc, p.ctm, 0)
+    } else {
+        flags |= NONBLOCK
+    }
+    r.set(crtc, p.active, 1)
+    r.set(crtc, p.vrr, 0)
+    r.set(plane, p.src_x, 0)
+    r.set(plane, p.src_y, 0)
+    // in 65536ths of a pixel
+    r.set(plane, p.src_w, b.w.to_u64() << 16)
+    r.set(plane, p.src_h, b.h.to_u64() << 16)
+    r.set(plane, p.w, b.w.to_u64())
+    r.set(plane, p.h, b.h.to_u64())
+    r.set(plane, p.framebuffer, b.framebuffer.to_u64())
+    r.set(plane, p.plane_crtc, crtc.to_u64())
+    r.set(plane, p.x, 0)
+    r.set(plane, p.y, 0)
+    let done = try Kms.commit(fd, flags, r.objects, r.properties, r.values)
+    // the card keeps it for as long as it needs it
+    if mode != 0 { Kms.drop_blob(fd, mode) }
+    let _ = done?
+    s.drm.modeset = false
+}
+
+priv fn info(clock: u32, w: u16, htotal: u16, h: u16, vtotal: u16, flags: u32, kind: u32) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u32_le(clock)
+    for v in [w, 0u16, 0u16, htotal, 0u16, h, 0u16, 0u16, vtotal, 0u16] { b.push_u16_le(v) }
+    for v in [0u32, flags, kind] { b.push_u32_le(v) }
+    while b.len() < MODE_SIZE { b.push(0) }
+    b
+}
+
+test "the refresh rate of a mode" {
+    let hd = info(148500, 1920, 2200, 1080, 1125, 0, 0x48)
+    assert mode_of(hd) == .Some(Mode { w: 1920, h: 1080, refresh: 60000, preferred: true, interlaced: false, info: hd.clone() })
+    let half = info(74250, 1920, 2200, 1080, 1125, 0x10, 0x40)
+    assert mode_of(half) == .Some(Mode { w: 1920, h: 1080, refresh: 60000, preferred: false, interlaced: true, info: half.clone() })
+    assert mode_of(info(0, 0, 0, 0, 0, 0, 0)).is_none()
+    assert mode_of([1u8, 2, 3]).is_none()
+}
+
+test "the order modes are tried in" {
+    let all: Vec<Mode> = []
+    for (w, flags, kind) in [(1u16, 0x10u32, 0u32), (2u16, 0u32, 0u32), (3u16, 0u32, 0u32), (4u16, 0u32, 0u32), (5u16, 0u32, 8u32)] {
+        if mode_of(info(1000, w, 10, 1, 10, flags, kind)) is .Some(m) { all.push(m) }
+    }
+    let got: Vec<i64> = []
+    for m in modes_to_try(all) { got.push(m.w) }
+    assert got == [5i64, 2, 3, 4].to_vec()
+}
+
+test "the modifiers of a plane" {
+    let b: Vec<u8> = []
+    // version, flags, two formats at 24, two modifiers at 32
+    for v in [1u32, 0, 2, 24, 2, 32, 0x34325241, XRGB8888] { b.push_u32_le(v) }
+    b.push_u64_le(3)
+    b.push_u64_le(0)
+    b.push_u64_le(0)
+    b.push_u64_le(1)
+    b.push_u64_le(0)
+    b.push_u64_le(77)
+    assert modifiers_in(b, XRGB8888) == .Some([0u64].to_vec())
+    assert modifiers_in(b, 0x34325241) == .Some([0u64, 77].to_vec())
+    assert modifiers_in(b, 5).is_none()
+    assert modifiers_in(b[0..40], XRGB8888).is_none()
+}

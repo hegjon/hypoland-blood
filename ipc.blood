@@ -406,6 +406,13 @@ priv fn workspace_text(w: Workspace) -> str {
     ], "\n\t")
 }
 
+priv fn modes(s: hypoland.server.Server) -> Vec<str> {
+    if !s.drm.on { return ["${s.frame.w}x${s.frame.h}@60.00Hz"] }
+    let out: Vec<str> = []
+    for m in s.drm.all { out.push("${m.w}x${m.h}@${std.text.fmt_f64_fixed(m.refresh.to_f64() / 1000.0, 2)}Hz") }
+    out
+}
+
 priv fn monitor(s: hypoland.server.Server, f: Format) -> str {
     let (w, h, ws) = (s.frame.w, s.frame.h, s.active)
     let kept = s.reserved()
@@ -418,14 +425,17 @@ priv fn monitor(s: hypoland.server.Server, f: Format) -> str {
         active_workspace: Ref { id: ws, name: "$ws" }
         special_workspace: Ref { id: 0, name: "" }
         reserved: s.reserved()
-        available_modes: ["${w}x$h@60.00Hz"]
+        physical_width: s.physical_w.to_i64()
+        physical_height: s.physical_h.to_i64()
+        refresh_rate: s.refresh.to_f64() / 1000.0
+        available_modes: modes(s)
     }
     match f {
         .Text => std.text.join([
-            "Monitor ${m.name} (ID 0):", "${w}x$h@60.00000 at 0x0", "description: ${m.description}", "make: Hypoland"
-            "model: ${m.model}", "physical size (mm): 0x0", "serial: ", "active workspace: $ws ($ws)", "special workspace: 0 ()"
+            "Monitor ${m.name} (ID 0):", "${w}x$h@${std.text.fmt_f64_fixed(m.refresh_rate, 5)} at 0x0", "description: ${m.description}", "make: Hypoland"
+            "model: ${m.model}", "physical size (mm): ${m.physical_width}x${m.physical_height}", "serial: ", "active workspace: $ws ($ws)", "special workspace: 0 ()"
             "reserved: ${kept[0]} ${kept[1]} ${kept[2]} ${kept[3]}", "scale: 1", "transform: 0", "focused: yes", "dpmsStatus: 1", "vrr: false"
-            "disabled: false", "currentFormat: XRGB8888", "mirrorOf: none", "availableModes: ${w}x$h@60.00Hz\n\n"
+            "disabled: false", "currentFormat: XRGB8888", "mirrorOf: none", "availableModes: ${std.text.join(m.available_modes, " ")}\n\n"
         ], "\n\t")
         .Json => {
             let all: Vec<Monitor> = [m]
