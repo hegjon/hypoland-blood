@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Drives this port and a C++ Hypoland or Hyprland with the same random dispatches, and compares
-where every window is, what has the focus, which workspace is shown and where the pointer is after
+where every window is, which are on top, what has the focus, which workspace is shown and where the pointer is after
 each of them.
 
 The C++ one runs nested, so this needs a Wayland session, on a machine where that is no bother.
@@ -21,12 +21,12 @@ import time
 CONFIG = """hl.config({
     general = { gaps_in = 5, gaps_out = 20, border_size = 1, layout = "dwindle" },
     dwindle = { force_split = %d, preserve_split = %s, smart_split = %s },
+    input = { follow_mouse = 0 },
 })
 """
 REF_ONLY = """hl.monitor({ output = "", mode = "preferred", position = "0x0", scale = "1" })
 hl.config({
     animations = { enabled = false },
-    input = { follow_mouse = 0 },
     misc = { disable_hyprland_logo = true, disable_splash_rendering = true, disable_autoreload = true },
     xwayland = { enabled = false },
     ecosystem = { no_update_news = true, no_donation_nag = true },
@@ -72,8 +72,10 @@ class Side:
         )
 
     def state(self):
-        windows = {c["title"]: (c["workspace"]["id"], *c["at"], *c["size"]) for c in self.json("clients")}
-        return windows, self.json("activewindow").get("title"), self.json("activeworkspace")["id"], self.ctl("cursorpos")
+        clients = self.json("clients")
+        windows = {c["title"]: (c["workspace"]["id"], *c["at"], *c["size"], *["floating"] * c["floating"]) for c in clients}
+        order = [c["title"] for c in clients]
+        return windows, self.json("activewindow").get("title"), self.json("activeworkspace")["id"], self.ctl("cursorpos"), order
 
     def stop(self):
         for c in self.clients.values():
@@ -88,6 +90,32 @@ class Side:
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
+def headless(ref, seed):
+    """Moves the C++ one to an output that is not in a window, where clients get frames even if the screen of this machine
+    is off. Without those they do not take a new size. Returns the size, which depends on the seed."""
+    size = [(1256, 670), (621, 670), (1920, 1080), (800, 1280), (1366, 768)][seed % 5]
+    ref.ctl("output", "create", "headless", "TEST")
+    ref.ctl("eval", f'hl.monitor({{ output = "TEST", mode = "{size[0]}x{size[1]}", position = "0x0", scale = "1" }})')
+    end = time.time() + 10
+    while time.time() < end:
+        there = [(m["name"], m["width"], m["height"], m["x"], m["y"], m["scale"]) for m in ref.json("monitors")]
+        if there == [("TEST", *size, 0, 0, 1)]:
+            return size
+        for name, *_ in there:
+            if name != "TEST":
+                ref.ctl("eval", f'hl.monitor({{ output = "{name}", disabled = true }})')
+        time.sleep(0.2)
+    sys.exit(f"{ref.name}: no output of its own: {there}")
+
+
+def begin(sides, size):
+    """The same start for all: the output of the C++ one came with workspace 2 if the first was still elsewhere."""
+    for side in sides:
+        side.ctl("dispatch", "hl.dsp.focus({ workspace = 2 })")
+        side.ctl("dispatch", "hl.dsp.focus({ workspace = 1 })")
+        side.ctl("dispatch", f"hl.dsp.cursor.move({{ x = {size[0] // 2}, y = {size[1] // 2} }})")
+
+
 def step(rng, windows, size):
     """One random action: ("open", None) or ("dispatch", code)."""
     direction = rng.choice(["left", "right", "up", "down"])
@@ -96,6 +124,7 @@ def step(rng, windows, size):
         "close": 2 if windows else 0,
         "point": 3, "focus": 5, "swap": 3, "move": 3, "layout": 8, "show": 1, "send": 1,
         "resize": 3, "cycle": 2, "order": 1, "relative": 2, "last": 2, "monitor": 1,
+        "float": 5, "place": 3, "nudge": 2, "center": 1, "size": 1,
     }
     kind = rng.choices(list(kinds), kinds.values())[0]
     if kind == "open":
@@ -115,9 +144,14 @@ def step(rng, windows, size):
         "move": f'hl.dsp.window.move({{ direction = "{direction}" }})',
         "show": f"hl.dsp.focus({{ workspace = {rng.randint(1, 3)} }})",
         "resize": f"hl.dsp.window.resize({{ x = {rng.randrange(-150, 151, 50)}, y = {rng.randrange(-150, 151, 50)}, relative = true }})",
-        "cycle": f"hl.dsp.window.cycle_next({{ next = {rng.choice(['true', 'false'])} }})",
+        "cycle": f"hl.dsp.window.cycle_next({{ next = {rng.choice(['true', 'false'])}{rng.choice(['', '', ', tiled = true', ', floating = true'])} }})",
+        "float": f"hl.dsp.window.float({{ {rng.choice(['', '', '', 'action = \"enable\"', 'action = \"disable\"'])} }})",
+        "place": f"hl.dsp.window.move({{ x = {rng.randrange(-100, size[0])}, y = {rng.randrange(-100, size[1])} }})",
+        "nudge": f"hl.dsp.window.move({{ x = {rng.randrange(-90, 91, 45)}, y = {rng.randrange(-90, 91, 45)}, relative = true }})",
+        "center": "hl.dsp.window.center()",
+        "size": f"hl.dsp.window.resize({{ x = {rng.randrange(100, size[0])}, y = {rng.randrange(100, size[1])} }})",
         "last": f"hl.dsp.focus({{ {rng.choice(['last', 'last', 'urgent_or_last'])} = true }})",
-        "monitor": f'hl.dsp.focus({{ monitor = "{rng.choice(["+1", "-1", "current", "0"])}" }})',
+        "monitor": f'hl.dsp.focus({{ monitor = "{rng.choice(["+1", "-1", "current"])}" }})',
         "order": f'hl.dsp.window.alter_zorder({{ mode = "{rng.choice(["top", "bottom"])}" }})',
         "relative": f'hl.dsp.focus({{ workspace = "{rng.choice(["m+1", "m-1", "e+1", "e-1", "m~1", "previous", "r-1", "empty"])}" }})',
         "send": f"hl.dsp.window.move({{ workspace = {rng.randint(1, 3)}, follow = {rng.choice(['true', 'false'])} }})",
@@ -139,9 +173,7 @@ def settle(ref, port, count=None):
 def run(ref, port, seed, steps, size):
     rng = random.Random(seed)
     history, count, skipped, closed, differs = [], 0, 0, False, False
-    for side in (ref, port):
-        side.ctl("dispatch", "hl.dsp.focus({ workspace = 1 })")
-        side.ctl("dispatch", f"hl.dsp.cursor.move({{ x = {size[0] // 2}, y = {size[1] // 2} }})")
+    begin((ref, port), size)
     a, b = settle(ref, port, 0)
     for _ in range(steps):
         before = a
@@ -176,6 +208,7 @@ def run(ref, port, seed, steps, size):
                 x, y = a[0].get(title), b[0].get(title)
                 print(f"  {title}: ref {x}" + ("" if x == y else f"   port {y}"))
             print(f"  focus: ref {a[1]} port {b[1]}; workspace: ref {a[2]} port {b[2]}; pointer: ref {a[3]} port {b[3]}")
+            print(f"  from the bottom to the top: ref {a[4]} port {b[4]}")
             return False
     print(f"seed {seed}: the same through {len(history)} steps, {count} windows opened, {skipped} steps left out")
     return True
@@ -204,19 +237,14 @@ def main():
         ref = Side("ref", [o.ref, "--config", str(files / "ref.lua")], {"WAYLAND_DISPLAY": here})
         port = None
         try:
-            end = time.time() + 10
-            while not ref.json("monitors") and time.time() < end:
-                time.sleep(0.1)
-            if not ref.json("monitors"):  # the session around it does not show new windows, when locked say
-                ref.ctl("output", "create", "headless")
             time.sleep(1)
-            m = ref.json("monitors")[0]
+            size = headless(ref, seed)
             if seed == o.first:
-                print(ref.ctl("version").splitlines()[0], f"on {m['name']} {m['width']}x{m['height']} scale {m['scale']}")
+                print(ref.ctl("version").splitlines()[0], "on", ref.env["WAYLAND_DISPLAY"])
                 errors = ref.ctl("configerrors")
                 print(f"config errors of the reference: {errors or 'none'}")
-            port = Side("port", [o.port, "--headless", "--size", f"{m['width']}x{m['height']}", "--config", str(files / "port.lua")])
-            same += run(ref, port, seed, o.steps, (m["width"], m["height"]))
+            port = Side("port", [o.port, "--headless", "--size", "%dx%d" % size, "--config", str(files / "port.lua")])
+            same += run(ref, port, seed, o.steps, size)
         finally:
             ref.stop()
             if port:

@@ -101,7 +101,7 @@ pub fn Tree.closest(t: Tree, p: hypoland.geom.Point, skip: u64) -> Option<u64> {
 pub fn Tree.at(t: Tree, p: hypoland.geom.Point) -> Option<u64> {
     for i in t.order {
         let r = t.nodes[i].rect.rounded()
-        if t.nodes[i].window != 0 && p.x >= r.x && p.y >= r.y && p.x < r.x + r.w && p.y < r.y + r.h {
+        if t.nodes[i].window != 0 && r.holds(p) {
             return .Some(t.nodes[i].window)
         }
     }

@@ -1,0 +1,289 @@
+/// Floating windows: `src/layout/algorithm/floating/default/DefaultFloatingAlgorithm.cpp`, what a client asks for as in
+/// `src/layout/target/WindowTarget.cpp`, and going from one layout to the other as in `src/layout/algorithm/Algorithm.cpp`.
+namespace hypoland.server
+
+/// For a client that asks for nothing.
+const DEFAULT_SIZE: hypoland.geom.Point = hypoland.geom.Point { x: 640.0, y: 400.0 }
+/// `MIN_WINDOW_SIZE`
+const SMALLEST: f64 = 20.0
+
+/// The sizes that a client allows for its window, 0 for any.
+@derive(Copy, Eq)
+pub struct Limits {
+    pub min: hypoland.geom.Point = hypoland.geom.Point {}
+    pub max: hypoland.geom.Point = hypoland.geom.Point {}
+}
+
+/// What a client would like for its window; without a place it goes to the middle.
+@derive(Copy)
+pub struct Desired {
+    at: Option<hypoland.geom.Point> = Option.None
+    pub size: hypoland.geom.Point
+}
+
+/// `geometryHintsFrom`: the limits are for what is inside of the shadows that a client draws itself.
+priv fn smallest(l: Limits, g: hypoland.geom.Rect) -> hypoland.geom.Point {
+    hypoland.geom.Point {
+        x: if l.min.x > 1.0 { std.num.max(l.min.x + g.x, 1.0) } else { 1.0 }
+        y: if l.min.y > 1.0 { std.num.max(l.min.y + g.y, 1.0) } else { 1.0 }
+    }
+}
+
+priv fn largest(l: Limits, g: hypoland.geom.Rect) -> hypoland.geom.Point {
+    let x = if l.max.x > 1.0 { l.max.x + g.x } else { 0.0 }
+    let y = if l.max.y > 1.0 { l.max.y + g.y } else { 0.0 }
+    hypoland.geom.Point { x: if x < 5.0 { std.f64.MAX } else { x }, y: if y < 5.0 { std.f64.MAX } else { y } }
+}
+
+/// `Vector2D::clamp`: a maximum below the minimum does not count.
+priv fn between(p: hypoland.geom.Point, lo: hypoland.geom.Point, hi: hypoland.geom.Point) -> hypoland.geom.Point {
+    hypoland.geom.Point {
+        x: std.num.max(if hi.x >= lo.x { std.num.min(p.x, hi.x) } else { p.x }, lo.x)
+        y: std.num.max(if hi.y >= lo.y { std.num.min(p.y, hi.y) } else { p.y }, lo.y)
+    }
+}
+
+/// The biggest window that a client allows.
+pub fn Surface.max_size(f: Surface) -> hypoland.geom.Point { largest(f.limits, f.geometry ?? hypoland.geom.Rect {}) }
+
+/// A dialog, or one that has only one width or height, does not get tiled: `suggestsFloat`.
+pub fn Surface.wants_to_float(f: Surface) -> bool {
+    let l = f.limits
+    f.above.is_some() || (l.min.x != 0.0 && l.min.y != 0.0 && (l.min.x == l.max.x || l.min.y == l.max.y))
+}
+
+/// `desiredGeometry`.
+pub fn Server.desired(s: Server, i: u64) -> Option<Desired> {
+    let g = s.surfaces[i].geometry ?? hypoland.geom.Rect {}
+    let l = s.surfaces[i].limits
+    let size = hypoland.geom.Point { x: g.w, y: g.h }
+    let known = g.w > 2.0 && g.h > 2.0
+    if !known {
+        let (w, h) = s.surfaces[i].now.size()
+        if w <= 5 || h <= 5 { return .None }
+        size = hypoland.geom.Point { x: w.to_f64(), y: h.to_f64() }
+    }
+    size = between(between(size, smallest(l, g), hypoland.geom.Point { x: std.f64.MAX, y: std.f64.MAX })
+        hypoland.geom.Point { x: SMALLEST, y: SMALLEST }, largest(l, g))
+    let at: Option<hypoland.geom.Point> = .None
+    if known && s.surfaces[i].above is .Some(p) {
+        // in the middle of the window it belongs to
+        if s.window_index(s.surfaces[p].window) is .Some(k) { at = .Some(around(s.windows[k].rect.middle(), size)) }
+    }
+    .Some(Desired { at: at, size: size })
+}
+
+/// The top left corner of something of that size with its middle there.
+priv fn around(middle: hypoland.geom.Point, size: hypoland.geom.Point) -> hypoland.geom.Point {
+    hypoland.geom.Point { x: middle.x - size.x / 2.0, y: middle.y - size.y / 2.0 }
+}
+
+priv fn centered(middle: hypoland.geom.Point, size: hypoland.geom.Point) -> hypoland.geom.Rect {
+    let at = around(middle, size)
+    hypoland.geom.Rect { x: at.x, y: at.y, w: size.x, h: size.y }
+}
+
+/// The work area for floating windows, which has gaps of its own.
+priv fn Server.float_area(s: Server) -> hypoland.geom.Rect {
+    let g = if s.config.float_gaps < 0.0 { s.config.gaps_out } else { s.config.float_gaps }
+    let u = s.usable
+    hypoland.geom.Rect { x: u.x + g, y: u.y + g, w: u.w - 2.0 * g, h: u.h - 2.0 * g }
+}
+
+/// `fitBoxInWorkArea`, with the values of `misc:float_force_onscreen`: 0 leaves it where it is, with 1 some of it has to
+/// be there, with 2 all of it.
+priv fn fit(r: hypoland.geom.Rect, area: hypoland.geom.Rect, border: f64, force: i64) -> hypoland.geom.Rect {
+    if force != 1 && force != 2 { return r }
+    let b = r.grown(border)
+    if force == 2 {
+        b.x = std.num.max(b.x, area.x)
+        b.y = std.num.max(b.y, area.y)
+        if b.x + b.w > area.x + area.w { b.x = area.x + area.w - b.w }
+        if b.y + b.h > area.y + area.h { b.y = area.y + area.h - b.h }
+    } else if !b.overlaps(area) {
+        b.x = std.num.max(b.x, area.x - b.w / 2.0)
+        b.y = std.num.max(b.y, area.y - b.h / 2.0)
+        if b.x > area.x + area.w { b.x = area.x + area.w - b.w / 2.0 }
+        if b.y > area.y + area.h { b.y = area.y + area.h - b.h / 2.0 }
+    }
+    b.grown(0.0 - border)
+}
+
+/// Gives a floating window a place, in whole pixels: `setPositionGlobal`.
+pub fn Server.place_at(mut s: Server, id: u64, to: hypoland.geom.Rect) {
+    let .Some(k) = s.window_index(id) else { return }
+    s.windows[k].box = fit(to, s.float_area(), s.config.border_size.to_f64(), s.config.float_onscreen).rounded()
+}
+
+/// A place for a window that has none: `newTarget`. A window that opens gets the size it asks for.
+pub fn Server.float_new(mut s: Server, id: u64, opens: bool) {
+    let .Some(k) = s.window_index(id) else { return }
+    let area = s.float_area()
+    let want = s.desired(s.windows[k].surface)
+    let size = if want is .Some(d) { d.size } else { DEFAULT_SIZE }
+    let before = s.windows[k].float_size
+    if !opens && before.x > 5.0 && before.y > 5.0 { size = before }
+    let to = centered(area.middle(), size)
+    if want is .Some(d) {
+        if d.at is .Some(p) { to = hypoland.geom.Rect { x: p.x, y: p.y, w: size.x, h: size.y } }
+    }
+    s.windows[k].box = fit(to, area, s.config.border_size.to_f64(), s.config.new_float_onscreen).rounded()
+    s.raise(id, true)
+}
+
+/// Puts a window into the tiled layout of its workspace. If its place there is too large for it, it floats.
+pub fn Server.tile(mut s: Server, id: u64, opens: bool) {
+    let .Some(k) = s.window_index(id) else { return }
+    let to = s.windows[k].workspace
+    let w = s.workspace(to)
+    let target = s.new_target(id, to)
+    target.max = .Some(s.surfaces[s.windows[k].surface].max_size())
+    s.windows[k].floating = !s.workspaces[w].tree.add(target, s.work_area(), s.config.dwindle)
+    if s.windows[k].floating {
+        s.workspaces[w].floats.push(id)
+        s.float_new(id, opens)
+    }
+}
+
+/// Takes a floating window from its workspace, and remembers its size.
+pub fn Server.lift(mut s: Server, id: u64) {
+    let .Some(k) = s.window_index(id) else { return }
+    if s.workspace_index(s.windows[k].workspace) is .Some(w) { s.workspaces[w].floats.retain { f => f != id } }
+    s.windows[k].float_size = hypoland.geom.Point { x: s.windows[k].box.w, y: s.windows[k].box.h }
+}
+
+/// Lets a window float, or tiles it: `changeFloatingMode`.
+pub fn Server.set_floating(mut s: Server, id: u64, floating: bool) {
+    let .Some(k) = s.window_index(id) else { return }
+    if s.windows[k].floating == floating { return }
+    if !floating {
+        s.lift(id)
+        s.tile(id, false)
+    } else {
+        let w = s.workspace(s.windows[k].workspace)
+        let was = (s.workspaces[w].tree.rect_of(id) ?? hypoland.geom.Rect {}).rounded()
+        let _ = s.workspaces[w].tree.remove(id, s.work_area(), s.config.dwindle)
+        s.windows[k].floating = true
+        s.workspaces[w].floats.push(id)
+        let size = s.windows[k].float_size
+        if size.x < 5.0 || size.y < 5.0 {
+            size = if s.desired(s.windows[k].surface) is .Some(d) { d.size } else { DEFAULT_SIZE }
+        }
+        // a window that stays the same would look as if nothing had happened
+        if std.f64.abs(size.x - was.w) < 5.0 && std.f64.abs(size.y - was.h) < 5.0 {
+            size = hypoland.geom.Point { x: size.x + 10.0, y: size.y + 10.0 }
+        }
+        s.place_at(id, centered(was.middle(), size))
+    }
+    if s.window_index(id) is .Some(now) {
+        if s.windows[now].floating { s.raise(id, true) }
+    }
+    s.arrange()
+}
+
+/// Moves a floating window to an edge of the work area: `moveTargetInDirection`.
+pub fn Server.to_edge(mut s: Server, id: u64, dir: hypoland.dwindle.Dir) {
+    let .Some(k) = s.window_index(id) else { return }
+    let (r, a, b) = (s.windows[k].box, s.float_area(), s.config.border_size.to_f64())
+    match dir {
+        .Left => r.x = a.x + b
+        .Right => r.x = a.x + a.w - r.w - b
+        .Up => r.y = a.y + b
+        .Down => r.y = a.y + a.h - r.h - b
+    }
+    s.place_at(id, r)
+    s.arrange()
+}
+
+/// Moves a floating window by `to` or to there. A tiled one stays.
+pub fn Server.move_to(mut s: Server, id: u64, to: hypoland.geom.Point, relative: bool) {
+    let .Some(k) = s.window_index(id) else { return }
+    if !s.windows[k].floating { return }
+    let r = s.windows[k].box
+    if relative {
+        r.x += to.x
+        r.y += to.y
+    } else {
+        r.x = to.x
+        r.y = to.y
+    }
+    s.place_at(id, r)
+    s.arrange()
+}
+
+/// Puts a floating window into the middle of what layers leave free. False if it does not float.
+pub fn Server.center(mut s: Server, id: u64) -> bool {
+    let .Some(k) = s.window_index(id) else { return false }
+    if !s.windows[k].floating { return false }
+    let r = s.windows[k].box
+    s.place_at(id, centered(s.usable.middle(), hypoland.geom.Point { x: r.w, y: r.h }))
+    s.arrange()
+    true
+}
+
+/// After a commit: a floating window is not smaller or larger than its client allows.
+pub fn Server.keep_limits(mut s: Server, i: u64) {
+    let .Some(k) = s.window_index(s.surfaces[i].window) else { return }
+    if !s.windows[k].floating { return }
+    let r = s.windows[k].box
+    let g = s.surfaces[i].geometry ?? hypoland.geom.Rect {}
+    let l = s.surfaces[i].limits
+    let size = between(hypoland.geom.Point { x: r.w, y: r.h }, smallest(l, g), largest(l, g))
+    if size.x == r.w && size.y == r.h { return }
+    s.windows[k].box = centered(r.middle(), size).rounded()
+    s.arrange()
+}
+
+/// The floating window that is nearest in a direction, of those that are not too far off to its side: the other half of
+/// `CWindowQuery::inDirection`.
+pub fn Server.float_toward(s: Server, a: hypoland.geom.Rect, id: u64, dir: hypoland.dwindle.Dir) -> Option<u64> {
+    let from = a.middle()
+    let narrow = (0.3 * std.f64.PI).to_f32()
+    let found: Option<u64> = .None
+    let nearest = -1i64
+    let best = (2.0 * std.f64.PI).to_f32()
+    for w in s.windows {
+        if w.id == id || !w.floating || w.workspace != s.active { continue }
+        let to = w.rect.middle()
+        let (x, y) = (to.x - from.x, to.y - from.y)
+        let far = std.f64.sqrt(x * x + y * y)
+        let along = match dir {
+            .Left => 0.0 - x
+            .Right => x
+            .Up => 0.0 - y
+            .Down => y
+        }
+        // not a number if both have the same middle, and then none of this is true
+        let angle = std.f64.acos(along / far)
+        if angle > std.f64.HALF_PI { continue }
+        let nearer = best < narrow && far < nearest.to_f64() && angle < narrow.to_f64()
+        if nearer || (angle < best.to_f64() && best > narrow) || nearest == -1 {
+            nearest = far.to_i64()
+            best = angle.to_f32()
+            found = .Some(w.id)
+        }
+    }
+    found
+}
+
+test "what a client allows" {
+    let g = hypoland.geom.Rect { x: 10.0, y: 20.0, w: 300.0, h: 200.0 }
+    let l = Limits { min: hypoland.geom.Point { x: 100.0, y: 1.0 }, max: hypoland.geom.Point { x: 0.0, y: 400.0 } }
+    assert smallest(l, g) == hypoland.geom.Point { x: 110.0, y: 1.0 }
+    assert largest(l, g) == hypoland.geom.Point { x: std.f64.MAX, y: 420.0 }
+    let p = hypoland.geom.Point { x: 5.0, y: 500.0 }
+    assert between(p, smallest(l, g), largest(l, g)) == hypoland.geom.Point { x: 110.0, y: 420.0 }
+    // the maximum is below the minimum
+    let one = hypoland.geom.Point { x: 1.0, y: 1.0 }
+    assert between(p, hypoland.geom.Point { x: 50.0, y: 50.0 }, one) == hypoland.geom.Point { x: 50.0, y: 500.0 }
+}
+
+test "keeping a window on the screen" {
+    let area = hypoland.geom.rect(0.0, 30.0, 1000.0, 700.0)
+    let off = hypoland.geom.rect(900.0, 0.0, 300.0, 200.0)
+    assert fit(off, area, 2.0, 0) == off
+    assert fit(off, area, 2.0, 1) == off
+    assert fit(off, area, 2.0, 2) == hypoland.geom.rect(698.0, 32.0, 300.0, 200.0)
+    let gone = hypoland.geom.rect(2000.0, 100.0, 300.0, 200.0)
+    assert fit(gone, area, 0.0, 1) == hypoland.geom.rect(850.0, 100.0, 300.0, 200.0)
+}

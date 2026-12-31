@@ -107,7 +107,7 @@ priv struct Client {
     at: Vec<i64>
     size: Vec<i64>
     workspace: Ref
-    floating: bool = false
+    floating: bool
     monitor: i64 = 0
     class: str
     title: str
@@ -318,6 +318,7 @@ priv fn client(s: hypoland.server.Server, i: u64) -> Client {
         at: [r.x.to_i64(), r.y.to_i64()]
         size: [r.w.to_i64(), r.h.to_i64()]
         workspace: Ref { id: ws, name: "$ws" }
+        floating: s.windows[i].floating
         class: s.surfaces[surface].app_id.clone()
         title: s.surfaces[surface].title.clone()
         initial_class: s.windows[i].initial_class.clone()
@@ -332,7 +333,7 @@ priv fn client_text(c: Client) -> str {
     std.text.join([
         "Window ${c.stable_id} -> ${c.title}:", "mapped: 1", "hidden: 0", "visible: 1", "acceptsInput: 1"
         "at: ${c.at[0]},${c.at[1]}", "size: ${c.size[0]},${c.size[1]}", "workspace: ${c.workspace.id} (${c.workspace.name})"
-        "floating: 0", "monitor: 0", "class: ${c.class}", "title: ${c.title}", "initialClass: ${c.initial_class}"
+        "floating: ${if c.floating { 1u32 } else { 0u32 }}", "monitor: 0", "class: ${c.class}", "title: ${c.title}", "initialClass: ${c.initial_class}"
         "initialTitle: ${c.initial_title}", "pid: ${c.pid}", "xwayland: 0", "pinned: 0", "pinFullscreened: 0", "fullscreen: 0"
         "fullscreenClient: 0", "fullscreenHandler: ", "allowedOverFullscreen: 0", "grouped: 0", "tags: ", "swallowing: 0"
         "focusHistoryID: ${c.recent}", "inhibitingIdle: 0", "xdgTag: ", "xdgDescription: ", "contentType: none"
@@ -481,10 +482,7 @@ pub fn dispatch(mut s: hypoland.server.Server, c: hypoland.call.Call) -> str nee
         "hl.dsp.cursor.move" => {
             let x = std.num.parse_f64(c.get("x") ?? "") catch { _ => return "error: hl.cursor.move: 'x' and 'y' are required" }
             let y = std.num.parse_f64(c.get("y") ?? "") catch { _ => return "error: hl.cursor.move: 'x' and 'y' are required" }
-            s.pointer = hypoland.geom.Point {
-                x: std.num.clamp(x, 0.0, s.frame.w.to_f64() - 1.0)
-                y: std.num.clamp(y, 0.0, s.frame.h.to_f64() - 1.0)
-            }
+            s.point_to(hypoland.geom.Point { x: x, y: y })
             s.simulate_motion()
             OK
         }
@@ -501,6 +499,12 @@ pub fn dispatch(mut s: hypoland.server.Server, c: hypoland.call.Call) -> str nee
                 }
                 return OK
             }
+            if c.get("x").is_some() && c.get("y").is_some() {
+                let x = std.num.parse_f64(c.get("x") ?? "") catch { _ => return "error: hl.window.move: unrecognized arguments" }
+                let y = std.num.parse_f64(c.get("y") ?? "") catch { _ => return "error: hl.window.move: unrecognized arguments" }
+                if window is .Some(id) { s.move_to(id, hypoland.geom.Point { x: x, y: y }, c.get("relative") == .Some("true")) }
+                return OK
+            }
             let .Some(text) = c.get("workspace") else { return "error: hl.window.move: unrecognized arguments" }
             let .Some(to) = workspace_id(s, text) else { return "error: invalid workspace \"$text\"" }
             if window is .Some(id) { s.send_to(id, to, c.get("follow") != .Some("false")) }
@@ -515,10 +519,25 @@ pub fn dispatch(mut s: hypoland.server.Server, c: hypoland.call.Call) -> str nee
             s.resize_window(id, hypoland.geom.Point { x: x, y: y }, relative)
             OK
         }
+        "hl.dsp.window.float" => {
+            let .Some(id) = window else { return OK }
+            let .Some(i) = s.window_index(id) else { return OK }
+            let want = match c.get("action") ?? "" {
+                "enable" | "on" => true
+                "disable" | "off" => false
+                _ => !s.windows[i].floating
+            }
+            s.set_floating(id, want)
+            OK
+        }
+        "hl.dsp.window.center" => {
+            let .Some(id) = window else { return "info: No floating window found" }
+            if s.center(id) { OK } else { "info: No floating window found" }
+        }
         "hl.dsp.window.cycle_next" => {
-            // there are no floating windows to leave out or to look for
-            if c.get("floating") == .Some("true") && c.get("tiled") != .Some("true") { return OK }
-            if s.after(window, c.get("next") != .Some("false")) is .Some(id) { s.switch_to(id) }
+            let (tiled, floating) = (c.get("tiled") == .Some("true"), c.get("floating") == .Some("true"))
+            let only: Option<bool> = if tiled == floating { .None } else { .Some(floating) }
+            if s.after(window, c.get("next") != .Some("false"), only) is .Some(id) { s.switch_to(id) }
             OK
         }
         "hl.dsp.window.bring_to_top" => {
@@ -626,11 +645,12 @@ priv fn focus(mut s: hypoland.server.Server, c: hypoland.call.Call) -> str {
     }
     if c.get("workspace") is .Some(text) {
         let .Some(id) = workspace_id(s, text) else { return "warning: Bad workspace" }
-        s.show_workspace(id)
+        s.go_to(id)
         return OK
     }
     if c.get("window") is .Some(sel) {
         let .Some(id) = select(s, sel) else { return "error: no window matches \"$sel\"" }
+        if s.window_index(id) is .Some(i) { s.go_to(s.windows[i].workspace) }
         s.focus(id)
         s.warp(id)
         return OK
@@ -692,6 +712,7 @@ priv fn layout(mut s: hypoland.server.Server, message: str) -> str {
         _ => return "error: Unknown dwindle layoutmsg: $message"
     }
     s.arrange()
-    let harmless = id == 0 && (words[0] == "togglesplit" || words[0] == "swapsplit")
+    // without a tiled window that has the focus
+    let harmless = s.workspaces[w].tree.node_of(id).is_none() && (words[0] == "togglesplit" || words[0] == "swapsplit")
     if done || harmless { OK } else { "warning: can't ${words[0]} in the current workspace" }
 }

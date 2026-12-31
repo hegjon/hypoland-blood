@@ -55,6 +55,8 @@ pub struct Seat {
     pub simulated: bool = false
     /// Our clock at the start of this turn of the main loop.
     pub now: u32 = 0
+    /// Whether the pointer was on a layer when it last moved, or as if it had: `m_lastFocusOnLS`.
+    pub on_layer: bool = false
     /// The window that counts as the one under the pointer while the focus goes to it: `m_forcedFocus`.
     pub forced: u64 = 0
 }
@@ -233,9 +235,11 @@ priv fn Server.place(s: Server, i: u64) -> (i64, i64) {
 }
 
 /// The pointer in a surface's coordinates.
-priv fn Server.local(s: Server, i: u64) -> (f64, f64) {
+priv fn Server.local(s: Server, i: u64) -> (f64, f64) { s.local_at(i, s.pointer) }
+
+priv fn Server.local_at(s: Server, i: u64, p: hypoland.geom.Point) -> (f64, f64) {
     let (x, y) = s.place(i)
-    (s.pointer.x - x.to_f64(), s.pointer.y - y.to_f64())
+    (p.x - x.to_f64(), p.y - y.to_f64())
 }
 
 /// The topmost surface of a tree that takes input at a point.
@@ -299,16 +303,9 @@ priv fn Server.under(s: Server) -> Option<Hit> {
 
 /// What is under the pointer of the windows and their popups.
 priv fn Server.window_under(s: Server) -> Option<Hit> {
-    let n = s.popups.len()
-    while n > 0 {
-        n -= 1
-        let i = s.popups[n]
-        if !s.is_shown(i) || s.layer_of(i).is_some() { continue }
-        let (x, y) = s.local(i)
-        let h = hit(s.surfaces, i, x, y)
-        if h.is_some() { return h }
-    }
-    let .Some(id) = s.window_at_pointer() else { return .None }
+    let .Some(id) = s.window_at(s.pointer, 0, true) else { return .None }
+    let popup = s.popup_at(id, s.pointer)
+    if popup.is_some() { return popup }
     let .Some(w) = s.window_index(id) else { return .None }
     let i = s.windows[w].surface
     let (x, y) = s.local(i)
@@ -317,9 +314,38 @@ priv fn Server.window_under(s: Server) -> Option<Hit> {
     .Some(Hit { surface: i, x: x, y: y })
 }
 
-priv fn Server.window_at_pointer(s: Server) -> Option<u64> {
+/// The topmost popup of a window that takes input at a point.
+priv fn Server.popup_at(s: Server, id: u64, p: hypoland.geom.Point) -> Option<Hit> {
+    let n = s.popups.len()
+    while n > 0 {
+        n -= 1
+        let i = s.popups[n]
+        if s.surfaces[s.root_of(i)].window != id { continue }
+        let (x, y) = s.local_at(i, p)
+        let h = hit(s.surfaces, i, x, y)
+        if h.is_some() { return h }
+    }
+    .None
+}
+
+/// The window at a point, with its border and popups: `windowAt`. One can be left out, and those that float.
+pub fn Server.window_at(s: Server, p: hypoland.geom.Point, skip: u64, floats: bool) -> Option<u64> {
+    let border = s.config.border_size.to_f64()
+    let n = if floats { s.windows.len() } else { 0u64 }
+    while n > 0 {
+        n -= 1
+        let id = s.windows[n].id
+        if !s.windows[n].floating || s.windows[n].workspace != s.active || id == skip { continue }
+        if s.windows[n].rect.grown(border).holds(p) || s.popup_at(id, p).is_some() { return .Some(id) }
+    }
+    for i in 0..s.windows.len() {
+        let id = s.windows[i].id
+        if s.windows[i].floating || s.windows[i].workspace != s.active || id == skip { continue }
+        if s.popup_at(id, p).is_some() { return .Some(id) }
+    }
     let .Some(w) = s.workspace_index(s.active) else { return .None }
-    s.workspaces[w].tree.at(s.pointer)
+    let found = s.workspaces[w].tree.at(p)
+    if found == .Some(skip) { .None } else { found }
 }
 
 @derive(Copy)
@@ -380,6 +406,7 @@ priv fn Server.hover(mut s: Server, ms: u32, why: Why) {
     }
 
     let window = s.surfaces[s.root_of(h.surface)].window
+    if !(why is .Changed) { s.seat.on_layer = window == 0 }
     let (w, height) = s.surfaces[h.surface].now.size()
     s.seat.inside = h.x >= 0.0 && h.y >= 0.0 && h.x < w.to_f64() && h.y < height.to_f64()
     let follow = s.config.follow_mouse
@@ -395,6 +422,8 @@ priv fn Server.hover(mut s: Server, ms: u32, why: Why) {
         let nothing = s.current == 0 && s.seat.layer.is_none() && !(why is .Changed)
         if why is .Clicked || (follow == 1 && (follows || nothing)) {
             if allow { s.focus(window) }
+        } else if follow != 1 && !(why is .Changed) && s.changes_style(window) {
+            if follow != 3 && allow { s.focus(window) }
         } else if follow == 0 {
             // the pointer stays with the window that has the focus, but does not move in it
             return
@@ -405,6 +434,13 @@ priv fn Server.hover(mut s: Server, ms: u32, why: Why) {
     if same && (why is .Changed || why is .Simulated) { return }
     s.seat.at = hypoland.geom.Point { x: h.x, y: h.y }
     s.motion(ms, h)
+}
+
+/// Whether the pointer went from a tiled window to a floating one or back, which can count more than `follow_mouse`.
+priv fn Server.changes_style(s: Server, window: u64) -> bool {
+    let (.Some(from), .Some(to)) = (s.window_index(s.current), s.window_index(window)) else { return false }
+    let floats = s.windows[to].floating
+    (floats && s.config.float_switch == 2) || (floats != s.windows[from].floating && s.config.float_switch != 0)
 }
 
 priv fn Server.motion(mut s: Server, ms: u32, h: Hit) {
@@ -446,6 +482,14 @@ priv fn Server.point_at(mut s: Server, to: Option<u64>) {
             s.send_frame(c, id)
         }
     }
+}
+
+/// Gives the pointer to what has the focus, wherever it is, unless it is on a layer or a popup: `sendMotionEventsToFocused`.
+pub fn Server.point_at_focused(mut s: Server) {
+    if s.seat.over is .Some(i) {
+        if s.surfaces[i].window == 0 { return }
+    }
+    if s.seat.layer is .Some(i) { s.point_at(.Some(i)) } else if s.window_index(s.current) is .Some(w) { s.point_at(.Some(s.windows[w].surface)) }
 }
 
 /// The pointer is somewhere else on the output. `now` is our clock, `ms` the time of the event, which
@@ -502,11 +546,14 @@ pub fn Server.button(mut s: Server, mut p: hypoland.script.Script, ms: u32, butt
     if !down && s.seat.buttons.is_empty() { s.simulate_later() }
     if !pass || was == down { return }
     if down {
-        let w = s.window_at_pointer()
+        let w = s.window_at(s.pointer, 0, true)
         if first && s.config.follow_mouse != 3 && w.is_some() && w != s.focused() {
             let held = std.mem.replace(mut s.seat.buttons, Vec.new<u32>())
             s.hover(ms, .Clicked)
             s.seat.buttons = held
+        }
+        if s.config.follow_mouse != 3 && s.seat.over is .Some(i) {
+            if s.surfaces[i].window != 0 { s.raise(s.surfaces[i].window, true) }
         }
     }
     s.send_button(ms, button, down)

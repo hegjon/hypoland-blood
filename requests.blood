@@ -168,7 +168,7 @@ priv fn Server.dispatch(mut s: Server, c: u64, h: hypoland.wire.Header, body: [u
         .WmBase => s.on_wm_base(c, id, o.version, hypoland.proto.XdgWmBase.decode(op, mut r, mut fds)?)?
         .Positioner { at } => s.on_positioner(c, id, at, hypoland.proto.XdgPositioner.decode(op, mut r, mut fds)?)?
         .XdgSurface { at } => s.on_xdg_surface(c, id, at, o.version, hypoland.proto.XdgSurface.decode(op, mut r, mut fds)?)?
-        .Toplevel { at } => s.on_toplevel(c, id, at, hypoland.proto.XdgToplevel.decode(op, mut r, mut fds)?)
+        .Toplevel { at } => s.on_toplevel(c, id, at, hypoland.proto.XdgToplevel.decode(op, mut r, mut fds)?)?
         .Popup { at } => s.on_popup(c, id, at, hypoland.proto.XdgPopup.decode(op, mut r, mut fds)?)?
         .XdgOutputManager => match hypoland.proto.ZxdgOutputManagerV1.decode(op, mut r, mut fds)? {
             .Destroy => s.forget(c, id)
@@ -605,6 +605,7 @@ priv fn Server.apply(mut s: Server, i: u64) {
     s.release_dma(gone)
     let (new_w, new_h) = s.surfaces[i].now.size()
     if moved || w != new_w || h != new_h { s.seat.stale = true }
+    s.surfaces[i].limits = s.surfaces[i].next_limits
     if s.surfaces[i].next_geometry != s.surfaces[i].geometry {
         s.surfaces[i].geometry = s.surfaces[i].next_geometry
         s.dirty = true
@@ -899,10 +900,38 @@ priv fn Server.reset_role(mut s: Server, i: u64) {
     s.surfaces[i].now = Content {}
     s.surfaces[i].geometry = .None
     s.surfaces[i].next_geometry = .None
+    s.surfaces[i].limits = Limits {}
+    s.surfaces[i].next_limits = Limits {}
+    s.surfaces[i].above = .None
+    for k in 0..s.surfaces.len() {
+        if s.surfaces[k].above == .Some(i) { s.surfaces[k].above = .None }
+    }
     s.dirty = true
 }
 
-priv fn Server.on_toplevel(mut s: Server, c: u64, id: u32, i: u64, q: hypoland.proto.XdgToplevel) {
+/// `setNewParent`.
+priv fn Server.set_above(mut s: Server, c: u64, id: u32, i: u64, parent: u32) fails { ProtoError } {
+    let above: Option<u64> = .None
+    if s.object(c, parent) is .Some(o) {
+        if o.kind is .Toplevel { at } { if s.surfaces[at].role_object == parent { above = .Some(at) } }
+    }
+    if above == .Some(i) {
+        fail ProtoError { object: id, code: hypoland.proto.XDG_TOPLEVEL_ERROR_INVALID_PARENT, message: "Parent cannot be self" }
+    }
+    let up = above
+    while up is .Some(k) {
+        if k == i {
+            fail ProtoError {
+                object: id, code: hypoland.proto.XDG_TOPLEVEL_ERROR_INVALID_PARENT
+                message: "Parent cannot be a descendant of itself"
+            }
+        }
+        up = s.surfaces[k].above
+    }
+    s.surfaces[i].above = above
+}
+
+priv fn Server.on_toplevel(mut s: Server, c: u64, id: u32, i: u64, q: hypoland.proto.XdgToplevel) fails { ProtoError } {
     let ours = s.surfaces[i].alive && s.surfaces[i].client == c && s.surfaces[i].role_object == id
     match q {
         .Destroy => {
@@ -911,7 +940,12 @@ priv fn Server.on_toplevel(mut s: Server, c: u64, id: u32, i: u64, q: hypoland.p
         }
         .SetTitle { title } => if ours { s.surfaces[i].title = title.clone() }
         .SetAppId { app_id } => if ours { s.surfaces[i].app_id = app_id.clone() }
-        // floating and fullscreen windows are not ported yet, and tiled ones ignore the rest
+        .SetMinSize { width, height } =>
+            if ours { s.surfaces[i].next_limits.min = hypoland.geom.Point { x: width.to_f64(), y: height.to_f64() } }
+        .SetMaxSize { width, height } =>
+            if ours { s.surfaces[i].next_limits.max = hypoland.geom.Point { x: width.to_f64(), y: height.to_f64() } }
+        .SetParent { parent } => if ours { s.set_above(c, id, i, parent)? }
+        // fullscreen windows are not ported yet
         _ => {}
     }
 }
@@ -926,14 +960,16 @@ priv fn Server.commit_toplevel(mut s: Server, i: u64, ms: u32) {
         if s.surfaces[i].version >= 5 {
             hypoland.proto.XdgToplevel.send_wm_capabilities(mut s.clients[c].out, s.surfaces[i].role_object, [])
         }
-        let r = s.predict()
-        s.configure(i, r.w.to_i64(), r.h.to_i64(), true)
+        let size = if s.surfaces[i].wants_to_float() { hypoland.geom.Point {} } else { s.predict() }
+        s.configure(i, size.x.to_i64(), size.y.to_i64(), false)
     } else if s.surfaces[i].window == 0 && !empty {
         s.map(i, ms)
     } else if s.surfaces[i].window != 0 && empty {
         s.unmap(i)
         s.surfaces[i].configured = false
         s.surfaces[i].sent_w = -1
+    } else {
+        s.keep_limits(i)
     }
 }
 

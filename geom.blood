@@ -43,6 +43,15 @@ pub fn Rect.rounded(r: Rect) -> Rect {
     Rect { x: x, y: y, w: std.f64.round(r.x + r.w - x), h: std.f64.round(r.y + r.h - y) }
 }
 
+/// Larger by that much at every side: `CBox::expand`.
+pub fn Rect.grown(r: Rect, by: f64) -> Rect { Rect { x: r.x - by, y: r.y - by, w: r.w + 2.0 * by, h: r.h + 2.0 * by } }
+
+/// `CBox::containsPoint`.
+pub fn Rect.holds(r: Rect, p: Point) -> bool { p.x >= r.x && p.y >= r.y && p.x < r.x + r.w && p.y < r.y + r.h }
+
+/// Whether two rectangles have anything in common.
+pub fn Rect.overlaps(a: Rect, b: Rect) -> bool { a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h }
+
 /// Whether something can be reserved around `free`, as `CReservedArea` has it: two of its corners have to be on the
 /// output. So layers can reserve more than there is, and leave less than nothing.
 pub fn Rect.can_hold(all: Rect, free: Rect) -> bool {

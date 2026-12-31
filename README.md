@@ -34,6 +34,7 @@ the start. Without one, or with `--software`, it draws on the CPU, and clients c
 | `input.blood`, `c/input.c` | the events of `Session.cpp`, `src/devices/IKeyboard.cpp`, and from `InputManager.cpp` the options of devices |
 | `cursor.blood`, `arrow.blood` | `src/managers/XCursorManager.cpp`, `src/protocols/CursorShape.cpp`, and from `src/render/Renderer.cpp` when the cursor is hidden |
 | `edid.blood` | `SDRMConnector::parseEDID` of aquamarine's `src/backend/drm/DRM.cpp`, and libdisplay-info |
+| `floating.blood` | `src/layout/algorithm/floating/default/DefaultFloatingAlgorithm.cpp`, and from `src/layout/target/WindowTarget.cpp` what a client asks for |
 | `layers.blood` | `src/protocols/LayerShell.cpp`, `src/desktop/view/LayerSurface.cpp`, and from `src/render/Renderer.cpp` where layers go |
 | `popup.blood` | the positioner of `src/protocols/XDGShell.cpp` |
 | `keys.blood` | `src/keybinds`, with the parts of `tests/keybinds` that apply |
@@ -56,8 +57,8 @@ to its end. Omarchy's config of 72 modules loads in about 0.1 s.
 Functions of `hl` that are not ported do nothing, and are listed at the start. Without `--config` no file
 is read, also not `~/.config/hypr/hyprland.lua`.
 
-The dispatchers: `focus`, `window.{close,move,swap,resize,cycle_next,bring_to_top,alter_zorder}`, `layout`,
-`submap`, `cursor.move`, `exec_cmd`, `reload_config`, `exit`, `no_op`. The options are in `config.blood`.
+The dispatchers: `focus`, `window.{close,float,center,move,swap,resize,cycle_next,bring_to_top,alter_zorder}`,
+`layout`, `submap`, `cursor.move`, `exec_cmd`, `reload_config`, `exit`, `no_op`. The options are in `config.blood`.
 Everything else answers with an error.
 
 `hl.bind` takes every flag: chords, sides of modifiers, release, repeating, long presses, click and drag,
@@ -77,7 +78,7 @@ what has changed; gestures, tablets, lid switches, options for one device (`hl.d
 and `emulate_discrete_scroll`; touch,
 the clipboard, dragging, pointer locks and themes of hyprcursor; focus going to what ends up under the pointer
 when the layout changes;
-floating, fullscreen, pinned, grouped and special-workspace windows; the master, scrolling and
+moving and resizing windows with the mouse; fullscreen, pinned, grouped and special-workspace windows; the master, scrolling and
 monocle layouts; more than one output, scaling and
 transforms; layer rules; animations, blur, shadows and rounding; window and workspace rules; XWayland; session
 lock; the event socket (`.socket2.sock`); plugins.
@@ -102,6 +103,7 @@ lock; the event socket (`.socket2.sock`); plugins.
 - `scripts/cursor.py`: the cursor in screenshots that ask for it: themes, shapes, animations, a client's own
   picture, `setcursor` and hiding it.
 - `scripts/edid.py`: the names in broken and odd EDIDs, compared with libdisplay-info.
+- `scripts/floating.py`: dialogs, sizes that a client insists on, what is on top, and where floating windows go.
 - `scripts/lua.py`: configs with modules, errors and commands, and Lua from hyprctl.
 - `scripts/fuzz.py`: many clients sending well-formed messages with random contents. The server must
   not end, hang or leak.

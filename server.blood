@@ -185,13 +185,18 @@ pub struct Surface {
     pub decoration: u32 = 0
     pub viewport: u32 = 0
     pub next_view: View = View {}
+    pub limits: Limits = Limits {}
+    pub next_limits: Limits = Limits {}
+    /// Of a toplevel: the one it is a dialog of.
+    pub above: Option<u64> = Option.None
     pub version: u32 = 0
     pub configured: bool = false
     pub title: str = ""
     pub app_id: str = ""
     pub sent_w: i64 = -1
     pub sent_h: i64 = -1
-    pub sent_active: bool = false
+    /// The states of a toplevel, by their bits.
+    pub sent_states: u32 = 0
     /// 0 while not mapped.
     pub window: u64 = 0
 }
@@ -232,11 +237,18 @@ pub struct Window {
     pub rect: hypoland.geom.Rect
     pub initial_title: str
     pub initial_class: str
+    pub floating: bool = false
+    /// The place of a floating window.
+    pub box: hypoland.geom.Rect = hypoland.geom.Rect {}
+    /// The size it had when it last floated, or that its client asked for.
+    pub float_size: hypoland.geom.Point = hypoland.geom.Point {}
 }
 
 pub struct Workspace {
     pub id: i64
     pub tree: hypoland.dwindle.Tree
+    /// The floating windows, the one that came last at the end.
+    pub floats: Vec<u64> = Vec.new<u64>()
     /// The window that gets the focus when the workspace is shown; it can be gone or moved away.
     pub last: u64 = 0
 }
@@ -245,12 +257,19 @@ pub struct Workspace {
 pub struct Config {
     pub gaps_in: f64 = 5.0
     pub gaps_out: f64 = 20.0
+    /// The same as `gaps_out` if it is less than nothing.
+    pub float_gaps: f64 = 0.0
     pub border_size: i64 = 1
     pub active_border: u32 = 0xffffffff
     pub inactive_border: u32 = 0xff444444
     pub background: u32 = 0xff111111
     pub dwindle: hypoland.dwindle.Options = hypoland.dwindle.Options {}
     pub follow_mouse: i64 = 1
+    /// `input:float_switch_override_focus`
+    pub float_switch: i64 = 1
+    /// How much of a floating window has to stay on the screen, and of one that opens.
+    pub float_onscreen: i64 = 0
+    pub new_float_onscreen: i64 = 2
     pub repeat_rate: i64 = 25
     pub repeat_delay: i64 = 600
     pub keymap: KeymapOptions = KeymapOptions {}
@@ -452,6 +471,7 @@ pub fn Server.destroy_surface(mut s: Server, i: u64) {
     }
     for k in 0..s.surfaces.len() {
         if s.surfaces[k].alive && s.surfaces[k].parent == .Some(i) { s.surfaces[k].parent = .None }
+        if s.surfaces[k].above == .Some(i) { s.surfaces[k].above = .None }
     }
     s.surfaces[i].alive = false
     s.surfaces[i].stack.clear()
@@ -518,8 +538,15 @@ pub fn Server.first_on(s: Server, workspace: i64) -> Option<u64> {
 priv fn Server.candidate(s: Server, workspace: i64) -> Option<u64> {
     if s.last_on(workspace) is .Some(id) { return .Some(id) }
     let .Some(w) = s.workspace_index(workspace) else { return .None }
+    if s.config.follow_mouse == 1 {
+        if s.window_at(s.pointer, 0, true) is .Some(id) { return .Some(id) }
+    }
     let area = s.work_area()
     for v in s.windows {
+        if v.floating && v.workspace == workspace {
+            let r = s.ideal(v.box)
+            if r.x <= 1.0 && r.y <= 1.0 { return .Some(v.id) }
+        }
         if s.workspaces[w].tree.rect_of(v.id) is .Some(r) {
             if hypoland.geom.sticks(r.x, area.x) && hypoland.geom.sticks(r.y, area.y) { return .Some(v.id) }
         }
@@ -571,10 +598,10 @@ pub fn inset(node: hypoland.geom.Rect, area: hypoland.geom.Rect, c: Config) -> h
 }
 
 /// Where a window goes on a workspace: it splits the focused window, or else that at the pointer.
-priv fn Server.new_target(s: Server, window: u64, workspace: i64) -> hypoland.dwindle.New {
+pub fn Server.new_target(s: Server, window: u64, workspace: i64) -> hypoland.dwindle.New {
     let on = hypoland.dwindle.On.Nothing
     if s.window_index(s.current) is .Some(i) {
-        if s.current != window && s.windows[i].workspace == workspace { on = hypoland.dwindle.On.Window { id: s.current } }
+        if s.current != window && s.windows[i].workspace == workspace && !s.windows[i].floating { on = hypoland.dwindle.On.Window { id: s.current } }
     }
     if on == hypoland.dwindle.On.Nothing {
         if s.workspace_index(workspace) is .Some(w) {
@@ -587,14 +614,24 @@ priv fn Server.new_target(s: Server, window: u64, workspace: i64) -> hypoland.dw
     }
 }
 
-/// The size a window would get if it opened now, for its first configure.
-pub fn Server.predict(s: Server) -> hypoland.geom.Rect {
-    let area = s.work_area()
-    let .Some(w) = s.workspace_index(s.active) else { return inset(area, area, s.config) }
-    let tree = s.workspaces[w].tree.clone()
-    let id = s.next_window
-    if !tree.add(s.new_target(id, s.active), area, s.config.dwindle) { return inset(area, area, s.config) }
-    inset(tree.rect_of(id) ?? area, area, s.config)
+/// The size for the first configure of a window: `predictSizeForNewTarget`. It is only half of what the new one will split,
+/// without gaps, and nothing next to a floating window. It matters later on, as the window floats with that size.
+pub fn Server.predict(s: Server) -> hypoland.geom.Point {
+    let next: Option<u64> = .None
+    if s.window_index(s.current) is .Some(i) {
+        if s.windows[i].workspace == s.active { next = .Some(s.current) }
+    }
+    if next.is_none() { next = s.first_on(s.active) }
+    let .Some(id) = next else { return hypoland.geom.Point { x: s.frame.w.to_f64(), y: s.frame.h.to_f64() } }
+    let .Some(w) = s.workspace_index(s.active) else { return hypoland.geom.Point {} }
+    let .Some(n) = s.workspaces[w].tree.node_of(id) else { return hypoland.geom.Point {} }
+    // not in whole pixels
+    let node = s.workspaces[w].tree.nodes[n].rect
+    if node.h * s.config.dwindle.split_width_multiplier.to_f64() > node.w {
+        hypoland.geom.Point { x: node.w, y: node.h / 2.0 }
+    } else {
+        hypoland.geom.Point { x: node.w / 2.0, y: node.h }
+    }
 }
 
 /// Opens a window for a toplevel that got its first content.
@@ -604,18 +641,25 @@ pub fn Server.map(mut s: Server, i: u64, ms: u32) {
     }
     let id = s.next_window
     s.next_window += 1
-    let target = s.new_target(id, s.active)
+    let floating = s.surfaces[i].wants_to_float()
     let w = s.workspace(s.active)
-    let area = s.work_area()
-    let _ = s.workspaces[w].tree.add(target, area, s.config.dwindle)
+    let size = if s.desired(i) is .Some(d) { d.size } else { hypoland.geom.Point {} }
     s.windows.push(Window {
         id: id
         surface: i
         workspace: s.active
-        rect: area
+        rect: hypoland.geom.Rect {}
         initial_title: s.surfaces[i].title.clone()
         initial_class: s.surfaces[i].app_id.clone()
+        floating: floating
+        float_size: size
     })
+    if floating {
+        s.workspaces[w].floats.push(id)
+        s.float_new(id, true)
+    } else {
+        s.tile(id, true)
+    }
     s.surfaces[i].window = id
     // it can be found by direction even if it does not get the focus now
     let older: Vec<u64> = [id]
@@ -629,8 +673,8 @@ pub fn Server.map(mut s: Server, i: u64, ms: u32) {
 pub fn Server.unmap(mut s: Server, i: u64) {
     s.popups.retain { k => k != i }
     s.forget_input(i)
-    // of a window or a popup, C++ does not take it for a movement
-    if s.surfaces[i].role is .Subsurface { s.simulate_later() }
+    // of a window or a popup, C++ does not take it for a movement, nor of one that never had anything to show
+    if s.surfaces[i].role is .Subsurface && !s.surfaces[i].now.is_empty() { s.simulate_later() }
     let id = s.surfaces[i].window
     if id == 0 { return }
     s.leave_output(i)
@@ -638,9 +682,22 @@ pub fn Server.unmap(mut s: Server, i: u64) {
     let area = s.work_area()
     let next: Option<u64> = .None
     for w in 0..s.workspaces.len() {
+        if s.workspaces[w].floats.contains(id) {
+            s.workspaces[w].floats.retain { f => f != id }
+            // the one that had the focus before it
+            for h in s.history {
+                if h == id { continue }
+                if s.window_index(h) is .Some(k) {
+                    if s.windows[k].workspace == s.workspaces[w].id { next = .Some(h) }
+                }
+            }
+            continue
+        }
         let .Some(r) = s.workspaces[w].tree.rect_of(id) else { continue }
         let _ = s.workspaces[w].tree.remove(id, area, s.config.dwindle)
         next = s.workspaces[w].tree.closest(r.middle(), 0)
+        let n = s.workspaces[w].floats.len()
+        if next.is_none() && n > 0 { next = .Some(s.workspaces[w].floats[n - 1]) }
     }
     s.windows.retain { w => w.id != id }
     s.history.retain { h => h != id }
@@ -662,10 +719,19 @@ pub fn Server.workspace(mut s: Server, id: i64) -> u64 {
 /// Workspaces exist while they are shown or have windows.
 priv fn Server.drop_empty(mut s: Server) {
     let active = s.active
-    s.workspaces.retain { w => w.id == active || !w.tree.order.is_empty() }
+    s.workspaces.retain { w => w.id == active || !w.tree.order.is_empty() || !w.floats.is_empty() }
 }
 
-pub fn Server.show_workspace(mut s: Server, id: i64) {
+/// Changes the workspace as a dispatcher does: `Actions::changeWorkspace`.
+pub fn Server.go_to(mut s: Server, id: i64) {
+    if id == s.active { return }
+    s.show_workspace(id)
+    if s.seat.on_layer { return }
+    if s.current != 0 || s.seat.layer.is_some() { s.point_at_focused() } else { s.simulate_motion() }
+}
+
+/// Shows a workspace, and focuses what had the focus there: `CMonitor::changeWorkspace`.
+priv fn Server.show_workspace(mut s: Server, id: i64) {
     if id == s.active { return }
     let _ = s.workspace(id)
     s.release_buttons(s.seat.now)
@@ -679,7 +745,6 @@ pub fn Server.show_workspace(mut s: Server, id: i64) {
     if s.candidate(id) is .Some(w) { s.focus(w) }
     s.drop_empty()
     s.arrange()
-    s.simulate_motion()
 }
 
 /// Focuses a window, and shows its workspace.
@@ -721,10 +786,18 @@ pub fn Server.switch_to(mut s: Server, id: u64) {
     s.seat.forced = 0
 }
 
+/// Puts the pointer somewhere on the screen, or as near to that as it can be: `closestValid`.
+pub fn Server.point_to(mut s: Server, p: hypoland.geom.Point) {
+    s.pointer = hypoland.geom.Point {
+        x: std.num.clamp(p.x, 0.0, s.frame.w.to_f64() - 1.0)
+        y: std.num.clamp(p.y, 0.0, s.frame.h.to_f64() - 1.0)
+    }
+}
+
 /// Puts the pointer in the middle of a window, as every change by a dispatcher does, also if it did not get the focus.
 pub fn Server.warp(mut s: Server, id: u64) {
     if s.window_index(id) is .Some(i) {
-        s.pointer = s.windows[i].rect.middle()
+        s.point_to(s.windows[i].rect.middle())
         s.seat.stale = true
     }
 }
@@ -736,24 +809,32 @@ pub fn Server.send_to(mut s: Server, id: u64, to: i64, follow: bool) {
     if from == to { return }
     let area = s.work_area()
     let was = s.windows[i].rect.middle()
-    if s.workspace_index(from) is .Some(w) { let _ = s.workspaces[w].tree.remove(id, area, s.config.dwindle) }
-    let w = s.workspace(to)
-    let target = s.new_target(id, to)
-    let _ = s.workspaces[w].tree.add(target, area, s.config.dwindle)
-    s.windows[i].workspace = to
+    if s.desired(s.windows[i].surface) is .Some(d) { s.windows[i].float_size = d.size }
+    let w = 0u64
+    if s.windows[i].floating {
+        // it keeps its place
+        s.lift(id)
+        w = s.workspace(to)
+        s.windows[i].workspace = to
+        s.workspaces[w].floats.push(id)
+    } else {
+        if s.workspace_index(from) is .Some(k) { let _ = s.workspaces[k].tree.remove(id, area, s.config.dwindle) }
+        w = s.workspace(to)
+        s.windows[i].workspace = to
+        s.tile(id, false)
+    }
 
     if follow {
         let first = s.first_on(from) ?? 0
         if s.workspace_index(from) is .Some(k) { s.workspaces[k].last = first }
         s.show_workspace(to)
+        s.simulate_motion()
         s.focus(id)
         s.warp(id)
     } else if s.current == id {
         s.current = 0
         s.workspaces[w].last = id
-        let next: Option<u64> = .None
-        if s.workspace_index(from) is .Some(k) { next = s.workspaces[k].tree.at(was) }
-        s.focus(next ?? s.first_on(from) ?? 0)
+        s.focus(s.window_at(was, id, true) ?? s.first_on(from) ?? 0)
     }
     s.drop_empty()
     s.arrange()
@@ -765,24 +846,41 @@ pub fn Server.resize_window(mut s: Server, id: u64, to: hypoland.geom.Point, rel
     let .Some(w) = s.workspace_index(s.windows[i].workspace) else { return }
     let r = s.windows[i].rect
     let delta = if relative { to } else { hypoland.geom.Point { x: to.x - r.w, y: to.y - r.h } }
+    if s.windows[i].floating {
+        // around its middle
+        let b = s.windows[i].box
+        s.place_at(id, hypoland.geom.Rect {
+            x: b.x - delta.x / 2.0, y: b.y - delta.y / 2.0, w: b.w + delta.x, h: b.h + delta.y
+        })
+        s.arrange()
+        return
+    }
     s.workspaces[w].tree.resize(id, delta, hypoland.dwindle.Edges {}, s.work_area(), s.config.dwindle)
     s.arrange()
 }
 
-/// The next or previous window on the workspace, from the bottom to the top of the stack.
-pub fn Server.after(s: Server, id: Option<u64>, forward: bool) -> Option<u64> {
+/// The next or previous window on the workspace, from the bottom to the top of the stack, of all or only of those that
+/// float or do not.
+pub fn Server.after(s: Server, id: Option<u64>, forward: bool, floating: Option<bool>) -> Option<u64> {
     let .Some(from) = id else { return s.first_on(s.active) }
     let .Some(at) = s.window_index(from) else { return .None }
     let n = s.windows.len()
     for k in 1..n {
         let i = (at + if forward { k } else { n - k }) % n
-        if s.windows[i].workspace == s.windows[at].workspace { return .Some(s.windows[i].id) }
+        if s.windows[i].workspace != s.windows[at].workspace { continue }
+        if floating.is_none() || floating == .Some(s.windows[i].floating) { return .Some(s.windows[i].id) }
     }
     .None
 }
 
 /// Puts a window above or below all others.
 pub fn Server.alter_order(mut s: Server, id: u64, top: bool) {
+    s.raise(id, top)
+    s.simulate_motion()
+}
+
+/// The same without looking at what is under the pointer then. Tiled ones stay below those that float.
+pub fn Server.raise(mut s: Server, id: u64, top: bool) {
     let .Some(i) = s.window_index(id) else { return }
     let .Some(w) = s.windows.try_remove(i) else { return }
     let all: Vec<Window> = []
@@ -790,7 +888,7 @@ pub fn Server.alter_order(mut s: Server, id: u64, top: bool) {
     all.append_move(std.mem.replace(mut s.windows, Vec.new<Window>()))
     if top { all.push(w) }
     s.windows = all
-    s.simulate_motion()
+    s.dirty = true
 }
 
 /// The neighbour of a window in a direction that had the focus last (`focus_preferred_method = 0`).
@@ -798,6 +896,7 @@ pub fn Server.toward(s: Server, id: u64, dir: hypoland.dwindle.Dir) -> Option<u6
     let .Some(i) = s.window_index(id) else { return .None }
     // nothing is found on a workspace that is not shown
     if s.windows[i].workspace != s.active { return .None }
+    if s.windows[i].floating { return s.float_toward(s.ideal(s.windows[i].box), id, dir) }
     let .Some(w) = s.workspace_index(s.active) else { return .None }
     let .Some(node) = s.workspaces[w].tree.rect_of(id) else { return .None }
     s.next_to(s.ideal(node), id, dir)
@@ -832,7 +931,12 @@ priv fn Server.next_to(s: Server, a: hypoland.geom.Rect, id: u64, dir: hypoland.
 pub fn Server.across(s: Server, id: u64, dir: hypoland.dwindle.Dir) -> Option<u64> {
     let .Some(i) = s.window_index(id) else { return .None }
     let .Some(w) = s.workspace_index(s.windows[i].workspace) else { return .None }
-    let .Some(r) = s.workspaces[w].tree.rect_of(id) else { return .None }
+    let floating = s.windows[i].floating
+    let r = s.windows[i].box
+    if !floating {
+        let .Some(node) = s.workspaces[w].tree.rect_of(id) else { return .None }
+        r = node
+    }
     let (width, height) = (s.frame.w.to_f64(), s.frame.h.to_f64())
     let whole = if dir is .Left | .Right {
         hypoland.geom.sticks(r.x, 0.0) && hypoland.geom.sticks(r.w, width)
@@ -847,12 +951,16 @@ pub fn Server.across(s: Server, id: u64, dir: hypoland.dwindle.Dir) -> Option<u6
         .Up => hypoland.geom.rect(0.0, height, width, 1.0)
         .Down => hypoland.geom.rect(0.0, -1.0, width, 1.0)
     }
-    s.next_to(edge, id, dir)
+    if floating { s.float_toward(edge, id, dir) } else { s.next_to(edge, id, dir) }
 }
 
 /// Takes a window out of the layout and puts it back at the point just past its edge.
 pub fn Server.move_window(mut s: Server, id: u64, dir: hypoland.dwindle.Dir) {
     let .Some(i) = s.window_index(id) else { return }
+    if s.windows[i].floating {
+        s.to_edge(id, dir)
+        return
+    }
     let .Some(w) = s.workspace_index(s.windows[i].workspace) else { return }
     let .Some(r) = s.workspaces[w].tree.rect_of(id) else { return }
     let area = s.work_area()
@@ -877,8 +985,20 @@ pub fn Server.move_window(mut s: Server, id: u64, dir: hypoland.dwindle.Dir) {
     s.arrange()
 }
 
-/// Two windows of a workspace trade places.
+/// Two windows of a workspace, which both float or do not, trade places.
 pub fn Server.swap(mut s: Server, a: u64, b: u64) {
+    let (.Some(i), .Some(k)) = (s.window_index(a), s.window_index(b)) else { return }
+    if s.windows[i].floating {
+        let (x, y) = (s.windows[i].box, s.windows[k].box)
+        s.place_at(a, y)
+        s.place_at(b, x)
+        if s.workspace_index(s.windows[i].workspace) is .Some(w) {
+            for f in 0..s.workspaces[w].floats.len() {
+                let id = s.workspaces[w].floats[f]
+                s.workspaces[w].floats[f] = if id == a { b } else if id == b { a } else { id }
+            }
+        }
+    }
     for w in 0..s.workspaces.len() { s.workspaces[w].tree.swap_windows(a, b) }
     s.arrange()
 }
@@ -899,8 +1019,11 @@ pub fn Server.arrange(mut s: Server) {
     for i in 0..s.windows.len() {
         let id = s.windows[i].id
         let .Some(w) = s.workspace_index(s.windows[i].workspace) else { continue }
-        let .Some(node) = s.workspaces[w].tree.rect_of(id) else { continue }
-        let r = inset(node, area, s.config)
+        let r = s.windows[i].box
+        if !s.windows[i].floating {
+            let .Some(node) = s.workspaces[w].tree.rect_of(id) else { continue }
+            r = inset(node, area, s.config)
+        }
         s.windows[i].rect = r
         let surface = s.windows[i].surface
         let active = focused == .Some(id) && s.seat.layer.is_none()
@@ -925,19 +1048,30 @@ pub fn Server.resize(mut s: Server, w: i64, h: i64) {
     s.arrange_layers()
 }
 
+/// Tells a client the size and the states of its window.
 pub fn Server.configure(mut s: Server, i: u64, w: i64, h: i64, active: bool) {
     let f = s.surfaces[i].view_state()
-    if f.sent_w == w && f.sent_h == h && f.sent_active == active { return }
+    let tiled = [
+        hypoland.proto.XDG_TOPLEVEL_STATE_TILED_LEFT, hypoland.proto.XDG_TOPLEVEL_STATE_TILED_RIGHT
+        hypoland.proto.XDG_TOPLEVEL_STATE_TILED_TOP, hypoland.proto.XDG_TOPLEVEL_STATE_TILED_BOTTOM
+    ]
+    let on = 0u32
+    if active { on |= 1 << hypoland.proto.XDG_TOPLEVEL_STATE_ACTIVATED }
+    if f.version >= 2 {
+        for t in tiled { on |= 1 << t }
+    }
+    if s.window_index(f.window) is .Some(k) {
+        // so that no client draws a frame of its own
+        on |= 1 << hypoland.proto.XDG_TOPLEVEL_STATE_MAXIMIZED
+        if f.version >= 6 && s.windows[k].workspace != s.active { on |= 1 << hypoland.proto.XDG_TOPLEVEL_STATE_SUSPENDED }
+    }
+    if f.sent_w == w && f.sent_h == h && f.sent_states == on { return }
     s.surfaces[i].sent_w = w
     s.surfaces[i].sent_h = h
-    s.surfaces[i].sent_active = active
+    s.surfaces[i].sent_states = on
     let states: Vec<u8> = []
-    if active { states.push_u32_le(hypoland.proto.XDG_TOPLEVEL_STATE_ACTIVATED) }
-    if f.version >= 2 {
-        states.push_u32_le(hypoland.proto.XDG_TOPLEVEL_STATE_TILED_LEFT)
-        states.push_u32_le(hypoland.proto.XDG_TOPLEVEL_STATE_TILED_RIGHT)
-        states.push_u32_le(hypoland.proto.XDG_TOPLEVEL_STATE_TILED_TOP)
-        states.push_u32_le(hypoland.proto.XDG_TOPLEVEL_STATE_TILED_BOTTOM)
+    for state in 1..16u32 {
+        if on & (1 << state) != 0 { states.push_u32_le(state) }
     }
     let serial = s.next_serial()
     let c = f.client
@@ -953,13 +1087,14 @@ priv struct Sent {
     version: u32
     sent_w: i64
     sent_h: i64
-    sent_active: bool
+    sent_states: u32
+    window: u64
 }
 
 priv fn Surface.view_state(f: Surface) -> Sent {
     Sent {
         client: f.client, xdg: f.xdg, role_object: f.role_object, version: f.version
-        sent_w: f.sent_w, sent_h: f.sent_h, sent_active: f.sent_active
+        sent_w: f.sent_w, sent_h: f.sent_h, sent_states: f.sent_states, window: f.window
     }
 }
 
@@ -969,16 +1104,20 @@ pub fn Server.scene(s: Server) -> Vec<hypoland.render.Op> {
     let ops: Vec<hypoland.render.Op> = [hypoland.render.Op.Fill { area: all, color: 0xff000000 | s.config.background }]
     for level in 0..TOP_LAYER { s.draw_layers(mut ops, level) }
     let focused = s.focused()
+    // the focused one of those that are tiled comes last, and their popups after them
+    let last: Option<u64> = .None
     for i in 0..s.windows.len() {
-        if s.windows[i].workspace != s.active { continue }
-        let clip = hypoland.render.clip_of(s.windows[i].rect)
-        let color = if focused == .Some(s.windows[i].id) { s.config.active_border } else { s.config.inactive_border }
-        hypoland.render.border(mut ops, clip, s.config.border_size, color)
-        let (x, y) = s.origin(s.windows[i].surface)
-        draw_tree(mut ops, s.surfaces, s.windows[i].surface, x, y, clip)
+        if s.windows[i].workspace != s.active || s.windows[i].floating { continue }
+        if focused == .Some(s.windows[i].id) { last = .Some(i) } else { s.draw_window(mut ops, i) }
     }
-    for i in s.popups {
-        if s.is_shown(i) && s.layer_of(i).is_none() { s.draw_at(mut ops, i) }
+    if last is .Some(i) { s.draw_window(mut ops, i) }
+    for i in 0..s.windows.len() {
+        if s.windows[i].workspace == s.active && !s.windows[i].floating { s.draw_popups(mut ops, i) }
+    }
+    for i in 0..s.windows.len() {
+        if s.windows[i].workspace != s.active || !s.windows[i].floating { continue }
+        s.draw_window(mut ops, i)
+        s.draw_popups(mut ops, i)
     }
     for level in TOP_LAYER..4 { s.draw_layers(mut ops, level) }
     for level in 0..4u32 {
@@ -988,6 +1127,20 @@ pub fn Server.scene(s: Server) -> Vec<hypoland.render.Op> {
         }
     }
     ops
+}
+
+priv fn Server.draw_window(s: Server, mut ops: Vec<hypoland.render.Op>, i: u64) {
+    let clip = hypoland.render.clip_of(s.windows[i].rect)
+    let color = if s.focused() == .Some(s.windows[i].id) { s.config.active_border } else { s.config.inactive_border }
+    hypoland.render.border(mut ops, clip, s.config.border_size, color)
+    let (x, y) = s.origin(s.windows[i].surface)
+    draw_tree(mut ops, s.surfaces, s.windows[i].surface, x, y, clip)
+}
+
+priv fn Server.draw_popups(s: Server, mut ops: Vec<hypoland.render.Op>, i: u64) {
+    for k in s.popups {
+        if s.surfaces[s.root_of(k)].window == s.windows[i].id { s.draw_at(mut ops, k) }
+    }
 }
 
 priv fn Server.draw_layers(s: Server, mut ops: Vec<hypoland.render.Op>, level: u32) {

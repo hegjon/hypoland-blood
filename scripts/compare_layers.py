@@ -62,12 +62,13 @@ class Side:
     def state(self):
         for _ in range(3):  # a size, the buffer for it, and what follows from that
             self.client.sync()
-        windows, active, workspace, pointer = self.side.state()
+        windows, active, workspace, pointer, order = self.side.state()
         return {
             "layers": list(layers(self.side).items()),
             "reserved": self.side.json("monitors")[0]["reserved"],
             "sizes": {n: l.size for n, l in self.layers.items()},
             "windows": windows,
+            "order": order,
             "active": active,
             "workspace": workspace,
             "pointer": pointer.strip(),
@@ -88,8 +89,7 @@ def run(ref, port, seed, steps, size):
     rng = random.Random(seed)
     sides = [Side(ref), Side(port)]
     history, count, windows, open_layers = [], 0, 0, []
-    for side in (ref, port):
-        side.ctl("dispatch", f"hl.dsp.cursor.move({{ x = {size[0] // 2}, y = {size[1] // 2} }})")
+    compare.begin((ref, port), size)
     for _ in range(steps):
         kinds = {
             "open": 5 if len(open_layers) < 7 else 0, "change": 6 if open_layers else 0, "close": 2 if open_layers else 0,
@@ -162,19 +162,16 @@ def main():
         files = pathlib.Path(os.environ["XDG_RUNTIME_DIR"]) / "hl-config"
         files.mkdir(exist_ok=True)
         (files / "ref.lua").write_text(config + compare.REF_ONLY)
-        (files / "port.lua").write_text(config + "hl.config({ input = { follow_mouse = 0 } })\n")
+        (files / "port.lua").write_text(config)
         ref = compare.Side("ref", [o.ref, "--config", str(files / "ref.lua")], {"WAYLAND_DISPLAY": here})
         port = None
         try:
             time.sleep(1)
-            if not ref.json("monitors"):
-                ref.ctl("output", "create", "headless")
-                time.sleep(1)
-            m = ref.json("monitors")[0]
+            size = compare.headless(ref, seed)
             if seed == o.first:
-                print(ref.ctl("version").splitlines()[0], f"on {m['name']} {m['width']}x{m['height']} scale {m['scale']}")
-            port = compare.Side("port", [o.port, "--headless", "--size", f"{m['width']}x{m['height']}", "--config", str(files / "port.lua")])
-            same += run(ref, port, seed, o.steps, (m["width"], m["height"]))
+                print(ref.ctl("version").splitlines()[0], "on", ref.env["WAYLAND_DISPLAY"])
+            port = compare.Side("port", [o.port, "--headless", "--size", "%dx%d" % size, "--config", str(files / "port.lua")])
+            same += run(ref, port, seed, o.steps, size)
         finally:
             ref.stop()
             if port:
