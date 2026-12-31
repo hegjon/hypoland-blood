@@ -1,0 +1,307 @@
+/// The Lua half of the `hl` API and of the libraries that the interpreter leaves out. It runs before
+/// anything else in a new state. `host` is `Script.Host` in script.blood.
+namespace hypoland.script
+
+const PRELUDE: str = r##"
+local host, chunks = __host, {}
+__host = nil
+
+-- the interpreter cannot compile while it runs, so script.blood does it: see `need` there
+function __define(key, chunk) chunks[key] = chunk end
+function __broken(key, message) chunks[key] = message end
+
+local function compiled(key)
+  if chunks[key] == nil then host("need", key) end
+  if type(chunks[key]) == "string" then return nil, chunks[key] end
+  return chunks[key]
+end
+
+local function inert(methods)
+  local t = {}
+  for _, name in ipairs(methods or {}) do t[name] = function() end end
+  return t
+end
+
+-- a // b is read as a * __fdiv / b
+local quotient = { __div = function(a, b) return math.floor(a[1] / b) end }
+__fdiv = setmetatable({}, { __mul = function(a) return setmetatable({ a }, quotient) end })
+
+function load(source, name)
+  if type(source) == "function" then
+    local parts = {}
+    for part in source do
+      if part == "" then break end
+      parts[#parts + 1] = part
+    end
+    source = table.concat(parts)
+  end
+  return compiled("=" .. source)
+end
+loadstring = load
+loadfile = compiled
+
+function dofile(path)
+  local chunk, message = compiled(path)
+  if not chunk then error(message, 0) end
+  return chunk()
+end
+
+table.unpack = unpack
+function table.pack(...) return { n = select("#", ...), ... } end
+
+os = {
+  getenv = function(name) return host("getenv", name) end,
+  clock = function() return host("clock") end,
+  time = function(t)
+    if t then error("os.time with a table is not ported", 0) end
+    return host("time")
+  end,
+}
+for _, name in ipairs({ "execute", "remove", "rename" }) do
+  os[name] = function()
+    host("unported", "os." .. name)
+    return nil, "not ported", 1
+  end
+end
+
+local function reader(text)
+  local at, file = 1, {}
+  local function line(keep)
+    if at > #text then return nil end
+    local stop = text:find("\n", at, true)
+    local out = text:sub(at, stop and (keep and stop or stop - 1) or #text)
+    at = (stop or #text) + 1
+    return out
+  end
+  function file:read(what)
+    if type(what) == "number" then
+      if at > #text and what > 0 then return nil end
+      local out = text:sub(at, at + what - 1)
+      at = at + what
+      return out
+    end
+    what = (what or "l"):gsub("^%*", ""):sub(1, 1)
+    if what == "a" then
+      local out = text:sub(at)
+      at = #text + 1
+      return out
+    elseif what == "n" then
+      local from, to = text:find("^%s*[%w.+-]+", at)
+      if not from then return nil end
+      at = to + 1
+      return tonumber(text:sub(from, to))
+    end
+    return line(what == "L")
+  end
+  function file:lines(what) return function() return file:read(what) end end
+  function file:close() return true end
+  function file:seek() error("seek is not ported", 0) end
+  return file
+end
+
+io = {
+  open = function(path, mode)
+    if (mode or "r"):find("[wa+]") then
+      host("unported", "io.open for writing")
+      return nil, path .. ": writing is not ported", 1
+    end
+    local text = host("read", path)
+    if not text then return nil, path .. ": No such file or directory", 2 end
+    return reader(text)
+  end,
+  popen = function(command) return reader(host("popen", command)) end,
+}
+function io.lines(path)
+  local file, message = io.open(path)
+  if not file then error(message, 0) end
+  return file:lines()
+end
+
+package = { loaded = {}, path = host("path"), cpath = "", config = "/\n;\n?\n!\n-\n" }
+
+function package.searchpath(name, path)
+  local file, tried = name:gsub("%.", "/"), {}
+  for template in path:gmatch("[^;]+") do
+    local candidate = template:gsub("?", function() return file end)
+    if host("exists", candidate) then return candidate end
+    tried[#tried + 1] = "\n\tno file '" .. candidate .. "'"
+  end
+  return nil, table.concat(tried)
+end
+
+function require(name)
+  if package.loaded[name] ~= nil then return package.loaded[name] end
+  local file, tried
+  if name:find("^%.?%.?/") or name:find("^~/") then
+    file, tried = host("explicit", name), ""
+  else
+    file, tried = package.searchpath(name, package.path)
+  end
+  if not file then error("module '" .. name .. "' not found:" .. tried, 0) end
+  local chunk, message = compiled(file)
+  local ok, result = false, message
+  if chunk then ok, result = pcall(chunk, name, file) end
+  if not ok then
+    -- the rest of the config still counts
+    host("error", 'require("' .. name .. '"): ' .. tostring(result))
+    return {}
+  end
+  if result ~= nil then
+    package.loaded[name] = result
+  elseif package.loaded[name] == nil then
+    package.loaded[name] = true
+  end
+  return package.loaded[name]
+end
+for _, name in ipairs({ "string", "table", "math", "os", "io", "package" }) do package.loaded[name] = _G[name] end
+
+hl = { dsp = {} }
+
+local function wrong(message)
+  host("error", message)
+end
+
+local MT, factories = "HL.Dispatcher", {}
+local dispatcher = {
+  __metatable = MT,
+  __tostring = function(d) return "HL.Dispatcher(" .. d.name .. ")" end,
+  __call = function() error("dispatcher objects cannot be called directly; use hl.dispatch(dispatcher)", 0) end,
+}
+local function dispatchers(into, prefix, names)
+  for name in names:gmatch("%S+") do
+    into[name] = function(...)
+      return setmetatable({ name = prefix .. name, n = select("#", ...), args = { ... } }, dispatcher)
+    end
+    factories[into[name]] = true
+  end
+end
+dispatchers(hl.dsp, "hl.dsp.", [[exec_cmd exec_raw exit reload_config submap pass send_shortcut send_key_state layout
+  dpms event global force_renderer_reload force_idle release_input_capture focus no_op]])
+for group, names in pairs({
+  cursor = "move_to_corner move",
+  group = "toggle next prev active move_window lock lock_active",
+  window = [[close kill signal float fullscreen fullscreen_state pseudo move swap center cycle_next tag clear_tags
+    toggle_swallow pin bring_to_top alter_zorder set_prop deny_from_group drag resize]],
+  workspace = "rename change_id move swap_monitors toggle_special",
+}) do
+  hl.dsp[group] = {}
+  dispatchers(hl.dsp[group], "hl.dsp." .. group .. ".", names)
+end
+
+-- the reply of a dispatcher is "ok", or a level and a message
+local function result(reply)
+  local level, message = reply:match("^(%a+): (.*)$")
+  if not level then return { ok = true, pass_event = false } end
+  return { ok = false, error = message, level = level }
+end
+
+function hl.dispatch(d)
+  if factories[d] then
+    return wrong("hl.dispatch: dispatcher factory supplied instead of a dispatcher; call the factory first (missing parentheses?)")
+  elseif type(d) == "function" then
+    local ok, value = pcall(d)
+    if not ok then
+      wrong("hl.dispatch: " .. tostring(value))
+      return { ok = false, error = tostring(value), level = "error" }
+    end
+    if value == nil then return result("ok") end
+    return value
+  elseif getmetatable(d) ~= MT then
+    return wrong("hl.dispatch: expected a dispatcher (e.g. hl.dsp.window.close()) or a lua function")
+  end
+  return result(host("dispatch", d.name, unpack(d.args, 1, d.n)))
+end
+
+function hl.config(options)
+  if type(options) ~= "table" then return wrong("hl.config: argument must be a table") end
+  host("config", options)
+end
+
+function hl.get_config(key)
+  local value = host("get_config", (key:gsub(":", ".")))
+  if value == nil then return nil, "unknown config key '" .. key .. "'" end
+  return value
+end
+
+function hl.exec_cmd(command)
+  if type(command) ~= "string" or command == "" then return wrong("hl.exec_cmd: expected command as first argument") end
+  host("exec", command)
+end
+
+function hl.env(name, value) host("env", name, tostring(value)) end
+function hl.version() return host("version") end
+function hl.get_loaded_plugins() return {} end
+function hl.get_cursor_pos() return host("cursor") end
+
+function hl.get_windows() return host("windows") end
+function hl.get_active_window()
+  for _, w in ipairs(host("windows")) do
+    if w.active then return w end
+  end
+end
+function hl.get_window(selector)
+  for _, w in ipairs(host("windows")) do
+    if selector == "address:" .. w.address or selector == "class:" .. w.class or selector == "title:" .. w.title then return w end
+  end
+end
+
+function hl.get_workspaces() return host("workspaces") end
+function hl.get_active_workspace()
+  for _, w in ipairs(host("workspaces")) do
+    if w.active then return w end
+  end
+end
+function hl.get_workspace(id)
+  for _, w in ipairs(host("workspaces")) do
+    if tostring(w.id) == tostring(id) then return w end
+  end
+end
+function hl.get_workspace_windows(id)
+  local found = {}
+  if type(id) == "table" then id = id.id end
+  for _, w in ipairs(host("windows")) do
+    if tostring(w.workspace.id) == tostring(id) then found[#found + 1] = w end
+  end
+  return found
+end
+
+function hl.get_active_monitor() return host("monitor") end
+function hl.get_monitors() return { host("monitor") } end
+function hl.get_monitor(name)
+  local m = host("monitor")
+  if name == m.name or tostring(name) == tostring(m.id) then return m end
+end
+
+local handlers = {}
+function hl.on(event, handler)
+  if type(handler) ~= "function" then error("hl.on: expected a function as second argument", 0) end
+  if event ~= "hyprland.start" then host("unported", 'hl.on("' .. event .. '")') end
+  handlers[event] = handlers[event] or {}
+  table.insert(handlers[event], handler)
+  return inert({ "remove" })
+end
+function __fire(event)
+  for _, handler in ipairs(handlers[event] or {}) do
+    local ok, message = pcall(handler)
+    if not ok then wrong('error in hl.on("' .. event .. '"): ' .. tostring(message)) end
+  end
+end
+
+for name, methods in pairs({
+  bind = "remove set_enabled", unbind = "", define_submap = "", timer = "set_enabled set_timeout",
+  device = "", monitor = "", window_rule = "set_enabled", layer_rule = "set_enabled", workspace_rule = "set_enabled",
+  permission = "", gesture = "", curve = "", animation = "", notification = "dismiss",
+  clear_crashed_lockscreen = "", exec_scheduled_prop_refresh_immediately = "", is_key_down = "",
+}) do
+  local list = {}
+  for method in methods:gmatch("%S+") do list[#list + 1] = method end
+  hl[name] = function()
+    host("unported", "hl." .. name)
+    if #list > 0 then return inert(list) end
+  end
+end
+hl.plugin = {
+  load = function() host("unported", "hl.plugin.load") end,
+  hyprbars = { add_button = function() host("unported", "hl.plugin.hyprbars.add_button") end },
+}
+"##

@@ -26,11 +26,21 @@ with `--size 1920x1080` for the size of the output. It prints the `WAYLAND_DISPL
 | `seat.blood` | `src/managers/SeatManager.cpp`, `src/managers/input/InputManager.cpp`, `src/protocols/core/Seat.cpp` |
 | `host.blood` | `subprojects/aquamarine/src/backend/Wayland.cpp`, with shared memory for dmabufs |
 | `requests.blood` | `src/protocols`: core, xdg-shell, xdg-output, xdg-decoration, viewporter, wlr-screencopy |
-| `ipc.blood` | `src/ipc/s1`: `clients`, `activewindow`, `workspaces`, `activeworkspace`, `monitors`, `cursorpos`, `version`, `dispatch`, `eval`, `--batch`, each also with `-j` |
-| `call.blood`, `config.blood` | `hl.config({...})` and `hl.dsp.*(...)` with literal arguments. There is no Lua |
+| `ipc.blood` | `src/ipc/s1`: `clients`, `activewindow`, `workspaces`, `activeworkspace`, `monitors`, `cursorpos`, `version`, `--batch`, each also with `-j` |
+| `script.blood`, `prelude.blood`, `config.blood` | `src/config/lua`: the config file, `eval`, `repl`, `dispatch`, `reload` and `configerrors` |
 | `render.blood` | `src/render`, in software |
 | `wire.blood`, `proto/` | libwayland and hyprwayland-scanner |
 | `c/` | what Blood's std lacks: descriptors over sockets, client memory, signals |
+
+The config is Lua, run by Blood's own [lua](https://github.com/anomalyco/blood/tree/dev/pkg/lua) package.
+That is 5.1 with a part of the libraries, where Hypoland has all of 5.5: `//` and the newer escapes in
+strings are translated, and `require`, `dofile`, `load`, `package.path`, `os.getenv`, and `io.open` and
+`io.popen` for reading are there. `goto`, `<const>`, bit operators, coroutines and writing files are not. A
+file that is new to a run makes the config start over, so what it starts or sets waits until it has come
+to its end. Omarchy's config of 72 modules loads in about 0.1 s.
+
+Functions of `hl` that are not ported do nothing, and are listed at the start. Without `--config` no file
+is read, also not `~/.config/hypr/hyprland.lua`.
 
 The dispatchers: `focus`, `window.{close,move,swap}`, `layout`, `cursor.move`, `exec_cmd`, `exit`,
 `no_op`. The options are in `config.blood`. Everything else answers with an error.
@@ -53,6 +63,7 @@ lock; the event socket (`.socket2.sock`); plugins.
   own. Also malformed clients, descriptor leaks, idle CPU and clean exit.
 - `scripts/nested.py`: the window, keyboard and mouse, in a compositor that is part of the test and
   strict about the protocol. foot runs inside and writes down what it gets.
+- `scripts/lua.py`: configs with modules, errors and commands, and Lua from hyprctl.
 - `scripts/fuzz.py`: many clients sending well-formed messages with random contents. The server must
   not end, hang or leak.
 - `scripts/clients.py "firefox" "mpv ..."`: which clients get a window with something in it, with

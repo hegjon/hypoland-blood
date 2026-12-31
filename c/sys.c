@@ -143,6 +143,21 @@ int32_t hl_spawn(const char *command) {
     _exit(127);
 }
 
+/* What a command writes, up to the size of the buffer. The compositor stands still meanwhile, as the
+ * C++ does. */
+int64_t hl_output(const char *command, uint8_t *out, size_t len) {
+    sigset_t none, was;
+    sigemptyset(&none);
+    sigprocmask(SIG_SETMASK, &none, &was);
+    FILE *f = popen(command, "re");
+    sigprocmask(SIG_SETMASK, &was, NULL);
+    if (!f)
+        return -1;
+    size_t n = fread(out, 1, len, f);
+    pclose(f);
+    return (int64_t)n;
+}
+
 /* Client memory is read and written with pread and pwrite rather than mapped: a client that
  * shrinks its file then gets an error here, where a mapping would raise SIGBUS. */
 static int transfer(int fd, uint8_t *mem, size_t len, off_t at, int writing) {

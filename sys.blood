@@ -9,6 +9,7 @@ pub extern service Sys {
     fn accept(fd: i32) -> i32 fails { std.os.Errno } = "hl_accept"
     fn peer_pid(fd: i32) -> i32 = "hl_peer_pid"
     fn close(fd: i32) = "hl_close"
+    fn output(command: std.ffi.CStr, mut out: [u8]) -> i64 fails { std.os.Errno } = "hl_output"
     fn dup(fd: i32) -> i32 fails { std.os.Errno } = "hl_dup"
     fn memory(size: i64) -> i32 fails { std.os.Errno } = "hl_memory"
     fn signals() -> i32 fails { std.os.Errno } = "hl_signals"

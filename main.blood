@@ -109,13 +109,8 @@ priv fn run(o: Options) needs { Sys, std.sys.Env, std.sys.Stdio, std.sys.Fs, std
         fail Fatal { message: "XDG_RUNTIME_DIR is not set" }
     }
 
-    let config = hypoland.server.Config {}
-    if !o.config.is_empty() {
-        let text = std.sys.Fs.read_text(o.config) catch { _ => fail Fatal { message: "cannot read ${o.config}" } }
-        for e in hypoland.config.apply(mut config, text) { std.sys.Stdio.eprintln("${o.config}: $e") }
-    }
-
-    let s = hypoland.server.Server.new(o.w, o.h, config)
+    let script = hypoland.script.Script.new(o.config) catch { _ => fail Fatal { message: "cannot start Lua" } }
+    let s = hypoland.server.Server.new(o.w, o.h, hypoland.server.Config {})
     if !o.headless && std.sys.Env.var_non_empty("WAYLAND_DISPLAY") is .Some(other) {
         let fd = connect(if std.text.starts_with(other, "/") { other } else { "$runtime/$other" })?
         s.output = "WL-1"
@@ -152,9 +147,13 @@ priv fn run(o: Options) needs { Sys, std.sys.Env, std.sys.Stdio, std.sys.Fs, std
     setenv("HYPRLAND_INSTANCE_SIGNATURE", instance)?
     setenv("XDG_CURRENT_DESKTOP", "Hyprland")?
     std.sys.Stdio.eprintln("WAYLAND_DISPLAY=$display HYPRLAND_INSTANCE_SIGNATURE=$instance")
+    script.load(mut s)
+    script.fire(mut s, "hyprland.start")
+    for e in script.errors { std.sys.Stdio.eprintln(e) }
+    if !script.unported.is_empty() { std.sys.Stdio.eprintln("not ported: ${std.text.join(script.unported, ", ")}") }
     if !o.exec.is_empty() { spawn(o.exec)? }
 
-    serve(mut s, wayland, ipc, signals) catch { _ => fail Fatal { message: "the event loop failed" } }
+    serve(mut s, mut script, wayland, ipc, signals) catch { _ => fail Fatal { message: "the event loop failed" } }
     for c in 0..s.clients.len() { drop_client(mut s, c) }
     if !s.host.error.is_empty() { fail Fatal { message: "the compositor outside: ${s.host.error}" } }
 }
@@ -165,8 +164,8 @@ priv fn remove_tree(dir: str) needs { std.sys.Fs } {
 
 priv fn readable() -> std.sys.Interest { std.sys.Interest.of(.Readable) }
 
-priv fn serve(mut s: hypoland.server.Server, wayland: i32, ipc: i32, signals: i32)
-    needs { Sys, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
+priv fn serve(mut s: hypoland.server.Server, mut script: hypoland.script.Script, wayland: i32, ipc: i32, signals: i32)
+    needs { Sys, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
     let p = std.sys.Poll.open()?
     std.sys.Poll.register(mut p, wayland, std.sys.Token { raw: WAYLAND }, readable())?
     std.sys.Poll.register(mut p, ipc, std.sys.Token { raw: IPC }, readable())?
@@ -202,7 +201,7 @@ priv fn serve(mut s: hypoland.server.Server, wayland: i32, ipc: i32, signals: i3
                 token => {
                     let c = token - CLIENTS
                     if e.writable { s.clients[c].blocked = false }
-                    if e.readable || e.hangup || e.error { read_client(mut s, c, mut buf, ms) }
+                    if e.readable || e.hangup || e.error { read_client(mut s, mut script, c, mut buf, ms) }
                 }
             }
         }
@@ -253,7 +252,8 @@ priv fn drop_client(mut s: hypoland.server.Server, c: u64) needs { Sys } {
 }
 
 /// Reads once and handles the whole messages; the poller comes back for the rest.
-priv fn read_client(mut s: hypoland.server.Server, c: u64, mut buf: Vec<u8>, ms: u32) needs { Sys } {
+priv fn read_client(mut s: hypoland.server.Server, mut script: hypoland.script.Script, c: u64, mut buf: Vec<u8>, ms: u32)
+    needs { Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     if !s.clients[c].alive || s.clients[c].closing { return }
     let got: Vec<i32> = Vec.filled(28, 0i32)
     let n_fds = 0u32
@@ -272,7 +272,7 @@ priv fn read_client(mut s: hypoland.server.Server, c: u64, mut buf: Vec<u8>, ms:
 
     let input = std.mem.replace(mut s.clients[c].input, Vec.new<u8>())
     if s.clients[c].peer is .Ipc {
-        let reply = hypoland.ipc.answer(mut s, std.text.from_utf8_lossy(input))
+        let reply = hypoland.ipc.answer(mut s, mut script, std.text.from_utf8_lossy(input))
         s.clients[c].out.bytes.push_bytes(reply)
         s.clients[c].closing = true
         return

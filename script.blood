@@ -1,0 +1,570 @@
+/// Lua: the config file, `hyprctl eval` and `hyprctl dispatch`. Follows `src/config/lua`, on Blood's own
+/// `lua` package, which is Lua 5.1 where Hypoland has 5.5: `translate` closes some of that gap.
+///
+/// The package cannot compile a file while it runs one. So `require` of a file that is new ends the
+/// run, the file is compiled, and the run starts over. What a config does is kept in `World` until
+/// it has come to its end once.
+namespace hypoland.script
+
+/// What the functions of the host work on during a run.
+priv struct World {
+    server: hypoland.server.Server
+    /// A config file is being read: what it starts has to wait.
+    loading: bool
+    /// Something has been done that must not be done twice.
+    acted: bool = false
+    /// The file, or `=` and the source, without which the run cannot go on.
+    need: str = ""
+    /// Each is a level and a message.
+    issues: Vec<str> = Vec.new<str>()
+    unported: Vec<str> = Vec.new<str>()
+    prints: Vec<str> = Vec.new<str>()
+    waiting: Vec<Action> = Vec.new<Action>()
+    /// The output of commands, so that they run once however often the config starts over.
+    outputs: Map<str, str>
+    path: str
+}
+
+priv enum Action {
+    Run { command: str }
+    Set { name: str, value: str }
+    Dispatch { call: hypoland.call.Call }
+}
+
+pub struct Script {
+    /// The config file, or nothing.
+    pub file: str
+    /// What `configerrors` tells.
+    pub errors: Vec<str> = Vec.new<str>()
+    /// Parts of the API that the config uses and that do nothing here.
+    pub unported: Vec<str> = Vec.new<str>()
+    vm: lua.Vm
+    /// The files it has loaded.
+    chunks: Vec<lua.Chunk> = Vec.new<lua.Chunk>()
+    outputs: Map<str, str> = Map.new<str, str>()
+}
+
+/// Enough for a large config, and short of a second.
+const LIMITS: lua.Limits = lua.Limits { max_steps: 50_000_000, max_mem_bytes: 268_435_456 }
+/// Files in a config, before it is taken for one that never ends.
+const MAX_CHUNKS: u64 = 1000
+
+pub fn Script.new(file: str) -> Script fails { lua.Error } {
+    Script { file: file.clone(), vm: lua.Vm.with_limits(LIMITS)? }
+}
+
+/// Reads the config file, again if need be. The options start from their defaults.
+pub fn Script.load(mut p: Script, mut s: hypoland.server.Server) needs { hypoland.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    p.errors.clear()
+    p.unported.clear()
+    p.chunks.clear()
+    p.outputs = Map.new<str, str>()
+    let main = if p.file.is_empty() { "" } else { "return dofile(${quote(p.file)})" }
+    let waiting: Vec<Action> = []
+    loop {
+        s.config = hypoland.server.Config {}
+        let r = p.start(mut s, main)
+        if !r.need.is_empty() && p.chunks.len() < MAX_CHUNKS {
+            p.add(r.need)
+            continue
+        }
+        p.errors = r.issues
+        p.unported = r.unported
+        waiting = r.waiting
+        break
+    }
+    for a in waiting {
+        let reply = act(mut s, a)
+        if reply != "ok" { p.errors.push(reply) }
+    }
+    s.update_repeat()
+    s.arrange()
+}
+
+/// A new state that runs `code`.
+priv fn Script.start(mut p: Script, mut s: hypoland.server.Server, code: str) -> World
+    needs { hypoland.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    try {
+        p.vm = lua.Vm.with_limits(LIMITS)?
+        p.vm.register_fn("__host")?
+        let prelude = lua.compile(bytes(PRELUDE), LIMITS)?
+        let r = p.run(mut s, prelude, true)
+        if !r.issues.is_empty() { return r }
+        for c in p.chunks { let _ = p.vm.run(c)? }
+        p.run(mut s, lua.compile(bytes(code), LIMITS)?, true)
+    } catch { lua.Error { message, .. } => {
+        let w = p.world(mut s, true)
+        w.issues.push("error: $message")
+        give_back(mut s, mut w)
+        w
+    } }
+}
+
+/// Compiles a file, or the source after a `=`, for the next run.
+priv fn Script.add(mut p: Script, key: str) needs { std.sys.Fs } {
+    let source: Vec<u8> = []
+    let problem = ""
+    if std.text.starts_with(key, "=") {
+        source = bytes("${key[1..]}")
+    } else {
+        source = std.sys.Fs.read(key) catch { _ => {
+            problem = "cannot open $key"
+            Vec.new<u8>()
+        } }
+    }
+    let name = quote(key)
+    if problem.is_empty() {
+        // on its own first: a stray `end` must not close the function around it
+        let ready = translate(source)
+        let one = try lua.compile(ready, LIMITS)
+        if one is .Err(e) { problem = if std.text.starts_with(key, "=") { e.message.clone() } else { "$key: ${e.message}" } } else {
+            let all: Vec<u8> = bytes("__define($name, function(...) ")
+            all.push_bytes(ready)
+            all.push_bytes(bytes("\nend)"))
+            let whole = try lua.compile(all, LIMITS)
+            match whole {
+                .Ok(c) => {
+                    p.chunks.push(c)
+                    return
+                }
+                .Err(e) => problem = "$key: ${e.message}"
+            }
+        }
+    }
+    let c = lua.compile(bytes("__broken($name, ${quote(problem)})"), LIMITS) catch { _ => return }
+    p.chunks.push(c)
+}
+
+/// `hyprctl eval` and `repl`: `CConfigManager::eval`.
+pub fn Script.eval(mut p: Script, mut s: hypoland.server.Server, code: str, repl: bool) -> str
+    needs { hypoland.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let source = translate(bytes(code))
+    let as_value: Vec<u8> = bytes("return ")
+    if std.text.starts_with(code, "return") { as_value.clear() }
+    as_value.push_bytes(source)
+    let first = try lua.compile(as_value, LIMITS)
+    let chunk = match first {
+        .Ok(c) => c
+        .Err(_) => lua.compile(source, LIMITS) catch { lua.Error { message, .. } => return "error: $message" }
+    }
+    loop {
+        let r = p.run(mut s, chunk, false)
+        if !r.need.is_empty() {
+            if r.acted { return "error: ${r.need} is needed after something was done already; load it first" }
+            if p.chunks.len() >= MAX_CHUNKS { return "error: too many files" }
+            p.add(r.need)
+            let _ = p.vm.run(p.chunks[p.chunks.len() - 1]) catch { lua.Error { message, .. } => return "error: $message" }
+            continue
+        }
+        s.update_repeat()
+        for u in r.unported { r.issues.push("error: $u is not ported") }
+        if repl && r.issues.is_empty() { return std.text.join(r.prints, "\n") }
+        return if r.issues.is_empty() { "ok" } else { std.text.join(r.issues, "\n") }
+    }
+}
+
+/// Calls what the config has set up for an event.
+pub fn Script.fire(mut p: Script, mut s: hypoland.server.Server, event: str)
+    needs { hypoland.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let r = p.eval(mut s, "__fire(${quote(event)})", false)
+    if r != "ok" { p.errors.push(r) }
+}
+
+priv fn Script.world(mut p: Script, mut s: hypoland.server.Server, loading: bool) -> World {
+    let dir = "."
+    for i in 0..p.file.len() {
+        if p.file.byte(i) == '/' { dir = "${p.file[0..i]}" }
+    }
+    World {
+        server: std.mem.replace(mut s, blank())
+        loading: loading
+        outputs: std.mem.replace(mut p.outputs, Map.new<str, str>())
+        path: "$dir/?.lua;$dir/?/init.lua;/usr/share/lua/5.5/?.lua;/usr/share/lua/5.5/?/init.lua"
+    }
+}
+
+/// To hold the place of the real one.
+priv fn blank() -> hypoland.server.Server { hypoland.server.Server.new(1, 1, hypoland.server.Config {}) }
+
+priv fn give_back(mut s: hypoland.server.Server, mut w: World) {
+    s = std.mem.replace(mut w.server, blank())
+}
+
+/// Runs a chunk with the compositor at its disposal.
+priv fn Script.run(mut p: Script, mut s: hypoland.server.Server, chunk: lua.Chunk, loading: bool) -> World
+    needs { hypoland.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let shared = std.sync.Shared.new_mutex(p.world(mut s, loading))
+    let failed = ""
+    let values: Vec<lua.Value> = []
+    provide { Script.Host(shared) } {
+        try { values = p.vm.run_all_with_host(chunk)? } catch { lua.Error { message, .. } => failed = message.clone() }
+    }
+    let _ = p.vm.take_output()
+    p.vm.collect()
+    let w = std.sync.Shared.with_mutex(shared) { mut w => std.mem.replace(mut w, World { server: blank(), loading: false, outputs: Map.new<str, str>(), path: "" }) }
+    std.sync.Shared.release_mutex(move shared)
+    give_back(mut s, mut w)
+    p.outputs = std.mem.replace(mut w.outputs, Map.new<str, str>())
+    if !failed.is_empty() && w.need.is_empty() { w.issues.push("error: $failed") }
+    if !values.is_empty() {
+        let shown: Vec<str> = []
+        for v in values { shown.push(show(v)) }
+        w.prints.push(std.text.join(shown, "\t"))
+    }
+    w
+}
+
+/// Does what had to wait, or can be done at once.
+priv fn act(mut s: hypoland.server.Server, a: Action) -> str needs { hypoland.Sys } {
+    match a {
+        .Dispatch { call } => hypoland.ipc.dispatch(mut s, call)
+        .Run { command } => hypoland.ipc.exec(command)
+        .Set { name, value } => provide { std.mem.Arena } {
+            try {
+                let _ = hypoland.Sys.setenv(std.ffi.CStr.from_str(name)?, std.ffi.CStr.from_str(value)?)?
+                "ok"
+            } catch { _ => "error: hl.env: cannot set $name" }
+        }
+    }
+}
+
+priv fn World.act(mut w: World, move a: Action) -> str needs { hypoland.Sys } {
+    if w.loading {
+        w.waiting.push(a)
+        return "ok"
+    }
+    w.acted = true
+    let reply = act(mut w.server, a)
+    if reply != "ok" { w.issues.push(reply.clone()) }
+    reply
+}
+
+priv layer Script.Host(shared: view std.sync.Shared<std.sync.Mutex<World>>): lua.Host needs { hypoland.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    fn call(_name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        std.sync.Shared.with_mutex(shared) { mut w => answer(mut w, args)? }
+    }
+    fn print(line: str) {
+        std.sync.Shared.with_mutex(shared) { mut w => w.prints.push(line.clone()) }
+    }
+}
+
+priv fn text(args: [lua.Value], i: u64) -> str fails { lua.Error } {
+    if i < args.len() && args[i] is .Str(_) { return lua.Value.to_str(args[i]) ?? "" }
+    if i < args.len() && args[i] is .Num(_) { return show(args[i]) }
+    fail lua.Error.host("string expected, got ${if i < args.len() { lua.Value.type_name(args[i]) } else { "no value" }}")
+}
+
+priv fn answer(mut w: World, args: [lua.Value]) -> Vec<lua.Value>
+    needs { hypoland.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { lua.Error } {
+    match text(args, 0)? {
+        "need" => {
+            w.need = text(args, 1)?
+            // the one kind of error that pcall lets through
+            fail lua.Error { kind: .Limit, message: "a file has to be compiled" }
+        }
+        "error" => w.issues.push("error: ${text(args, 1)?}")
+        "unported" => {
+            let what = text(args, 1)?
+            if !w.unported.contains(what) { w.unported.push(what) }
+        }
+        "config" => {
+            w.acted = true
+            for e in hypoland.config.apply(mut w.server.config, args[1]) { w.issues.push("error: $e") }
+            if !w.loading { w.server.arrange() }
+        }
+        "get_config" => return [hypoland.config.get(w.server.config, text(args, 1)?)]
+        "dispatch" => return [lua.Value.from_str(w.act(Action.Dispatch { call: call_of(args) }))]
+        "exec" => { let _ = w.act(Action.Run { command: text(args, 1)? }) }
+        "env" => { let _ = w.act(Action.Set { name: text(args, 1)?, value: text(args, 2)? }) }
+        "getenv" => {
+            let name = text(args, 1)?
+            for a in w.waiting {
+                if a is .Set { name: n, value } { if n == name { return [lua.Value.from_str(value)] } }
+            }
+            return [if std.sys.Env.var(name) is .Some(v) { lua.Value.from_str(v) } else { .Nil }]
+        }
+        "clock" => return [.Num(std.sys.Clock.now().to_f64() / 1000000000.0)]
+        "time" => return [lua.Value.from_i64((std.sys.Clock.wall().ns / 1000000000))]
+        "path" => return [lua.Value.from_str(w.path)]
+        "exists" => return [.Bool(is_file(text(args, 1)?))]
+        "explicit" => return [explicit(w.path, text(args, 1)?)]
+        "read" => {
+            let path = text(args, 1)?
+            // a directory can be opened too, and scripts look for one that way
+            let found = try std.sys.Fs.read(path)
+            return [match found {
+                .Ok(bytes) => lua.Value.Str(bytes)
+                .Err(_) => if (std.sys.Fs.exists(path) ?? false) && !is_file(path) { lua.Value.from_str("") } else { .Nil }
+            }]
+        }
+        "popen" => {
+            let command = text(args, 1)?
+            if w.outputs.lookup(command) is .Some(out) { return [lua.Value.from_str(out)] }
+            let out = output(command)
+            w.outputs.insert(command, out.clone())
+            return [lua.Value.from_str(out)]
+        }
+        "version" => return [lua.Value.from_str(hypoland.ipc.VERSION)]
+        "cursor" => return [table([("x", .Num(w.server.pointer.x)), ("y", .Num(w.server.pointer.y))])]
+        "windows" => return [windows(w.server)]
+        "workspaces" => return [workspaces(w.server)]
+        "monitor" => return [monitor(w.server)]
+        what => fail lua.Error.host("no such function: $what")
+    }
+    []
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    // opening a directory works, reading it does not
+    let fd = std.sys.Fs.open(path, .Read) catch { _ => return false }
+    let one = std.bytes.Bytes.new()
+    let ok = (try std.sys.Fs.read_some(fd, mut one)) is .Ok(_)
+    std.sys.Fs.close_quiet(move fd)
+    ok
+}
+
+/// `./name`, `../name`, `/name` and `~/name`, with or without the ending.
+priv fn explicit(path: str, name: str) -> lua.Value needs { std.sys.Fs, std.sys.Env } {
+    let full = name.clone()
+    if std.text.starts_with(name, "~/") { full = "${std.sys.Env.var("HOME") ?? ""}/${name[2..]}" }
+    if std.text.starts_with(name, ".") { full = "${std.text.split(path, "?")[0]}$name" }
+    for end in ["", ".lua", "/init.lua"] {
+        if is_file("$full$end") { return lua.Value.from_str("$full$end") }
+    }
+    .Nil
+}
+
+priv fn output(command: str) -> str needs { hypoland.Sys } {
+    let buf: Vec<u8> = Vec.filled(1048576, 0u8)
+    let n = 0i64
+    provide { std.mem.Arena } {
+        n = try { hypoland.Sys.output(std.ffi.CStr.from_str(command)?, mut buf)? } catch { _ => 0i64 }
+    }
+    std.text.from_utf8_lossy(buf[0..n.to_u64()])
+}
+
+/// The arguments after the name, as the dispatchers want them.
+priv fn call_of(args: [lua.Value]) -> hypoland.call.Call {
+    let c = hypoland.call.Call { name: lua.Value.to_str(args[1]) ?? "", args: [], fields: [] }
+    for i in 2..args.len() {
+        if args[i] is .Table(entries) { fields(entries, "", mut c.fields) } else { c.args.push(show(args[i])) }
+    }
+    c
+}
+
+priv fn fields(entries: Vec<lua.Entry>, prefix: str, mut out: Vec<hypoland.call.Field>) {
+    for e in entries {
+        let key = "$prefix${show(e.key)}"
+        if e.value is .Table(inner) { fields(inner, "$key.", mut out) } else {
+            out.push(hypoland.call.Field { key: key, value: show(e.value) })
+        }
+    }
+}
+
+/// As `tostring`, but for tables and functions.
+pub fn show(v: lua.Value) -> str {
+    match v {
+        .Nil => "nil"
+        .Bool(b) => "$b"
+        .Num(x) => if lua.Value.as_i64(v) is .Some(n) { "$n" } else { "$x" }
+        .Str(b) => std.text.from_utf8_lossy(b)
+        .Table(_) => "table"
+        .Function => "function"
+    }
+}
+
+priv fn bytes(s: str) -> Vec<u8> { std.text.into_bytes(s.clone()).into_vec() }
+
+/// A Lua string literal.
+priv fn quote(s: str) -> str {
+    let out: Vec<u8> = ['"']
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == '\\' || b < 32 { escape(mut out, b) } else { out.push(b) }
+    }
+    out.push('"')
+    std.text.from_utf8_lossy(out)
+}
+
+/// `\ddd`
+priv fn escape(mut out: Vec<u8>, b: u8) {
+    out.push('\\')
+    out.push('0' + b / 100)
+    out.push('0' + b / 10 % 10)
+    out.push('0' + b % 10)
+}
+
+/// What Lua 5.1 does not know of 5.5, where it is easy: `//`, and `\u{..}`, `\x..` and `\z` in strings.
+priv fn translate(s: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        let b = s[i]
+        let comment = b == '-' && i + 1 < n && s[i + 1] == '-'
+        let open = if comment { i + 2 } else { i }
+        if open < n && s[open] == '[' {
+            // `[[`, `[=[` and so on, up to as many `=` again
+            let k = open + 1
+            while k < n && s[k] == '=' { k += 1 }
+            if k < n && s[k] == '[' {
+                let level = k - open - 1
+                let end = k + 1
+                while end < n && !closes(s, end, level) { end += 1 }
+                end = std.num.min(end + level + 2, n)
+                out.push_bytes(s[i..end])
+                i = end
+                continue
+            }
+        }
+        if comment {
+            while i < n && s[i] != '\n' {
+                out.push(s[i])
+                i += 1
+            }
+        } else if b == '"' || b == '\'' {
+            out.push(b)
+            i += 1
+            while i < n && s[i] != b && s[i] != '\n' {
+                if s[i] == '\\' && i + 1 < n { i = escaped(s, i, mut out) } else {
+                    out.push(s[i])
+                    i += 1
+                }
+            }
+            if i < n { out.push(s[i]) }
+            i += 1
+        } else if b == '/' && i + 1 < n && s[i + 1] == '/' {
+            out.push_bytes(bytes("*__fdiv/"))
+            i += 2
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn closes(s: Vec<u8>, at: u64, level: u64) -> bool {
+    if s[at] != ']' || at + level + 1 >= s.len() || s[at + level + 1] != ']' { return false }
+    for k in 0..level {
+        if s[at + 1 + k] != '=' { return false }
+    }
+    true
+}
+
+/// Copies the escape at `at` and returns where it ends.
+priv fn escaped(s: Vec<u8>, at: u64, mut out: Vec<u8>) -> u64 {
+    let n = s.len()
+    let kind = s[at + 1]
+    let i = at + 2
+    if kind == 'z' {
+        while i < n && (s[i] == ' ' || (s[i] >= 9 && s[i] <= 13)) { i += 1 }
+        return i
+    }
+    if kind == 'x' && i + 1 < n && digit(s[i]) < 16 && digit(s[i + 1]) < 16 {
+        escape(mut out, (digit(s[i]) * 16 + digit(s[i + 1])).to_u8())
+        return i + 2
+    }
+    if kind == 'u' && i < n && s[i] == '{' {
+        let c = 0u32
+        i += 1
+        while i < n && digit(s[i]) < 16 && c < 0x110000 {
+            c = c * 16 + digit(s[i])
+            i += 1
+        }
+        if c < 0x80 { escape(mut out, c.to_u8()) } else {
+            if c < 0x800 { escape(mut out, (0xc0 | (c >> 6)).to_u8()) } else {
+                if c < 0x10000 { escape(mut out, (0xe0 | (c >> 12)).to_u8()) } else {
+                    escape(mut out, (0xf0 | ((c >> 18) & 7)).to_u8())
+                    escape(mut out, (0x80 | ((c >> 12) & 63)).to_u8())
+                }
+                escape(mut out, (0x80 | ((c >> 6) & 63)).to_u8())
+            }
+            escape(mut out, (0x80 | (c & 63)).to_u8())
+        }
+        return std.num.min(i + 1, n)
+    }
+    out.push('\\')
+    out.push(kind)
+    i
+}
+
+/// Of a hexadecimal digit, or 16.
+priv fn digit(c: u8) -> u32 {
+    if c >= '0' && c <= '9' { (c - '0').to_u32() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10 }
+    else if c >= 'A' && c <= 'F' { (c - 'A').to_u32() + 10 } else { 16 }
+}
+
+priv fn table(move pairs: Vec<(str, lua.Value)>) -> lua.Value {
+    let entries: Vec<lua.Entry> = []
+    for (k, v) in move pairs { entries.push(lua.Entry { key: lua.Value.from_str(k), value: v }) }
+    .Table(entries)
+}
+
+priv fn list(move values: Vec<lua.Value>) -> lua.Value {
+    let entries: Vec<lua.Entry> = []
+    let i = 0i64
+    for v in move values {
+        i += 1
+        entries.push(lua.Entry { key: lua.Value.from_i64(i), value: v })
+    }
+    .Table(entries)
+}
+
+priv fn number(x: f64) -> lua.Value { .Num(x) }
+
+priv fn text_value(s: str) -> lua.Value { lua.Value.from_str(s) }
+
+priv fn windows(s: hypoland.server.Server) -> lua.Value {
+    let all: Vec<lua.Value> = []
+    for w in s.windows {
+        let r = w.rect
+        let on = w.workspace
+        all.push(table([
+            ("address", text_value("0x${std.text.fmt_hex_u64(w.id, 1)}")), ("mapped", .Bool(true)), ("hidden", .Bool(false))
+            ("class", text_value(s.surfaces[w.surface].app_id)), ("title", text_value(s.surfaces[w.surface].title))
+            ("at", table([("x", number(r.x)), ("y", number(r.y))])), ("size", table([("x", number(r.w)), ("y", number(r.h))]))
+            ("workspace", table([("id", lua.Value.from_i64(on)), ("name", text_value("$on"))]))
+            ("pid", lua.Value.from_i64(s.clients[s.surfaces[w.surface].client].pid.to_i64())), ("floating", .Bool(false))
+            ("pinned", .Bool(false)), ("xwayland", .Bool(false)), ("fullscreen", number(0.0))
+            ("monitor", monitor(s)), ("active", .Bool(s.focused() == .Some(w.id))), ("visible", .Bool(on == s.active))
+        ]))
+    }
+    list(all)
+}
+
+priv fn workspaces(s: hypoland.server.Server) -> lua.Value {
+    let all: Vec<lua.Value> = []
+    for w in s.workspaces {
+        let n = 0i64
+        for x in s.windows { if x.workspace == w.id { n += 1 } }
+        all.push(table([
+            ("id", lua.Value.from_i64(w.id)), ("name", text_value("${w.id}")), ("windows", lua.Value.from_i64(n))
+            ("active", .Bool(w.id == s.active)), ("visible", .Bool(w.id == s.active)), ("special", .Bool(false))
+            ("monitor", monitor(s)), ("is_empty", .Bool(n == 0)), ("tiled_layout", text_value("dwindle"))
+        ]))
+    }
+    list(all)
+}
+
+priv fn monitor(s: hypoland.server.Server) -> lua.Value {
+    let (w, h) = (s.frame.w.to_f64(), s.frame.h.to_f64())
+    table([
+        ("id", number(0.0)), ("name", text_value(s.output)), ("description", text_value(s.description()))
+        ("width", number(w)), ("height", number(h)), ("x", number(0.0)), ("y", number(0.0)), ("scale", number(1.0))
+        ("refresh_rate", number(60.0)), ("transform", number(0.0)), ("focused", .Bool(true)), ("enabled", .Bool(true))
+        ("reserved", table([("top", number(0.0)), ("right", number(0.0)), ("bottom", number(0.0)), ("left", number(0.0))]))
+        ("active_workspace", table([("id", lua.Value.from_i64(s.active)), ("name", text_value("${s.active}"))]))
+        ("position", table([("x", number(0.0)), ("y", number(0.0))])), ("size", table([("width", number(w)), ("height", number(h))]))
+    ])
+}
+
+priv fn translated(s: str) -> str { std.text.from_utf8_lossy(translate(bytes(s))) }
+
+test "what 5.5 has and 5.1 has not" {
+    assert translated("return 7 // 2 -- a // b") == "return 7 *__fdiv/ 2 -- a // b"
+    assert translated("x = \"http://a\\u{e9}\\x41\"") == "x = \"http://a\\195\\169\\065\""
+    assert translated("[==[ a // ]] ]==] // 2") == "[==[ a // ]] ]==] *__fdiv/ 2"
+    assert translated("'it\\'s // ' // 2") == "'it\\'s // ' *__fdiv/ 2"
+    assert translated("'\\u{1F600}\\z   \n  a'") == "'\\240\\159\\152\\128a'"
+}

@@ -1,21 +1,22 @@
 /// The hyprctl socket: `src/ipc/s1`. Replies have the C++'s text, field for field.
 namespace hypoland.ipc
 
-const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.1.0"
 const OK: str = "ok"
 
 @derive(Copy, Eq)
 priv enum Format { Text, Json }
 
 /// Answers what was written to the socket.
-pub fn answer(mut s: hypoland.server.Server, request: str) -> str needs { hypoland.Sys } {
-    if !std.text.starts_with(request, "[[BATCH]]") { return single(mut s, request) }
+pub fn answer(mut s: hypoland.server.Server, mut p: hypoland.script.Script, request: str) -> str
+    needs { hypoland.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if !std.text.starts_with(request, "[[BATCH]]") { return single(mut s, mut p, request) }
     let replies: Vec<str> = []
     let part: Vec<u8> = []
     let i = 9u64
     while i <= request.len() {
         if i == request.len() || request.byte(i) == ';' {
-            replies.push(single(mut s, std.text.trim(std.text.from_utf8_lossy(part))))
+            replies.push(single(mut s, mut p, std.text.trim(std.text.from_utf8_lossy(part))))
             part.clear()
         } else {
             let escaped = request.byte(i) == '\\' && i + 1 < request.len()
@@ -27,7 +28,8 @@ pub fn answer(mut s: hypoland.server.Server, request: str) -> str needs { hypola
     std.text.join(replies, "\n\n\n")
 }
 
-priv fn single(mut s: hypoland.server.Server, request: str) -> str needs { hypoland.Sys } {
+priv fn single(mut s: hypoland.server.Server, mut p: hypoland.script.Script, request: str) -> str
+    needs { hypoland.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     // flags stand before a slash, unless a space comes first
     let f = Format.Text
     let command = request.clone()
@@ -53,13 +55,22 @@ priv fn single(mut s: hypoland.server.Server, request: str) -> str needs { hypol
     }
     if std.text.starts_with(command, "monitors") { return monitor(s, f) }
     if std.text.starts_with(command, "eval ") {
-        let errors = hypoland.config.apply(mut s.config, "${command[5..]}")
-        s.update_repeat()
-        s.arrange()
-        return if errors.is_empty() { OK } else { "error: ${std.text.join(errors, "\n")}" }
+        return p.eval(mut s, "${command[5..]}", false)
     }
-    if std.text.starts_with(command, "dispatch ") { return dispatch(mut s, "${command[9..]}") }
+    if std.text.starts_with(command, "repl ") { return p.eval(mut s, "${command[5..]}", true) }
+    if std.text.starts_with(command, "dispatch ") { return p.eval(mut s, "return hl.dispatch(${command[9..]})", false) }
+    if std.text.starts_with(command, "reload") {
+        p.load(mut s)
+        return OK
+    }
+    if command == "configerrors" { return config_errors(p, f) }
     "unknown request"
+}
+
+priv fn config_errors(p: hypoland.script.Script, f: Format) -> str {
+    let lines: Vec<str> = []
+    for e in p.errors { lines.push(if f == .Json { "\n\t\"${esc(e)}\"" } else { "$e\n" }) }
+    if f == .Json { "[${std.text.join(lines, ",")}\n]\n" } else { std.text.join(lines, "") }
 }
 
 /// The inside of a JSON string.
@@ -200,8 +211,8 @@ priv fn monitor(s: hypoland.server.Server, f: Format) -> str {
     }
 }
 
-priv fn dispatch(mut s: hypoland.server.Server, code: str) -> str needs { hypoland.Sys } {
-    let c = hypoland.call.parse(code) catch { hypoland.call.CallError { message } => return "error: $message" }
+/// Runs a dispatcher and returns "ok", or a level and a message.
+pub fn dispatch(mut s: hypoland.server.Server, c: hypoland.call.Call) -> str needs { hypoland.Sys } {
     let window = target(s, c)
     match c.name {
         "hl.dsp.exit" => {
@@ -255,6 +266,7 @@ priv fn dispatch(mut s: hypoland.server.Server, code: str) -> str needs { hypola
 
 /// The window a dispatcher is for: `window = "address:0x1"`, or the focused one.
 priv fn target(s: hypoland.server.Server, c: hypoland.call.Call) -> Option<u64> {
+    if c.get("window.address") is .Some(address) { return select(s, "address:$address") }
     let .Some(sel) = c.get("window") else { return s.focused() }
     select(s, sel)
 }
@@ -321,7 +333,7 @@ priv fn focus(mut s: hypoland.server.Server, c: hypoland.call.Call) -> str {
     "error: hl.focus: unrecognized arguments. Expected one of: direction, workspace, window"
 }
 
-priv fn exec(command: str) -> str needs { hypoland.Sys } {
+pub fn exec(command: str) -> str needs { hypoland.Sys } {
     provide { std.mem.Arena } {
         let line = std.ffi.CStr.from_str(command) catch { _ => return "error: the command has a NUL" }
         let _ = hypoland.Sys.spawn(line) catch { _ => return "error: cannot start a process" }
