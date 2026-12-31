@@ -201,7 +201,7 @@ def main():
                 print(ref.ctl("version").splitlines()[0], f"on {m['name']} {m['width']}x{m['height']} scale {m['scale']}")
                 errors = ref.ctl("configerrors")
                 print(f"config errors of the reference: {errors or 'none'}")
-            port = Side("port", [o.port, "--size", f"{m['width']}x{m['height']}", "--config", str(files / "port.lua")])
+            port = Side("port", [o.port, "--headless", "--size", f"{m['width']}x{m['height']}", "--config", str(files / "port.lua")])
             same += run(ref, port, seed, o.steps, (m["width"], m["height"]))
         finally:
             ref.stop()

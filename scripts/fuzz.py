@@ -168,7 +168,7 @@ def main():
     run = pathlib.Path(tempfile.mkdtemp(prefix="hl-"))
     log = open(run / "log", "w")
     env = dict(os.environ, XDG_RUNTIME_DIR=str(run))
-    server = subprocess.Popen([ROOT / "build/hypoland", "--size", "640x480"], env=env, stderr=log)
+    server = subprocess.Popen([ROOT / "build/hypoland", "--headless", "--size", "640x480"], env=env, stderr=log)
     path = str(run / "wayland-1")
     while not os.path.exists(path):
         time.sleep(0.02)

@@ -30,6 +30,9 @@ priv fn set(mut c: hypoland.server.Config, key: str, value: str) -> bool {
         "general.col.inactive_border" => color(value, |x| c.inactive_border = x)
         "general.layout" => value == "dwindle"
         "misc.background_color" => color(value, |x| c.background = x)
+        "input.follow_mouse" => number(value, 0.0, 3.0, |x| c.follow_mouse = x.to_i64())
+        "input.repeat_rate" => number(value, 0.0, 200.0, |x| c.repeat_rate = x.to_i64())
+        "input.repeat_delay" => number(value, 0.0, 2000.0, |x| c.repeat_delay = x.to_i64())
         "dwindle.preserve_split" => boolean(value, |x| c.dwindle.preserve_split = x)
         "dwindle.smart_split" => boolean(value, |x| c.dwindle.smart_split = x)
         "dwindle.smart_resizing" => boolean(value, |x| c.dwindle.smart_resizing = x)

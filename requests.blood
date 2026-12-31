@@ -42,8 +42,6 @@ pub fn interface_of(k: Kind) -> str {
     }
 }
 
-pub const OUTPUT_NAME: str = "HEADLESS-1"
-
 /// Handles every whole message in `data` and returns how many bytes that was.
 pub fn Server.receive(mut s: Server, c: u64, data: [u8], mut fds: hypoland.wire.Fds, ms: u32) -> u64
     needs { hypoland.Sys } fails { ProtoError } {
@@ -78,9 +76,7 @@ priv fn Server.dispatch(mut s: Server, c: u64, h: hypoland.wire.Header, body: [u
         .Registry => s.on_registry(c, hypoland.proto.WlRegistry.decode(op, mut r, mut fds)?)?
         .Compositor => s.on_compositor(c, id, o.version, hypoland.proto.WlCompositor.decode(op, mut r, mut fds)?)?
         .Subcompositor => s.on_subcompositor(c, id, hypoland.proto.WlSubcompositor.decode(op, mut r, mut fds)?)?
-        .Region => {
-            if hypoland.proto.WlRegion.decode(op, mut r, mut fds)? is .Destroy { s.forget(c, id) }
-        }
+        .Region => s.on_region(c, id, hypoland.proto.WlRegion.decode(op, mut r, mut fds)?)
         .Shm => s.on_shm(c, id, hypoland.proto.WlShm.decode(op, mut r, mut fds)?)?
         .Pool { at } => s.on_pool(c, id, at, hypoland.proto.WlShmPool.decode(op, mut r, mut fds)?)?
         .Buffer { at } => {
@@ -95,19 +91,42 @@ priv fn Server.dispatch(mut s: Server, c: u64, h: hypoland.wire.Header, body: [u
             s.forget(c, id)
         }
         .Seat => match hypoland.proto.WlSeat.decode(op, mut r, mut fds)? {
-            .GetPointer { id_ } => s.add(c, id_, Kind.InputDevice, o.version)?
-            .GetKeyboard { id_ } => s.add(c, id_, Kind.InputDevice, o.version)?
-            .GetTouch { id_ } => s.add(c, id_, Kind.InputDevice, o.version)?
+            .GetPointer { id_ } => {
+                s.add(c, id_, Kind.Pointer, o.version)?
+                s.new_pointer(c, id_)
+            }
+            .GetKeyboard { id_ } => {
+                s.add(c, id_, Kind.Keyboard, o.version)?
+                s.new_keyboard(c, id_)
+            }
+            .GetTouch { id_ } => s.add(c, id_, Kind.Touch, o.version)?
             .Release => s.forget(c, id)
         }
-        // set_cursor is the only request of an input device with arguments, and there is no cursor yet
-        .InputDevice => if body.is_empty() { s.forget(c, id) }
+        .Pointer => match hypoland.proto.WlPointer.decode(op, mut r, mut fds)? {
+            .SetCursor { surface, hotspot_x, hotspot_y, .. } => {
+                let at: Option<u64> = if surface == 0 { .None } else { .Some(s.surface_of(c, id, surface)?) }
+                s.set_cursor(c, id, at, hotspot_x, hotspot_y)?
+            }
+            .Release => {
+                s.clients[c].pointers.retain { k => k != id }
+                s.forget(c, id)
+            }
+        }
+        .Keyboard => {
+            let _ = hypoland.proto.WlKeyboard.decode(op, mut r, mut fds)?
+            s.clients[c].keyboards.retain { k => k != id }
+            s.forget(c, id)
+        }
+        .Touch => {
+            let _ = hypoland.proto.WlTouch.decode(op, mut r, mut fds)?
+            s.forget(c, id)
+        }
         .DataDeviceManager => match hypoland.proto.WlDataDeviceManager.decode(op, mut r, mut fds)? {
             .CreateDataSource { id_ } => s.add(c, id_, Kind.DataSource, o.version)?
             .GetDataDevice { id_, .. } => s.add(c, id_, Kind.DataDevice, o.version)?
             _ => s.forget(c, id)
         }
-        // copying and dragging start with a serial from an input event, and there is no input yet
+        // copying and dragging are not ported yet
         .DataDevice => if hypoland.proto.WlDataDevice.decode(op, mut r, mut fds)? is .Release { s.forget(c, id) }
         .DataSource => if hypoland.proto.WlDataSource.decode(op, mut r, mut fds)? is .Destroy { s.forget(c, id) }
         .Viewporter => match hypoland.proto.WpViewporter.decode(op, mut r, mut fds)? {
@@ -231,7 +250,7 @@ priv fn Server.on_registry(mut s: Server, c: u64, q: hypoland.proto.WlRegistry) 
         }
         .Output => s.send_output(c, id_, version)
         .Seat => {
-            hypoland.proto.WlSeat.send_capabilities(mut s.clients[c].out, id_, 0)
+            s.send_seat(c, id_)
             if version >= 2 { hypoland.proto.WlSeat.send_name(mut s.clients[c].out, id_, "Hypoland") }
         }
         _ => {}
@@ -239,36 +258,43 @@ priv fn Server.on_registry(mut s: Server, c: u64, q: hypoland.proto.WlRegistry) 
 }
 
 priv fn Server.send_output(mut s: Server, c: u64, id: u32, version: u32) {
-    let w = s.frame.w.to_i32()
-    let h = s.frame.h.to_i32()
-    hypoland.proto.WlOutput.send_geometry(mut s.clients[c].out, id, 0, 0, 0, 0, 0, "Hypoland", "headless", 0)
+    hypoland.proto.WlOutput.send_geometry(mut s.clients[c].out, id, 0, 0, 0, 0, 0, "Hypoland", s.model(), 0)
+    if version >= 4 {
+        hypoland.proto.WlOutput.send_name(mut s.clients[c].out, id, s.output)
+        hypoland.proto.WlOutput.send_description(mut s.clients[c].out, id, s.description())
+    }
+    if version >= 2 { hypoland.proto.WlOutput.send_scale(mut s.clients[c].out, id, 1) }
+    s.send_mode(c, id)
+}
+
+pub fn Server.model(s: Server) -> str { if s.host.on { "wayland" } else { "headless" } }
+
+pub fn Server.description(s: Server) -> str { "Hypoland ${s.model()} output" }
+
+pub fn Server.send_mode(mut s: Server, c: u64, id: u32) {
+    let (w, h) = (s.frame.w.to_i32(), s.frame.h.to_i32())
     // current and preferred
     hypoland.proto.WlOutput.send_mode(mut s.clients[c].out, id, 3, w, h, 60000)
-    if version >= 4 {
-        hypoland.proto.WlOutput.send_name(mut s.clients[c].out, id, OUTPUT_NAME)
-        hypoland.proto.WlOutput.send_description(mut s.clients[c].out, id, "Hypoland headless output")
-    }
-    if version >= 2 {
-        hypoland.proto.WlOutput.send_scale(mut s.clients[c].out, id, 1)
-        hypoland.proto.WlOutput.send_done(mut s.clients[c].out, id)
-    }
+    if s.version_of(c, id) >= 2 { hypoland.proto.WlOutput.send_done(mut s.clients[c].out, id) }
+}
+
+/// Up to version 2; from then on, `wl_output.done` stands for both.
+pub fn Server.send_logical_size(mut s: Server, c: u64, id: u32) {
+    let (w, h) = (s.frame.w.to_i32(), s.frame.h.to_i32())
+    hypoland.proto.ZxdgOutputV1.send_logical_size(mut s.clients[c].out, id, w, h)
+    if s.version_of(c, id) < 3 { hypoland.proto.ZxdgOutputV1.send_done(mut s.clients[c].out, id) }
 }
 
 priv fn Server.new_xdg_output(mut s: Server, c: u64, id: u32, output: u32, version: u32) fails { ProtoError } {
     let .Some(o) = s.object(c, output) else { fail no_object(id, output) }
     s.add(c, id, Kind.XdgOutput, version)?
     hypoland.proto.ZxdgOutputV1.send_logical_position(mut s.clients[c].out, id, 0, 0)
-    hypoland.proto.ZxdgOutputV1.send_logical_size(mut s.clients[c].out, id, s.frame.w.to_i32(), s.frame.h.to_i32())
     if version >= 2 {
-        hypoland.proto.ZxdgOutputV1.send_name(mut s.clients[c].out, id, OUTPUT_NAME)
-        hypoland.proto.ZxdgOutputV1.send_description(mut s.clients[c].out, id, "Hypoland headless output")
+        hypoland.proto.ZxdgOutputV1.send_name(mut s.clients[c].out, id, s.output)
+        hypoland.proto.ZxdgOutputV1.send_description(mut s.clients[c].out, id, s.description())
     }
-    // from version 3 on, wl_output.done stands for both
-    if version < 3 {
-        hypoland.proto.ZxdgOutputV1.send_done(mut s.clients[c].out, id)
-    } else if o.version >= 2 {
-        hypoland.proto.WlOutput.send_done(mut s.clients[c].out, output)
-    }
+    s.send_logical_size(c, id)
+    if version >= 3 && o.version >= 2 { hypoland.proto.WlOutput.send_done(mut s.clients[c].out, output) }
 }
 
 priv fn Server.on_compositor(mut s: Server, c: u64, id: u32, version: u32, q: hypoland.proto.WlCompositor) fails { ProtoError } {
@@ -291,6 +317,23 @@ priv fn Server.on_compositor(mut s: Server, c: u64, id: u32, version: u32, q: hy
             if version >= 6 { hypoland.proto.WlSurface.send_preferred_buffer_scale(mut s.clients[c].out, id_, 1) }
         }
     }
+}
+
+priv fn Server.on_region(mut s: Server, c: u64, id: u32, q: hypoland.proto.WlRegion) {
+    let piece = match q {
+        .Destroy => {
+            let _ = s.clients[c].regions.remove(id)
+            s.forget(c, id)
+            return
+        }
+        .Add { x, y, width, height } =>
+            Piece { add: true, x: x.to_i64(), y: y.to_i64(), w: width.to_i64(), h: height.to_i64() }
+        .Subtract { x, y, width, height } =>
+            Piece { add: false, x: x.to_i64(), y: y.to_i64(), w: width.to_i64(), h: height.to_i64() }
+    }
+    let pieces = s.clients[c].regions.remove(id) ?? Vec.new<Piece>()
+    pieces.push(piece)
+    s.clients[c].regions.insert(id, pieces)
 }
 
 priv fn Server.on_shm(mut s: Server, c: u64, id: u32, q: hypoland.proto.WlShm) needs { hypoland.Sys } fails { ProtoError } {
@@ -384,8 +427,17 @@ priv fn Server.on_surface(mut s: Server, c: u64, id: u32, at: u64, q: hypoland.p
             }
         }
         .Commit => s.commit(c, at)?
-        // hints for the renderer, which draws everything, and for input
-        .Damage { .. } | .DamageBuffer { .. } | .SetOpaqueRegion { .. } | .SetInputRegion { .. } | .Offset { .. } => {}
+        .SetInputRegion { region_: from } => {
+            let area = Area { whole: from == 0 }
+            if from != 0 {
+                let .Some(o) = s.object(c, from) else { fail no_object(id, from) }
+                if o.kind != Kind.Region { fail no_object(id, from) }
+                area.pieces = s.clients[c].regions.lookup(from) ?? Vec.new<Piece>()
+            }
+            s.surfaces[at].pending.input = .Some(area)
+        }
+        // hints for the renderer, which draws everything
+        .Damage { .. } | .DamageBuffer { .. } | .SetOpaqueRegion { .. } | .Offset { .. } => {}
         // above the advertised version
         .GetRelease { .. } => fail ProtoError { object: id, code: 1, message: "no such request" }
     }
@@ -409,7 +461,7 @@ priv fn Server.read_buffer(mut s: Server, c: u64, buffer: u32) -> Content
 
 /// Puts a newer commit on top of an older one.
 pub fn Content.absorb(mut old: Content, move new: Content) {
-    let Content { attached, w, h, opaque, pixels, scale, view, callbacks } = move new
+    let Content { attached, w, h, opaque, pixels, scale, view, input, callbacks } = move new
     if attached {
         old.attached = true
         old.w = w
@@ -419,6 +471,7 @@ pub fn Content.absorb(mut old: Content, move new: Content) {
     }
     if scale != 0 { old.scale = scale }
     if view.is_some() { old.view = view }
+    if input.is_some() { old.input = input }
     for id in callbacks { old.callbacks.push(id) }
 }
 
@@ -445,6 +498,7 @@ priv fn Server.commit(mut s: Server, c: u64, i: u64) needs { hypoland.Sys } fail
     match s.surfaces[i].role {
         .Toplevel => s.commit_toplevel(i)
         .Popup => s.commit_popup(i)
+        .Cursor => s.redraw_cursor(i)
         _ => {}
     }
 }
@@ -497,7 +551,11 @@ priv fn Server.is_synced(s: Server, i: u64) -> bool {
 priv fn Server.apply(mut s: Server, i: u64) {
     let new = std.mem.replace(mut s.surfaces[i].cached, Content {})
     if new.attached || new.view.is_some() { s.dirty = true }
+    let (w, h) = s.surfaces[i].now.size()
+    let moved = new.input.is_some()
     s.surfaces[i].now.absorb(move new)
+    let (new_w, new_h) = s.surfaces[i].now.size()
+    if moved || w != new_w || h != new_h { s.seat.stale = true }
     if s.surfaces[i].next_geometry != s.surfaces[i].geometry {
         s.surfaces[i].geometry = s.surfaces[i].next_geometry
         s.dirty = true
@@ -727,9 +785,15 @@ priv fn Server.configure_popup(mut s: Server, i: u64) {
 }
 
 priv fn Server.commit_popup(mut s: Server, i: u64) {
-    if s.surfaces[i].configured || s.surfaces[i].role_object == 0 { return }
-    s.surfaces[i].configured = true
-    s.configure_popup(i)
+    if s.surfaces[i].role_object == 0 { return }
+    if !s.surfaces[i].configured {
+        s.surfaces[i].configured = true
+        s.configure_popup(i)
+    }
+    let shown = s.popups.contains(i)
+    let empty = s.surfaces[i].now.pixels.is_empty()
+    if !empty && !shown { s.popups.push(i) }
+    if empty && shown { s.unmap(i) }
 }
 
 priv fn Server.on_popup(mut s: Server, c: u64, id: u32, i: u64, q: hypoland.proto.XdgPopup) fails { ProtoError } {
@@ -742,7 +806,7 @@ priv fn Server.on_popup(mut s: Server, c: u64, id: u32, i: u64, q: hypoland.prot
             }
             s.forget(c, id)
         }
-        .Grab { .. } => {}
+        .Grab { .. } => if ours && !s.seat.grab.contains(i) { s.add_grab(i) }
         .Reposition { positioner, token } => {
             let .Some(o) = s.object(c, positioner) else { fail no_object(id, positioner) }
             let .Positioner { at } = o.kind else { fail no_object(id, positioner) }

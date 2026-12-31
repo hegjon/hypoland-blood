@@ -1,0 +1,511 @@
+/// Pointer and keyboard: which surface has them, and what its client is told. Follows
+/// `src/managers/SeatManager.cpp`, `src/protocols/core/Seat.cpp` and `InputManager.cpp`.
+namespace hypoland.server
+
+@derive(Copy, Eq, Show)
+pub struct Mods {
+    pub depressed: u32 = 0
+    pub latched: u32 = 0
+    pub locked: u32 = 0
+    pub group: u32 = 0
+}
+
+/// The picture of the pointer.
+@derive(Copy, Eq, Show)
+pub enum Cursor {
+    Default
+    Hidden
+    Surface { at: u64, x: i32, y: i32 }
+}
+
+pub struct Seat {
+    pub has_pointer: bool = false
+    pub has_keyboard: bool = false
+    /// An XKB keymap in a file, -1 while there is none.
+    pub keymap: i32 = -1
+    pub keymap_size: u32 = 0
+    /// Keys and buttons that are down.
+    pub keys: Vec<u32> = Vec.new<u32>()
+    pub buttons: Vec<u32> = Vec.new<u32>()
+    pub mods: Mods = Mods {}
+    /// The surface that has the pointer, and the one that has the keyboard.
+    pub over: Option<u64> = Option.None
+    pub typing: Option<u64> = Option.None
+    /// Popups that a click elsewhere closes, oldest first.
+    pub grab: Vec<u64> = Vec.new<u64>()
+    /// What the client under the pointer wants it to look like, and whether it is on that client's window.
+    pub cursor: Cursor = Cursor.Default
+    pub inside: bool = false
+    /// Where on its surface the pointer was said to be.
+    pub at: hypoland.geom.Point = hypoland.geom.Point { x: 0.0, y: 0.0 }
+    /// When the pointer last moved by our clock, how far it has since it started to, and the pixel it is on.
+    pub moved_at: u32 = 0
+    pub scrolled_at: u32 = 0
+    pub moved: f64 = 0.0
+    pub pixel: hypoland.geom.Point = hypoland.geom.Point { x: -1.0, y: -1.0 }
+    /// Something may have changed under the pointer.
+    pub stale: bool = false
+}
+
+/// A surface at some point, and that point in its own coordinates.
+@derive(Copy)
+priv struct Hit {
+    surface: u64
+    x: f64
+    y: f64
+}
+
+priv fn capabilities(s: Seat) -> u32 {
+    let c = 0u32
+    if s.has_pointer { c |= hypoland.proto.WL_SEAT_CAPABILITY_POINTER }
+    if s.has_keyboard { c |= hypoland.proto.WL_SEAT_CAPABILITY_KEYBOARD }
+    c
+}
+
+pub fn Server.send_seat(mut s: Server, c: u64, id: u32) {
+    hypoland.proto.WlSeat.send_capabilities(mut s.clients[c].out, id, capabilities(s.seat))
+}
+
+/// Tells every client which devices there are.
+pub fn Server.set_devices(mut s: Server, pointer: bool, keyboard: bool) {
+    if s.seat.has_pointer == pointer && s.seat.has_keyboard == keyboard { return }
+    if !pointer {
+        s.point_at(.None)
+        s.seat.buttons.clear()
+    }
+    if !keyboard { s.release_keys(0) }
+    s.seat.has_pointer = pointer
+    s.seat.has_keyboard = keyboard
+    for c in 0..s.clients.len() {
+        for id in s.objects_of(c, Kind.Seat) { s.send_seat(c, id) }
+    }
+}
+
+/// The ids of a client's objects of a kind.
+pub fn Server.objects_of(s: Server, c: u64, kind: Kind) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    for id in s.clients[c].objects.keys_view() {
+        if s.object(c, id) is .Some(o) {
+            if o.kind == kind { ids.push(id) }
+        }
+    }
+    ids
+}
+
+/// Takes over a keymap file and hands it to every client.
+pub fn Server.set_keymap(mut s: Server, fd: i32, size: u32) needs { hypoland.Sys } {
+    if s.seat.keymap >= 0 { hypoland.Sys.close(s.seat.keymap) }
+    s.seat.keymap = fd
+    s.seat.keymap_size = size
+    for c in 0..s.clients.len() {
+        for id in s.clients[c].keyboards.clone() { s.send_keymap(c, id) }
+    }
+}
+
+priv fn Server.send_keymap(mut s: Server, c: u64, id: u32) needs { hypoland.Sys } {
+    if s.seat.keymap < 0 { return }
+    let fd = hypoland.Sys.dup(s.seat.keymap) catch { _ => return }
+    hypoland.proto.WlKeyboard.send_keymap(
+        mut s.clients[c].out, id, hypoland.proto.WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, fd, s.seat.keymap_size
+    )
+}
+
+pub fn Server.version_of(s: Server, c: u64, id: u32) -> u32 {
+    if s.object(c, id) is .Some(o) { o.version } else { 0 }
+}
+
+pub fn Server.new_keyboard(mut s: Server, c: u64, id: u32) needs { hypoland.Sys } {
+    s.clients[c].keyboards.push(id)
+    s.send_keymap(c, id)
+    s.send_repeat(c, id)
+    if s.seat.typing is .Some(i) {
+        if s.surfaces[i].client == c { s.enter_keyboard(id, i) }
+    }
+}
+
+priv fn Server.send_repeat(mut s: Server, c: u64, id: u32) {
+    if s.version_of(c, id) < 4 { return }
+    let (rate, delay) = (s.config.repeat_rate.to_i32(), s.config.repeat_delay.to_i32())
+    hypoland.proto.WlKeyboard.send_repeat_info(mut s.clients[c].out, id, rate, delay)
+}
+
+/// After a change of the options.
+pub fn Server.update_repeat(mut s: Server) {
+    for c in 0..s.clients.len() {
+        for id in s.clients[c].keyboards.clone() { s.send_repeat(c, id) }
+    }
+}
+
+pub fn Server.new_pointer(mut s: Server, c: u64, id: u32) {
+    s.clients[c].pointers.push(id)
+    if s.seat.over is .Some(i) {
+        if s.surfaces[i].client == c {
+            let (x, y) = s.local(i)
+            s.enter_pointer(id, i, x, y)
+            s.send_frame(c, id)
+        }
+    }
+}
+
+/// `wl_pointer.set_cursor`. Only the client under the pointer has a say.
+pub fn Server.set_cursor(mut s: Server, c: u64, id: u32, surface: Option<u64>, x: i32, y: i32) fails { ProtoError } {
+    if surface is .Some(i) {
+        if !(s.surfaces[i].role is .Nothing | .Cursor) {
+            fail ProtoError { object: id, code: hypoland.proto.WL_POINTER_ERROR_ROLE, message: "the surface has a role" }
+        }
+        s.surfaces[i].role = Role.Cursor
+    }
+    let .Some(over) = s.seat.over else { return }
+    if s.surfaces[over].client != c { return }
+    s.seat.cursor = if surface is .Some(i) { Cursor.Surface { at: i, x: x, y: y } } else { Cursor.Hidden }
+}
+
+/// The cursor to show: the client's on its window, ours in the gaps and on the borders.
+pub fn Server.shown_cursor(s: Server) -> Cursor {
+    if s.seat.inside { s.seat.cursor } else { Cursor.Default }
+}
+
+/// A surface is going away or has nothing to show any more.
+pub fn Server.forget_input(mut s: Server, i: u64) {
+    if s.seat.over == .Some(i) { s.point_at(.None) }
+    if s.seat.typing == .Some(i) { s.type_to(.None) }
+    if s.seat.cursor is .Surface { at, .. } {
+        if at == i { s.seat.cursor = Cursor.Default }
+    }
+    if !s.seat.grab.is_empty() && s.seat.grab[0] == i {
+        // the popup that started the grab: it ends for those on top of it too
+        s.end_grab(i)
+    } else {
+        s.seat.grab.retain { k => k != i }
+    }
+    s.seat.stale = true
+}
+
+/// The popup of a surface wants to be closed by a click elsewhere.
+pub fn Server.add_grab(mut s: Server, i: u64) { s.seat.grab.push(i) }
+
+priv fn Server.end_grab(mut s: Server, but: u64) {
+    let popups = std.mem.replace(mut s.seat.grab, Vec.new<u64>())
+    for i in popups {
+        if i == but || !s.surfaces[i].alive || s.surfaces[i].role_object == 0 { continue }
+        let c = s.surfaces[i].client
+        hypoland.proto.XdgPopup.send_popup_done(mut s.clients[c].out, s.surfaces[i].role_object)
+    }
+}
+
+/// During a grab, only its popups and what they belong to get input.
+priv fn Server.accepts(s: Server, i: u64) -> bool {
+    if s.seat.grab.is_empty() { return true }
+    let shell = i
+    while s.surfaces[shell].role is .Subsurface {
+        let .Some(p) = s.surfaces[shell].parent else { break }
+        shell = p
+    }
+    for k in s.seat.grab {
+        if k == shell || s.surfaces[k].parent == .Some(shell) { return true }
+    }
+    false
+}
+
+/// Where a surface's top left corner is on the output.
+priv fn Server.place(s: Server, i: u64) -> (i64, i64) {
+    if s.surfaces[i].role is .Subsurface {
+        let .Some(p) = s.surfaces[i].parent else { return (0, 0) }
+        let (x, y) = s.place(p)
+        return (x + s.surfaces[i].x, y + s.surfaces[i].y)
+    }
+    s.origin(i)
+}
+
+/// The pointer in a surface's coordinates.
+priv fn Server.local(s: Server, i: u64) -> (f64, f64) {
+    let (x, y) = s.place(i)
+    (s.pointer.x - x.to_f64(), s.pointer.y - y.to_f64())
+}
+
+/// The topmost surface of a tree that takes input at a point.
+priv fn hit(surfaces: Vec<Surface>, i: u64, x: f64, y: f64) -> Option<Hit> {
+    let n = surfaces[i].stack.len()
+    while n > 0 {
+        n -= 1
+        let k = surfaces[i].stack[n]
+        if k != i {
+            let h = hit(surfaces, k, x - surfaces[k].x.to_f64(), y - surfaces[k].y.to_f64())
+            if h.is_some() { return h }
+        } else if surfaces[i].now.takes_input(x, y) {
+            return .Some(Hit { surface: i, x: x, y: y })
+        }
+    }
+    .None
+}
+
+/// What is under the pointer: a popup, or a window with the gaps and borders around it.
+priv fn Server.under(s: Server) -> Option<Hit> {
+    let n = s.popups.len()
+    while n > 0 {
+        n -= 1
+        let i = s.popups[n]
+        if !s.is_shown(i) { continue }
+        let (x, y) = s.local(i)
+        let h = hit(s.surfaces, i, x, y)
+        if h.is_some() { return h }
+    }
+    let .Some(id) = s.window_at_pointer() else { return .None }
+    let .Some(w) = s.window_index(id) else { return .None }
+    let i = s.windows[w].surface
+    let (x, y) = s.local(i)
+    let h = hit(s.surfaces, i, x, y)
+    if h.is_some() { return h }
+    .Some(Hit { surface: i, x: x, y: y })
+}
+
+priv fn Server.window_at_pointer(s: Server) -> Option<u64> {
+    let .Some(w) = s.workspace_index(s.active) else { return .None }
+    s.workspaces[w].tree.at(s.pointer)
+}
+
+priv enum Why { Moved, Clicked, Changed }
+
+/// Gives the pointer, and with `follow_mouse` the focus, to what is under it: `mouseMoveUnified`.
+priv fn Server.hover(mut s: Server, ms: u32, why: Why) {
+    if !s.seat.has_pointer { return }
+    let found = s.under()
+    // while a button is down, everything goes to where it was pressed
+    if !s.seat.buttons.is_empty() && s.seat.over is .Some(i) {
+        let (x, y) = s.local(i)
+        found = .Some(Hit { surface: i, x: x, y: y })
+    }
+    if found is .Some(h) {
+        if !s.accepts(h.surface) {
+            if why is .Clicked {
+                s.end_grab(std.u64.MAX)
+            } else {
+                found = .None
+                if s.seat.over is .Some(i) {
+                    let (x, y) = s.local(i)
+                    found = .Some(Hit { surface: i, x: x, y: y })
+                }
+            }
+        }
+    }
+    let .Some(h) = found else {
+        s.seat.inside = false
+        s.point_at(.None)
+        return
+    }
+
+    let window = s.surfaces[s.root_of(h.surface)].window
+    let (w, height) = s.surfaces[h.surface].now.size()
+    s.seat.inside = h.x >= 0.0 && h.y >= 0.0 && h.x < w.to_f64() && h.y < height.to_f64()
+    let follow = s.config.follow_mouse
+    if window != 0 && window != s.current {
+        if why is .Clicked || (follow == 1 && why is .Moved && s.seat.moved > 0.0) {
+            s.focus(window)
+        } else if follow == 0 {
+            // the pointer stays with the window that has the focus, but does not move in it
+            return
+        }
+    }
+    let same = s.seat.over == .Some(h.surface) && s.seat.at.x == h.x && s.seat.at.y == h.y
+    s.point_at(.Some(h.surface))
+    if same && why is .Changed { return }
+    s.seat.at = hypoland.geom.Point { x: h.x, y: h.y }
+    s.motion(ms, h)
+}
+
+priv fn Server.motion(mut s: Server, ms: u32, h: Hit) {
+    let c = s.surfaces[h.surface].client
+    for id in s.clients[c].pointers.clone() {
+        hypoland.proto.WlPointer.send_motion(mut s.clients[c].out, id, ms, h.x, h.y)
+        s.send_frame(c, id)
+    }
+}
+
+priv fn Server.send_frame(mut s: Server, c: u64, id: u32) {
+    if s.version_of(c, id) >= 5 { hypoland.proto.WlPointer.send_frame(mut s.clients[c].out, id) }
+}
+
+priv fn Server.enter_pointer(mut s: Server, id: u32, i: u64, x: f64, y: f64) {
+    let c = s.surfaces[i].client
+    let serial = s.next_serial()
+    hypoland.proto.WlPointer.send_enter(mut s.clients[c].out, id, serial, s.surfaces[i].id, x, y)
+}
+
+/// Moves the pointer from one surface to another.
+priv fn Server.point_at(mut s: Server, to: Option<u64>) {
+    let from = s.seat.over
+    if from == to { return }
+    if from is .Some(i) {
+        let c = s.surfaces[i].client
+        for id in s.clients[c].pointers.clone() {
+            let serial = s.next_serial()
+            hypoland.proto.WlPointer.send_leave(mut s.clients[c].out, id, serial, s.surfaces[i].id)
+            s.send_frame(c, id)
+        }
+    }
+    s.seat.over = to
+    if to is .Some(i) {
+        let c = s.surfaces[i].client
+        let (x, y) = s.local(i)
+        for id in s.clients[c].pointers.clone() {
+            s.enter_pointer(id, i, x, y)
+            s.send_frame(c, id)
+        }
+    }
+}
+
+/// The pointer is somewhere else on the output. `now` is our clock, `ms` the time of the event, which
+/// may be by another one.
+pub fn Server.pointer_to(mut s: Server, now: u32, ms: u32, x: f64, y: f64) {
+    let to = hypoland.geom.Point {
+        x: std.num.clamp(x, 0.0, s.frame.w.to_f64() - 1.0)
+        y: std.num.clamp(y, 0.0, s.frame.h.to_f64() - 1.0)
+    }
+    let recent = now >= s.seat.moved_at && now - s.seat.moved_at < 500
+    s.seat.moved_at = now
+    s.pointer = to
+    let pixel = hypoland.geom.Point { x: std.f64.floor(to.x), y: std.f64.floor(to.y) }
+    let (dx, dy) = (pixel.x - s.seat.pixel.x, pixel.y - s.seat.pixel.y)
+    if dx == 0.0 && dy == 0.0 { return }
+    // the first movement after a pause does not take the focus along, so that a nudge does nothing
+    s.seat.moved = if recent { s.seat.moved + std.f64.sqrt(dx * dx + dy * dy) } else { 0.0 }
+    s.seat.pixel = pixel
+    s.hover(ms, .Moved)
+}
+
+/// After a change of what is on the output.
+pub fn Server.refresh_pointer(mut s: Server, ms: u32) {
+    s.seat.stale = false
+    s.seat.pixel = hypoland.geom.Point { x: std.f64.floor(s.pointer.x), y: std.f64.floor(s.pointer.y) }
+    s.hover(ms, .Changed)
+}
+
+/// A button goes down or up: `processMouseDownNormal`.
+pub fn Server.button(mut s: Server, ms: u32, button: u32, down: bool) {
+    let was = s.seat.buttons.contains(button)
+    if was == down { return }
+    if down {
+        let w = s.window_at_pointer()
+        let first = s.seat.buttons.is_empty()
+        if first && s.config.follow_mouse != 3 && w.is_some() && w != s.focused() { s.hover(ms, .Clicked) }
+        s.seat.buttons.push(button)
+    } else {
+        s.seat.buttons.retain { b => b != button }
+    }
+    if s.seat.over is .Some(i) {
+        let c = s.surfaces[i].client
+        for id in s.clients[c].pointers.clone() {
+            let serial = s.next_serial()
+            hypoland.proto.WlPointer.send_button(mut s.clients[c].out, id, serial, ms, button, if down { 1 } else { 0 })
+            s.send_frame(c, id)
+        }
+    }
+    if down && !s.seat.grab.is_empty() {
+        let outside = if s.under() is .Some(h) { !s.accepts(h.surface) } else { true }
+        if outside { s.end_grab(std.u64.MAX) }
+    }
+    // the surface it was held on kept the pointer until now
+    if !down && s.seat.buttons.is_empty() { s.seat.stale = true }
+}
+
+/// One axis of a turn of the wheel or a swipe of two fingers.
+@derive(Copy)
+pub struct Scroll {
+    pub axis: u32 = 0
+    pub value: f64 = 0.0
+    /// In 120ths of a click of the wheel.
+    pub clicks: i32 = 0
+    pub source: u32 = 0
+}
+
+/// Scrolls what the pointer is over: `CSeatManager::sendPointerAxis`.
+pub fn Server.scroll(mut s: Server, ms: u32, axes: Vec<Scroll>) {
+    let .Some(i) = s.seat.over else { return }
+    let c = s.surfaces[i].client
+    for id in s.clients[c].pointers.clone() {
+        let version = s.version_of(c, id)
+        for a in axes {
+            let wheel = a.source == hypoland.proto.WL_POINTER_AXIS_SOURCE_WHEEL
+            if version >= 5 { hypoland.proto.WlPointer.send_axis_source(mut s.clients[c].out, id, a.source) }
+            if wheel && version >= 8 {
+                hypoland.proto.WlPointer.send_axis_value120(mut s.clients[c].out, id, a.axis, a.clicks)
+            } else if wheel && version >= 5 && a.clicks / 120 != 0 {
+                hypoland.proto.WlPointer.send_axis_discrete(mut s.clients[c].out, id, a.axis, a.clicks / 120)
+            }
+            if a.value != 0.0 {
+                hypoland.proto.WlPointer.send_axis(mut s.clients[c].out, id, ms, a.axis, a.value)
+            } else if !wheel && version >= 5 {
+                hypoland.proto.WlPointer.send_axis_stop(mut s.clients[c].out, id, ms, a.axis)
+            }
+        }
+        s.send_frame(c, id)
+    }
+}
+
+/// Gives the keyboard to the focused window, or to the last popup that grabbed the input.
+pub fn Server.sync_keyboard(mut s: Server) {
+    let to: Option<u64> = .None
+    if s.window_index(s.current) is .Some(w) { to = .Some(s.windows[w].surface) }
+    for i in s.seat.grab {
+        if !s.surfaces[i].now.pixels.is_empty() { to = .Some(i) }
+    }
+    s.type_to(to)
+}
+
+priv fn Server.type_to(mut s: Server, to: Option<u64>) {
+    let from = s.seat.typing
+    if from == to { return }
+    if from is .Some(i) {
+        let c = s.surfaces[i].client
+        for id in s.clients[c].keyboards.clone() {
+            let serial = s.next_serial()
+            hypoland.proto.WlKeyboard.send_leave(mut s.clients[c].out, id, serial, s.surfaces[i].id)
+        }
+    }
+    s.seat.typing = to
+    if to is .Some(i) {
+        for id in s.clients[s.surfaces[i].client].keyboards.clone() { s.enter_keyboard(id, i) }
+    }
+}
+
+priv fn Server.enter_keyboard(mut s: Server, id: u32, i: u64) {
+    let c = s.surfaces[i].client
+    let keys: Vec<u8> = []
+    for k in s.seat.keys { keys.push_u32_le(k) }
+    let serial = s.next_serial()
+    hypoland.proto.WlKeyboard.send_enter(mut s.clients[c].out, id, serial, s.surfaces[i].id, keys)
+    s.send_mods(c, id)
+}
+
+priv fn Server.send_mods(mut s: Server, c: u64, id: u32) {
+    let m = s.seat.mods
+    let serial = s.next_serial()
+    hypoland.proto.WlKeyboard.send_modifiers(mut s.clients[c].out, id, serial, m.depressed, m.latched, m.locked, m.group)
+}
+
+pub fn Server.key(mut s: Server, ms: u32, key: u32, down: bool) {
+    if s.seat.keys.contains(key) == down { return }
+    s.sync_keyboard()
+    if down { s.seat.keys.push(key) } else { s.seat.keys.retain { k => k != key } }
+    let .Some(i) = s.seat.typing else { return }
+    let c = s.surfaces[i].client
+    for id in s.clients[c].keyboards.clone() {
+        let serial = s.next_serial()
+        hypoland.proto.WlKeyboard.send_key(mut s.clients[c].out, id, serial, ms, key, if down { 1 } else { 0 })
+    }
+}
+
+pub fn Server.modifiers(mut s: Server, m: Mods) {
+    s.sync_keyboard()
+    s.seat.mods = m
+    let .Some(i) = s.seat.typing else { return }
+    let c = s.surfaces[i].client
+    for id in s.clients[c].keyboards.clone() { s.send_mods(c, id) }
+}
+
+/// The keyboard is no longer ours, so nobody will tell when its keys go up.
+pub fn Server.release_keys(mut s: Server, ms: u32) {
+    for k in s.seat.keys.clone() { s.key(ms, k, false) }
+    let m = s.seat.mods
+    if m.depressed != 0 || m.latched != 0 { s.modifiers(Mods { locked: m.locked, group: m.group }) }
+}

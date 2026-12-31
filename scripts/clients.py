@@ -25,7 +25,7 @@ def main():
     env.update(XDG_RUNTIME_DIR=str(run), WAYLAND_DISPLAY="wayland-1", GDK_BACKEND="wayland", QT_QPA_PLATFORM="wayland",
                LIBGL_ALWAYS_SOFTWARE="1", GSK_RENDERER="cairo", QT_QUICK_BACKEND="software")
     log = open(run / "log", "w")
-    server = subprocess.Popen([ROOT / "build/hypoland", "--size", "1280x720"], env=env, stderr=log)
+    server = subprocess.Popen([ROOT / "build/hypoland", "--headless", "--size", "1280x720"], env=env, stderr=log)
     time.sleep(0.5)
     env["HYPRLAND_INSTANCE_SIGNATURE"] = next(run.glob("hypr/*")).name
     ctl = lambda *a: subprocess.run(["hyprctl", *a], env=env, capture_output=True, text=True, timeout=10).stdout

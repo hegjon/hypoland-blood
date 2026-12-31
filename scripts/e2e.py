@@ -30,7 +30,7 @@ class Session:
         self.env["XDG_RUNTIME_DIR"] = str(self.run)
         self.log = open(self.dir / "log", "w+")
         self.server = subprocess.Popen(
-            [ROOT / "build/hypoland", "--size", f"{W}x{H}"], env=self.env, stdout=self.log, stderr=self.log
+            [ROOT / "build/hypoland", "--headless", "--size", f"{W}x{H}"], env=self.env, stdout=self.log, stderr=self.log
         )
         self.wait(lambda: list(self.run.glob("hypr/*/.socket.sock")), "the sockets")
         self.env["HYPRLAND_INSTANCE_SIGNATURE"] = next(self.run.glob("hypr/*")).name

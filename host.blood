@@ -1,0 +1,415 @@
+/// The output as a window of another compositor, with that one's pointer and keyboard as ours.
+/// Follows aquamarine's `src/backend/Wayland.cpp`, with shared memory in the place of dmabufs.
+/// The connection has a slot among the clients, with us at the other end of it.
+namespace hypoland.server
+
+@derive(Copy, Eq, Show)
+priv enum Remote {
+    Display, Registry, Globals, Seat, Pointer, Keyboard, WmBase, XdgSurface, Toplevel, Frame
+    Buffer { at: u64 }
+    CursorBuffer
+    /// Has no events that matter here.
+    Other
+}
+
+/// An image that is with the other compositor while `busy`.
+@derive(Copy)
+priv struct Swap {
+    id: u32
+    fd: i32
+    w: i64
+    h: i64
+    busy: bool
+}
+
+pub struct Host {
+    pub on: bool = false
+    pub slot: u64 = 0
+    /// Why it ended, if that was not wanted.
+    pub error: str = ""
+    objects: Map<u32, Remote> = Map.new<u32, Remote>()
+    free: Vec<u32> = Vec.new<u32>()
+    next_id: u32 = 3
+    compositor: u32 = 0
+    shm: u32 = 0
+    seat: u32 = 0
+    wm_base: u32 = 0
+    shapes: u32 = 0
+    surface: u32 = 0
+    xdg_surface: u32 = 0
+    toplevel: u32 = 0
+    pointer: u32 = 0
+    keyboard: u32 = 0
+    shape: u32 = 0
+    cursor_surface: u32 = 0
+    /// The size the window is to get with the next `xdg_surface.configure`.
+    w: i64 = 0
+    h: i64 = 0
+    configured: bool = false
+    /// The other compositor has not asked for the next frame yet.
+    in_flight: bool = false
+    swaps: Vec<Swap> = Vec.new<Swap>()
+    /// Of the last `wl_pointer.enter`, 0 while the pointer is elsewhere.
+    enter: u32 = 0
+    shown: Option<Cursor> = Option.None
+    axes: Vec<Scroll> = Vec.new<Scroll>()
+    axis_source: u32 = 0
+}
+
+const REGISTRY: u32 = 2
+
+/// Starts talking to the compositor at the other end of `fd`. `w` and `h` are for when it leaves
+/// the size to us.
+pub fn Server.start_host(mut s: Server, fd: i32, w: i64, h: i64) -> u64 {
+    let c = s.connect(fd, 0, Peer.Host)
+    s.host.on = true
+    s.host.slot = c
+    s.host.w = w
+    s.host.h = h
+    s.host.objects.insert(1, Remote.Display)
+    s.host.objects.insert(REGISTRY, Remote.Registry)
+    hypoland.client.WlDisplay.send_get_registry(mut s.clients[c].out, 1, REGISTRY)
+    let done = s.host_object(Remote.Globals)
+    hypoland.client.WlDisplay.send_sync(mut s.clients[c].out, 1, done)
+    c
+}
+
+/// A new id for an object of the other compositor.
+priv fn Server.host_object(mut s: Server, kind: Remote) -> u32 {
+    let id = s.host.next_id
+    let n = s.host.free.len()
+    if n > 0 {
+        id = s.host.free[n - 1]
+        s.host.free.truncate(n - 1)
+    } else {
+        s.host.next_id += 1
+    }
+    s.host.objects.insert(id, kind)
+    id
+}
+
+priv fn broken(move message: str) -> ProtoError { ProtoError { object: 0, code: 0, message: message } }
+
+/// Ends everything, since there is nothing left to show it on.
+pub fn Server.lose_host(mut s: Server, why: str) {
+    if s.host.error.is_empty() { s.host.error = why.clone() }
+    s.quit = true
+}
+
+/// Handles every whole message in `data` and returns how many bytes that was.
+pub fn Server.receive_host(mut s: Server, data: [u8], mut fds: hypoland.wire.Fds, ms: u32) -> u64
+    needs { hypoland.Sys } fails { ProtoError } {
+    let at = 0u64
+    while at < data.len() {
+        try {
+            let .Some(h) = hypoland.wire.next(data[at..])? else { return at }
+            s.on_host(h, data[at + hypoland.wire.HEADER..at + h.size], mut fds, ms)?
+            at += h.size
+        } catch {
+            ProtoError { object, code, message } => fail ProtoError { object: object, code: code, message: message }
+            _ => fail broken("it sent a malformed event")
+        }
+    }
+    at
+}
+
+/// Handles one event of the other compositor.
+priv fn Server.on_host(mut s: Server, h: hypoland.wire.Header, body: [u8], mut fds: hypoland.wire.Fds, ms: u32)
+    needs { hypoland.Sys } fails { ProtoError, hypoland.wire.WireError } {
+    let c = s.host.slot
+    let op = h.opcode
+    let id = h.object
+    let kind = Remote.Other
+    if s.host.objects.get_view(id) is .Some(k) { kind = k }
+    let r = std.bytes.Reader.new(body)
+    match kind {
+        .Display => match hypoland.client.WlDisplay.decode(op, mut r, mut fds)? {
+            .Error { message, .. } => fail broken(message)
+            .DeleteId { id_ } => {
+                let _ = s.host.objects.remove(id_)
+                s.host.free.push(id_)
+            }
+        }
+        .Registry => if hypoland.client.WlRegistry.decode(op, mut r, mut fds)? is .Global { name, interface, version } {
+            s.host_global(name, interface, version)
+        }
+        .Globals => s.open_window()?
+        .Frame => s.host.in_flight = false
+        .WmBase => {
+            let .Ping { serial } = hypoland.client.XdgWmBase.decode(op, mut r, mut fds)?
+            hypoland.client.XdgWmBase.send_pong(mut s.clients[c].out, id, serial)
+        }
+        .Toplevel => match hypoland.client.XdgToplevel.decode(op, mut r, mut fds)? {
+            .Configure { width, height, .. } => if width > 0 && height > 0 {
+                s.host.w = std.num.min(width.to_i64(), MAX_SIZE)
+                s.host.h = std.num.min(height.to_i64(), MAX_SIZE)
+            }
+            // the C++ goes on without an output, which nobody can see or end
+            .Close => s.quit = true
+            _ => {}
+        }
+        .XdgSurface => {
+            let .Configure { serial } = hypoland.client.XdgSurface.decode(op, mut r, mut fds)?
+            hypoland.client.XdgSurface.send_ack_configure(mut s.clients[c].out, id, serial)
+            s.host.configured = true
+            s.resize(s.host.w, s.host.h)
+        }
+        .Buffer { at } => s.host.swaps[at].busy = false
+        .CursorBuffer => s.drop_buffer(id)
+        .Seat => if hypoland.client.WlSeat.decode(op, mut r, mut fds)? is .Capabilities { capabilities } {
+            s.host_devices(capabilities)
+        }
+        .Pointer => s.on_host_pointer(hypoland.client.WlPointer.decode(op, mut r, mut fds)?, ms)
+        .Keyboard => s.on_host_keyboard(hypoland.client.WlKeyboard.decode(op, mut r, mut fds)?, ms)
+        .Other => {}
+    }
+}
+
+priv fn Server.host_global(mut s: Server, name: u32, interface: str, version: u32) {
+    let c = s.host.slot
+    let (kind, up_to) = match interface {
+        "wl_compositor" => (Remote.Other, 6u32)
+        "wl_shm" => (Remote.Other, 1u32)
+        "wl_seat" => (Remote.Seat, 9u32)
+        "xdg_wm_base" => (Remote.WmBase, 6u32)
+        "wp_cursor_shape_manager_v1" => (Remote.Other, 1u32)
+        _ => return
+    }
+    // the first seat is the one that is used
+    if interface == "wl_seat" && s.host.seat != 0 { return }
+    let id = s.host_object(kind)
+    hypoland.client.WlRegistry.send_bind(mut s.clients[c].out, REGISTRY, name, interface, std.num.min(version, up_to), id)
+    match interface {
+        "wl_compositor" => s.host.compositor = if version >= 4 { id } else { 0 }
+        "wl_shm" => s.host.shm = id
+        "wl_seat" => s.host.seat = if version >= 5 { id } else { 0 }
+        "xdg_wm_base" => s.host.wm_base = id
+        _ => s.host.shapes = id
+    }
+}
+
+/// All globals are known: `CWaylandOutput::CWaylandOutput`.
+priv fn Server.open_window(mut s: Server) fails { ProtoError } {
+    if s.host.compositor == 0 || s.host.shm == 0 || s.host.seat == 0 || s.host.wm_base == 0 {
+        fail broken("it lacks wl_compositor 4, wl_shm, wl_seat 5 or xdg_wm_base")
+    }
+    let c = s.host.slot
+    s.host.surface = s.host_object(Remote.Other)
+    s.host.xdg_surface = s.host_object(Remote.XdgSurface)
+    s.host.toplevel = s.host_object(Remote.Toplevel)
+    hypoland.client.WlCompositor.send_create_surface(mut s.clients[c].out, s.host.compositor, s.host.surface)
+    hypoland.client.XdgWmBase.send_get_xdg_surface(mut s.clients[c].out, s.host.wm_base, s.host.xdg_surface, s.host.surface)
+    hypoland.client.XdgSurface.send_get_toplevel(mut s.clients[c].out, s.host.xdg_surface, s.host.toplevel)
+    hypoland.client.XdgToplevel.send_set_title(mut s.clients[c].out, s.host.toplevel, "aquamarine - ${s.output}")
+    hypoland.client.XdgToplevel.send_set_app_id(mut s.clients[c].out, s.host.toplevel, "aquamarine")
+    hypoland.client.WlSurface.send_commit(mut s.clients[c].out, s.host.surface)
+}
+
+priv fn Server.host_devices(mut s: Server, capabilities: u32) {
+    let c = s.host.slot
+    let pointer = capabilities & hypoland.proto.WL_SEAT_CAPABILITY_POINTER != 0
+    let keyboard = capabilities & hypoland.proto.WL_SEAT_CAPABILITY_KEYBOARD != 0
+    if pointer && s.host.pointer == 0 {
+        s.host.pointer = s.host_object(Remote.Pointer)
+        hypoland.client.WlSeat.send_get_pointer(mut s.clients[c].out, s.host.seat, s.host.pointer)
+        if s.host.shapes != 0 {
+            s.host.shape = s.host_object(Remote.Other)
+            hypoland.client.WpCursorShapeManagerV1.send_get_pointer(
+                mut s.clients[c].out, s.host.shapes, s.host.shape, s.host.pointer
+            )
+        }
+    } else if !pointer && s.host.pointer != 0 {
+        if s.host.shape != 0 { hypoland.client.WpCursorShapeDeviceV1.send_destroy(mut s.clients[c].out, s.host.shape) }
+        hypoland.client.WlPointer.send_release(mut s.clients[c].out, s.host.pointer)
+        s.host.pointer = 0
+        s.host.shape = 0
+        s.host.enter = 0
+    }
+    if keyboard && s.host.keyboard == 0 {
+        s.host.keyboard = s.host_object(Remote.Keyboard)
+        hypoland.client.WlSeat.send_get_keyboard(mut s.clients[c].out, s.host.seat, s.host.keyboard)
+    } else if !keyboard && s.host.keyboard != 0 {
+        hypoland.client.WlKeyboard.send_release(mut s.clients[c].out, s.host.keyboard)
+        s.host.keyboard = 0
+    }
+    s.set_devices(pointer, keyboard)
+}
+
+priv fn Server.on_host_pointer(mut s: Server, e: hypoland.client.WlPointer, ms: u32) {
+    match e {
+        .Enter { serial, surface_x, surface_y, .. } => {
+            s.host.enter = serial
+            s.host.shown = .None
+            s.pointer_to(ms, ms, surface_x, surface_y)
+        }
+        .Leave { .. } => s.host.enter = 0
+        .Motion { time, surface_x, surface_y } => s.pointer_to(ms, time, surface_x, surface_y)
+        .Warp { surface_x, surface_y } => s.pointer_to(ms, ms, surface_x, surface_y)
+        .Button { time, button, state, .. } => s.button(time, button, state != 0)
+        .AxisSource { axis_source } => s.host.axis_source = axis_source
+        .Axis { time, axis, value } => {
+            s.seat.scrolled_at = time
+            let i = s.host_axis(axis)
+            s.host.axes[i].value += value
+        }
+        .AxisStop { time, axis } => {
+            s.seat.scrolled_at = time
+            let _ = s.host_axis(axis)
+        }
+        .AxisDiscrete { axis, discrete } => {
+            let i = s.host_axis(axis)
+            s.host.axes[i].clicks += std.num.clamp(discrete, -1000, 1000) * 120
+        }
+        .AxisValue120 { axis, value120 } => {
+            let i = s.host_axis(axis)
+            s.host.axes[i].clicks += std.num.clamp(value120, -120000, 120000)
+        }
+        .AxisRelativeDirection { .. } => {}
+        .Frame => {
+            let axes = std.mem.replace(mut s.host.axes, Vec.new<Scroll>())
+            for i in 0..axes.len() { axes[i].source = s.host.axis_source }
+            if !axes.is_empty() { s.scroll(s.seat.scrolled_at, axes) }
+            s.host.axis_source = 0
+        }
+    }
+}
+
+/// The slot of an axis in the frame that is being received.
+priv fn Server.host_axis(mut s: Server, axis: u32) -> u64 {
+    for i in 0..s.host.axes.len() {
+        if s.host.axes[i].axis == axis { return i }
+    }
+    s.host.axes.push(Scroll { axis: axis })
+    s.host.axes.len() - 1
+}
+
+priv fn Server.on_host_keyboard(mut s: Server, e: hypoland.client.WlKeyboard, ms: u32) needs { hypoland.Sys } {
+    match e {
+        .Keymap { format, fd, size } => {
+            if format == hypoland.proto.WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 {
+                s.set_keymap(fd, size)
+            } else {
+                hypoland.Sys.close(fd)
+            }
+        }
+        // keys that are down already were pressed for another window
+        .Enter { .. } => {}
+        .Leave { .. } => s.release_keys(ms)
+        .Key { time, key, state, .. } => s.key(time, key, state != 0)
+        .Modifiers { mods_depressed, mods_latched, mods_locked, group, .. } => {
+            s.modifiers(Mods { depressed: mods_depressed, latched: mods_latched, locked: mods_locked, group: group })
+        }
+        // ours are the options `input.repeat_rate` and `input.repeat_delay`
+        .RepeatInfo { .. } => {}
+    }
+}
+
+/// Shows the next frame, if the other compositor is ready for it and there is a reason to.
+pub fn Server.present(mut s: Server, ms: u32) needs { hypoland.Sys } fails { std.os.Errno } {
+    if !s.host.configured || s.host.in_flight { return }
+    if !s.dirty && !s.unseen && !s.wants_frame() { return }
+    let c = s.host.slot
+    let surface = s.host.surface
+    if s.dirty || s.unseen {
+        let .Some(at) = s.free_swap()? else { return }
+        if s.dirty { s.render() }
+        s.unseen = false
+        let _ = hypoland.Sys.shm_write(s.host.swaps[at].fd, 0, s.frame.w * 4, s.frame.w, s.frame.px)?
+        s.host.swaps[at].busy = true
+        hypoland.client.WlSurface.send_attach(mut s.clients[c].out, surface, s.host.swaps[at].id, 0, 0)
+        hypoland.client.WlSurface.send_damage_buffer(mut s.clients[c].out, surface, 0, 0, 0x7fffffff, 0x7fffffff)
+    }
+    let frame = s.host_object(Remote.Frame)
+    hypoland.client.WlSurface.send_frame(mut s.clients[c].out, surface, frame)
+    hypoland.client.WlSurface.send_commit(mut s.clients[c].out, surface)
+    s.host.in_flight = true
+    s.send_frames(ms)
+}
+
+/// A buffer of the size of the output that the other compositor does not use. There are two.
+priv fn Server.free_swap(mut s: Server) -> Option<u64> needs { hypoland.Sys } fails { std.os.Errno } {
+    let (w, h) = (s.frame.w, s.frame.h)
+    let c = s.host.slot
+    let at = s.host.swaps.len()
+    for i in 0..s.host.swaps.len() {
+        if s.host.swaps[i].busy { continue }
+        if s.host.swaps[i].w == w && s.host.swaps[i].h == h { return .Some(i) }
+        at = i
+    }
+    if at == 2 { return .None }
+    if at < s.host.swaps.len() {
+        hypoland.Sys.close(s.host.swaps[at].fd)
+        s.drop_buffer(s.host.swaps[at].id)
+    }
+    let fd = hypoland.Sys.memory(w * h * 4)?
+    let id = s.host_buffer(Remote.Buffer { at: at }, hypoland.Sys.dup(fd)?, w, h, hypoland.proto.WL_SHM_FORMAT_XRGB8888)
+    let swap = Swap { id: id, fd: fd, w: w, h: h, busy: false }
+    if at == s.host.swaps.len() { s.host.swaps.push(swap) } else { s.host.swaps[at] = swap }
+    .Some(at)
+}
+
+/// It may be released once more before the other compositor knows, which is then for nobody.
+priv fn Server.drop_buffer(mut s: Server, id: u32) {
+    s.host.objects.insert(id, Remote.Other)
+    hypoland.client.WlBuffer.send_destroy(mut s.clients[s.host.slot].out, id)
+}
+
+/// A `wl_buffer` of the other compositor over a file, which it gets.
+priv fn Server.host_buffer(mut s: Server, kind: Remote, fd: i32, w: i64, h: i64, format: u32) -> u32 {
+    let c = s.host.slot
+    let pool = s.host_object(Remote.Other)
+    let id = s.host_object(kind)
+    s.clients[c].out.fds.push(fd)
+    // the descriptor is in the queue already, so the message is written without one
+    let at = hypoland.wire.begin(mut s.clients[c].out.bytes, s.host.shm)
+    s.clients[c].out.bytes.push_u32_le(pool)
+    hypoland.wire.put_i32(mut s.clients[c].out.bytes, (w * h * 4).to_i32())
+    hypoland.wire.finish(mut s.clients[c].out.bytes, at, 0)
+    hypoland.client.WlShmPool.send_create_buffer(
+        mut s.clients[c].out, pool, id, 0, w.to_i32(), h.to_i32(), (w * 4).to_i32(), format
+    )
+    hypoland.client.WlShmPool.send_destroy(mut s.clients[c].out, pool)
+    id
+}
+
+/// The picture of the cursor's surface has changed.
+pub fn Server.redraw_cursor(mut s: Server, i: u64) {
+    if s.seat.cursor is .Surface { at, .. } {
+        if at == i { s.host.shown = .None }
+    }
+}
+
+/// Makes the other compositor's cursor look as ours should: `CWaylandOutput::setCursor`.
+pub fn Server.update_cursor(mut s: Server) needs { hypoland.Sys } fails { std.os.Errno } {
+    if s.host.enter == 0 || s.host.pointer == 0 { return }
+    let cursor = s.shown_cursor()
+    if s.host.shown == .Some(cursor) { return }
+    s.host.shown = .Some(cursor)
+    let c = s.host.slot
+    match cursor {
+        .Default => if s.host.shape != 0 {
+            hypoland.client.WpCursorShapeDeviceV1.send_set_shape(mut s.clients[c].out, s.host.shape, s.host.enter, 1)
+        }
+        .Hidden => hypoland.client.WlPointer.send_set_cursor(mut s.clients[c].out, s.host.pointer, s.host.enter, 0, 0, 0)
+        .Surface { at, x, y } => {
+            let (w, h) = (s.surfaces[at].now.w, s.surfaces[at].now.h)
+            if s.host.cursor_surface == 0 {
+                s.host.cursor_surface = s.host_object(Remote.Other)
+                hypoland.client.WlCompositor.send_create_surface(mut s.clients[c].out, s.host.compositor, s.host.cursor_surface)
+            }
+            let surface = s.host.cursor_surface
+            let buffer = 0u32
+            if w > 0 && h > 0 {
+                let fd = hypoland.Sys.memory(w * h * 4)?
+                let _ = hypoland.Sys.shm_write(fd, 0, w * 4, w, s.surfaces[at].now.pixels)?
+                buffer = s.host_buffer(Remote.CursorBuffer, fd, w, h, hypoland.proto.WL_SHM_FORMAT_ARGB8888)
+            }
+            let scale = std.num.max(s.surfaces[at].now.scale, 1).to_i32()
+            hypoland.client.WlSurface.send_set_buffer_scale(mut s.clients[c].out, surface, scale)
+            hypoland.client.WlSurface.send_attach(mut s.clients[c].out, surface, buffer, 0, 0)
+            hypoland.client.WlSurface.send_damage_buffer(mut s.clients[c].out, surface, 0, 0, 0x7fffffff, 0x7fffffff)
+            hypoland.client.WlSurface.send_commit(mut s.clients[c].out, surface)
+            hypoland.client.WlPointer.send_set_cursor(mut s.clients[c].out, s.host.pointer, s.host.enter, surface, x, y)
+        }
+    }
+}

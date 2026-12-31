@@ -4,7 +4,7 @@ namespace hypoland.server
 
 @derive(Copy, Eq, Show)
 pub enum Kind {
-    Display, Registry, Compositor, Subcompositor, Shm, Region, Output, Seat, InputDevice
+    Display, Registry, Compositor, Subcompositor, Shm, Region, Output, Seat, Pointer, Keyboard, Touch
     WmBase, XdgOutputManager, XdgOutput, DecorationManager, ScreencopyManager
     DataDeviceManager, DataDevice, DataSource, Viewporter
     Pool { at: u64 }
@@ -26,16 +26,38 @@ pub struct Object {
     pub version: u32
 }
 
+/// Who is at the other end of a connection.
+@derive(Copy, Eq, Show)
+pub enum Peer {
+    Wayland
+    /// hyprctl: one request, one reply.
+    Ipc
+    /// The compositor we have a window in. There, we are the client.
+    Host
+}
+
+/// A rectangle that a region gained or lost.
+@derive(Copy)
+pub struct Piece {
+    pub add: bool
+    pub x: i64
+    pub y: i64
+    pub w: i64
+    pub h: i64
+}
+
 pub struct Client {
     pub fd: i32
     pub pid: i32 = 0
     pub alive: bool = true
-    /// A connection to the hyprctl socket: one request, one reply.
-    pub ipc: bool = false
+    pub peer: Peer
     pub input: Vec<u8>
     pub fds: hypoland.wire.Fds
     pub out: hypoland.wire.Out
     pub objects: Map<u32, Object>
+    pub regions: Map<u32, Vec<Piece>>
+    pub pointers: Vec<u32> = Vec.new<u32>()
+    pub keyboards: Vec<u32> = Vec.new<u32>()
     /// The kernel's buffer is full, and the poller tells when it is not.
     pub blocked: bool = false
     /// To be closed once everything is sent.
@@ -70,6 +92,21 @@ pub struct View {
     pub h: i64 = 0
 }
 
+/// Where a surface takes input: everywhere, or what its pieces leave.
+pub struct Area {
+    pub whole: bool = false
+    pub pieces: Vec<Piece> = Vec.new<Piece>()
+}
+
+pub fn Area.contains(a: Area, x: f64, y: f64) -> bool {
+    let inside = a.whole
+    for p in a.pieces {
+        let (x0, y0) = (p.x.to_f64(), p.y.to_f64())
+        if x >= x0 && y >= y0 && x < x0 + p.w.to_f64() && y < y0 + p.h.to_f64() { inside = p.add }
+    }
+    inside
+}
+
 /// What a commit changes.
 pub struct Content {
     pub attached: bool = false
@@ -79,11 +116,28 @@ pub struct Content {
     pub pixels: Vec<u32> = Vec.new<u32>()
     pub scale: i64 = 0
     pub view: Option<View> = Option.None
+    pub input: Option<Area> = Option.None
     pub callbacks: Vec<u32> = Vec.new<u32>()
 }
 
+/// The size on the output.
+pub fn Content.size(c: Content) -> (i64, i64) {
+    if c.pixels.is_empty() { return (0, 0) }
+    let v = c.view ?? View {}
+    if v.w > 0 { return (v.w, v.h) }
+    if v.part.w > 0.0 { return (v.part.w.to_i64(), v.part.h.to_i64()) }
+    let scale = std.num.max(c.scale, 1)
+    (c.w / scale, c.h / scale)
+}
+
+pub fn Content.takes_input(c: Content, x: f64, y: f64) -> bool {
+    let (w, h) = c.size()
+    if !(x >= 0.0 && y >= 0.0 && x < w.to_f64() && y < h.to_f64()) { return false }
+    if c.input is .Some(a) { a.contains(x, y) } else { true }
+}
+
 @derive(Copy, Eq, Show)
-pub enum Role { Nothing, Subsurface, Toplevel, Popup }
+pub enum Role { Nothing, Subsurface, Toplevel, Popup, Cursor }
 
 pub struct Surface {
     pub alive: bool = true
@@ -163,7 +217,7 @@ pub struct Workspace {
     pub last: u64 = 0
 }
 
-/// The `general:*` and `dwindle:*` options, with Hypoland's defaults.
+/// The options that are ported, with Hypoland's defaults.
 @derive(Copy)
 pub struct Config {
     pub gaps_in: f64 = 5.0
@@ -173,7 +227,13 @@ pub struct Config {
     pub inactive_border: u32 = 0xff444444
     pub background: u32 = 0xff111111
     pub dwindle: hypoland.dwindle.Options = hypoland.dwindle.Options {}
+    pub follow_mouse: i64 = 1
+    pub repeat_rate: i64 = 25
+    pub repeat_delay: i64 = 600
 }
+
+pub const MIN_SIZE: i64 = 64
+pub const MAX_SIZE: i64 = 16384
 
 pub struct Server {
     pub config: Config
@@ -190,10 +250,18 @@ pub struct Server {
     pub current: u64 = 0
     /// Window ids in the order they had the focus, the latest last.
     pub history: Vec<u64>
-    /// Nothing moves it but focus changes: there are no input devices yet.
+    /// Popups with something to show, the topmost last.
+    pub popups: Vec<u64>
     pub pointer: hypoland.geom.Point
+    pub seat: Seat
+    /// The window we are in, if any. Without one the output is only seen in screenshots.
+    pub host: Host
+    pub output: str = "HEADLESS-1"
     pub frame: hypoland.render.Image
+    /// The frame is out of date.
     pub dirty: bool = true
+    /// The frame has changed since the host got it.
+    pub unseen: bool = true
     pub serial: u32 = 0
     pub next_window: u64 = 1
     pub quit: bool = false
@@ -212,8 +280,10 @@ pub fn Server.new(w: i64, h: i64, config: Config) -> Server {
         config: config
         clients: [], pools: [], buffers: [], surfaces: [], positioners: [], captures: [], windows: []
         workspaces: [Workspace { id: 1, tree: hypoland.dwindle.Tree.new() }]
-        history: []
+        history: [], popups: []
         pointer: hypoland.geom.Point { x: w.to_f64() / 2.0, y: h.to_f64() / 2.0 }
+        seat: Seat {}
+        host: Host {}
         frame: hypoland.render.Image.new(w, h)
     }
 }
@@ -223,17 +293,18 @@ pub fn Server.next_serial(mut s: Server) -> u32 {
     s.serial
 }
 
-pub fn Server.connect(mut s: Server, fd: i32, pid: i32, ipc: bool) -> u64 {
+pub fn Server.connect(mut s: Server, fd: i32, pid: i32, peer: Peer) -> u64 {
     let objects = Map.new<u32, Object>()
     objects.insert(1, Object { kind: Kind.Display, version: 1 })
     let c = Client {
         fd: fd
         pid: pid
-        ipc: ipc
+        peer: peer
         input: []
         fds: hypoland.wire.Fds { queue: [] }
         out: hypoland.wire.Out { bytes: [], fds: [] }
         objects: objects
+        regions: Map.new<u32, Vec<Piece>>()
     }
     for i in 0..s.clients.len() {
         if !s.clients[i].alive {
@@ -247,6 +318,9 @@ pub fn Server.connect(mut s: Server, fd: i32, pid: i32, ipc: bool) -> u64 {
 
 /// Forgets a client and everything it owned. The caller closes its socket.
 pub fn Server.disconnect(mut s: Server, c: u64) needs { hypoland.Sys } {
+    // it is told nothing more
+    s.clients[c].pointers.clear()
+    s.clients[c].keyboards.clear()
     for i in 0..s.surfaces.len() {
         if s.surfaces[i].alive && s.surfaces[i].client == c { s.destroy_surface(i) }
     }
@@ -271,6 +345,7 @@ pub fn Server.disconnect(mut s: Server, c: u64) needs { hypoland.Sys } {
     s.clients[c].out.bytes.clear()
     s.clients[c].input.clear()
     s.clients[c].objects = Map.new<u32, Object>()
+    s.clients[c].regions = Map.new<u32, Vec<Piece>>()
     s.clients[c].alive = false
 }
 
@@ -459,6 +534,8 @@ pub fn Server.map(mut s: Server, i: u64) {
 
 /// Closes a window. The focus goes to the one nearest to where it was.
 pub fn Server.unmap(mut s: Server, i: u64) {
+    s.popups.retain { k => k != i }
+    s.forget_input(i)
     let id = s.surfaces[i].window
     if id == 0 { return }
     s.surfaces[i].window = 0
@@ -520,7 +597,10 @@ pub fn Server.focus(mut s: Server, id: u64) {
 
 /// Puts the pointer in the middle of a window, as every change by a dispatcher does.
 pub fn Server.warp(mut s: Server, id: u64) {
-    if s.window_index(id) is .Some(i) { s.pointer = s.windows[i].rect.middle() }
+    if s.window_index(id) is .Some(i) {
+        s.pointer = s.windows[i].rect.middle()
+        s.seat.stale = true
+    }
 }
 
 /// Moves a window to another workspace, and shows it there or finds the focus a new window.
@@ -664,6 +744,22 @@ pub fn Server.arrange(mut s: Server) {
         s.configure(surface, std.num.max(r.w.to_i64(), 1), std.num.max(r.h.to_i64(), 1), focused == .Some(id))
     }
     s.dirty = true
+    s.seat.stale = true
+}
+
+/// Gives the output another size.
+pub fn Server.resize(mut s: Server, w: i64, h: i64) {
+    let w = std.num.clamp(w, MIN_SIZE, MAX_SIZE)
+    let h = std.num.clamp(h, MIN_SIZE, MAX_SIZE)
+    if w == s.frame.w && h == s.frame.h { return }
+    s.frame = hypoland.render.Image.new(w, h)
+    s.pointer.x = std.num.min(s.pointer.x, w.to_f64() - 1.0)
+    s.pointer.y = std.num.min(s.pointer.y, h.to_f64() - 1.0)
+    for c in 0..s.clients.len() {
+        for id in s.objects_of(c, Kind.XdgOutput) { s.send_logical_size(c, id) }
+        for id in s.objects_of(c, Kind.Output) { s.send_mode(c, id) }
+    }
+    s.arrange()
 }
 
 pub fn Server.configure(mut s: Server, i: u64, w: i64, h: i64, active: bool) {
@@ -717,12 +813,13 @@ pub fn Server.render(mut s: Server) {
         let (x, y) = s.origin(s.windows[i].surface)
         draw_tree(mut s.frame, s.surfaces, s.windows[i].surface, x, y, clip)
     }
-    for i in 0..s.surfaces.len() {
-        if !s.surfaces[i].alive || !(s.surfaces[i].role is .Popup) || !s.is_shown(i) { continue }
+    for i in s.popups {
+        if !s.is_shown(i) { continue }
         let (x, y) = s.origin(i)
         draw_tree(mut s.frame, s.surfaces, i, x, y, all)
     }
     s.dirty = false
+    s.unseen = true
 }
 
 /// Where the top left corner of a window's or popup's buffer is on the output.
@@ -793,8 +890,7 @@ pub fn Server.send_frames(mut s: Server, ms: u32) {
     }
 }
 
-/// Whether a client waits for the next frame. The output is only seen through screencopy, which
-/// draws what is out of date, so a change alone needs no frame.
+/// Whether a client waits for the next frame.
 pub fn Server.wants_frame(s: Server) -> bool {
     for i in 0..s.surfaces.len() {
         if !s.surfaces[i].alive || s.surfaces[i].now.callbacks.is_empty() { continue }

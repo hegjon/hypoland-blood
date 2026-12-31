@@ -54,6 +54,7 @@ priv fn single(mut s: hypoland.server.Server, request: str) -> str needs { hypol
     if std.text.starts_with(command, "monitors") { return monitor(s, f) }
     if std.text.starts_with(command, "eval ") {
         let errors = hypoland.config.apply(mut s.config, "${command[5..]}")
+        s.update_repeat()
         s.arrange()
         return if errors.is_empty() { OK } else { "error: ${std.text.join(errors, "\n")}" }
     }
@@ -161,7 +162,7 @@ priv fn workspace(s: hypoland.server.Server, i: u64, f: Format) -> str {
     }
     let last = s.last_on(id) ?? 0
     let title = if s.window_index(last) is .Some(k) { s.surfaces[s.windows[k].surface].title.clone() } else { "" }
-    let name = hypoland.server.OUTPUT_NAME
+    let name = s.output.clone()
     match f {
         .Text => std.text.join([
             "workspace ID $id ($id) on monitor $name:", "monitorID: 0", "windows: $count", "hasfullscreen: 0"
@@ -176,18 +177,19 @@ priv fn workspace(s: hypoland.server.Server, i: u64, f: Format) -> str {
 }
 
 priv fn monitor(s: hypoland.server.Server, f: Format) -> str {
-    let name = hypoland.server.OUTPUT_NAME
+    let name = s.output.clone()
     let (w, h, ws) = (s.frame.w, s.frame.h, s.active)
+    let (model, about) = (s.model(), s.description())
     match f {
         .Text => std.text.join([
-            "Monitor $name (ID 0):", "${w}x$h@60.00000 at 0x0", "description: Hypoland headless output", "make: Hypoland"
-            "model: headless", "physical size (mm): 0x0", "serial: ", "active workspace: $ws ($ws)", "special workspace: 0 ()"
+            "Monitor $name (ID 0):", "${w}x$h@60.00000 at 0x0", "description: $about", "make: Hypoland"
+            "model: $model", "physical size (mm): 0x0", "serial: ", "active workspace: $ws ($ws)", "special workspace: 0 ()"
             "reserved: 0 0 0 0", "scale: 1", "transform: 0", "focused: yes", "dpmsStatus: 1", "vrr: false"
             "disabled: false", "currentFormat: XRGB8888", "mirrorOf: none", "availableModes: ${w}x$h@60.00Hz\n\n"
         ], "\n\t")
         .Json => "[${object([
-            "\"id\": 0", "\"name\": \"$name\"", "\"description\": \"Hypoland headless output\"", "\"make\": \"Hypoland\""
-            "\"model\": \"headless\"", "\"serial\": \"\"", "\"width\": $w", "\"height\": $h", "\"physicalWidth\": 0"
+            "\"id\": 0", "\"name\": \"$name\"", "\"description\": \"$about\"", "\"make\": \"Hypoland\""
+            "\"model\": \"$model\"", "\"serial\": \"\"", "\"width\": $w", "\"height\": $h", "\"physicalWidth\": 0"
             "\"physicalHeight\": 0", "\"refreshRate\": 60.00000", "\"x\": 0", "\"y\": 0"
             "\"activeWorkspace\": {\n        \"id\": $ws,\n        \"name\": \"$ws\"\n    }"
             "\"specialWorkspace\": {\n        \"id\": 0,\n        \"name\": \"\"\n    }", "\"reserved\": [0, 0, 0, 0]"
@@ -217,6 +219,7 @@ priv fn dispatch(mut s: hypoland.server.Server, code: str) -> str needs { hypola
                 x: std.num.clamp(x, 0.0, s.frame.w.to_f64() - 1.0)
                 y: std.num.clamp(y, 0.0, s.frame.h.to_f64() - 1.0)
             }
+            s.seat.stale = true
             OK
         }
         "hl.dsp.window.close" => {

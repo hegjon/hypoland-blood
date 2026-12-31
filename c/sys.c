@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -56,6 +57,25 @@ void hl_unlisten(const char *path) {
         unlink(lock_path);
 }
 
+int32_t hl_connect(const char *path) {
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    if (strlen(path) >= sizeof(addr.sun_path)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    strcpy(addr.sun_path, path);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return -1;
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || fcntl(fd, F_SETFL, O_NONBLOCK) < 0) {
+        int err = errno;
+        close(fd);
+        errno = err;
+        return -1;
+    }
+    return fd;
+}
+
 int32_t hl_accept(int32_t fd) {
     int c;
     do {
@@ -73,6 +93,24 @@ int32_t hl_peer_pid(int32_t fd) {
 
 void hl_close(int32_t fd) {
     close(fd);
+}
+
+int32_t hl_dup(int32_t fd) {
+    return fcntl(fd, F_DUPFD_CLOEXEC, 0);
+}
+
+/* Memory to share with another process, which can rely on it not to shrink. */
+int32_t hl_memory(int64_t size) {
+    int fd = memfd_create("hypoland", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (fd < 0)
+        return -1;
+    if (ftruncate(fd, size) < 0 || fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_SEAL) < 0) {
+        int err = errno;
+        close(fd);
+        errno = err;
+        return -1;
+    }
+    return fd;
 }
 
 /* A descriptor that becomes readable on SIGINT or SIGTERM. Children are reaped by the kernel. */
