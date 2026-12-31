@@ -646,7 +646,7 @@ priv fn workspaces(s: hypoland.server.Server) -> lua.Value {
 priv fn monitor(s: hypoland.server.Server) -> lua.Value {
     let (w, h) = (s.frame.w.to_f64(), s.frame.h.to_f64())
     table([
-        ("id", number(0.0)), ("name", text_value(s.output)), ("description", text_value(s.description()))
+        ("id", number(0.0)), ("name", text_value(s.output)), ("description", text_value(s.description())), ("serial", text_value(s.names.serial))
         ("width", number(w)), ("height", number(h)), ("x", number(0.0)), ("y", number(0.0)), ("scale", number(1.0))
         ("refresh_rate", number(60.0)), ("transform", number(0.0)), ("focused", .Bool(true)), ("enabled", .Bool(true))
         ("reserved", table([("top", number(0.0)), ("right", number(0.0)), ("bottom", number(0.0)), ("left", number(0.0))]))

@@ -242,6 +242,16 @@ priv fn connector(fd: i32, id: u32) -> Connector needs { Kms } fails { std.os.Er
     }
 }
 
+/// Empty if there is none.
+priv fn edid_of(fd: i32, connector: u32) -> Vec<u8> needs { Kms } {
+    let blob = 0u64
+    if Kms.property(fd, connector, c"EDID", mut blob) == 0 || blob == 0 { return [] }
+    let out: Vec<u8> = Vec.filled(EDID_BLOCK * 256, 0u8)
+    let n = Kms.read_blob(fd, blob.to_u32(), mut out) catch { _ => 0 }
+    out.truncate(n.to_u64())
+    out
+}
+
 priv fn ids(fd: i32, kind: i32) -> Vec<u32> needs { Kms } fails { std.os.Errno } {
     let out: Vec<u32> = Vec.filled(128, 0u32)
     let n = Kms.list(fd, kind, mut out)?.to_u64()
@@ -297,7 +307,7 @@ priv fn card_paths(wanted: str) -> Vec<str> needs { Kms } {
 }
 
 /// Takes the seat, a card and its first connected screen.
-pub fn Server.start_screen(mut s: Server, software: bool, wanted: str) needs { Kms, Gl } fails { ScreenError } {
+pub fn Server.start_screen(mut s: Server, software: bool, wanted: str) needs { Kms, Gl, std.sys.Fs } fails { ScreenError } {
     s.drm.seat = Kms.open_seat() catch {
         std.os.Errno { code } => fail ScreenError { message: "cannot take the seat (errno $code)" }
     }
@@ -361,7 +371,7 @@ pub fn Server.stop_screen(mut s: Server) needs { Kms } {
 }
 
 /// Finds a CRTC and its plane for a screen: `recheckCRTCs` and `SDRMPlane::init`.
-priv fn Server.take_connector(mut s: Server, card: Card) needs { Kms } fails { std.os.Errno } {
+priv fn Server.take_connector(mut s: Server, card: Card) needs { Kms, std.sys.Fs } fails { std.os.Errno } {
     let fd = card.fd
     let crtcs = ids(fd, CRTCS)?
     // what each plane is for: a CRTC gets the first that nobody has
@@ -410,6 +420,7 @@ priv fn Server.take_connector(mut s: Server, card: Card) needs { Kms } fails { s
             if !m.interlaced { s.drm.all.push(m.clone()) }
         }
         s.output = c.name.clone()
+        s.names = names_of_screen(edid_of(fd, c.id))
         s.physical_w = c.w.to_i32()
         s.physical_h = c.h.to_i32()
         s.drm.props = props(fd, c.id, crtcs[i], primary[i])

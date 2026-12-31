@@ -284,18 +284,26 @@ priv fn Server.on_registry(mut s: Server, c: u64, q: hypoland.proto.WlRegistry) 
 }
 
 priv fn Server.send_output(mut s: Server, c: u64, id: u32, version: u32) {
-    hypoland.proto.WlOutput.send_geometry(mut s.clients[c].out, id, 0, 0, s.physical_w, s.physical_h, 0, "Hypoland", s.model(), 0)
+    hypoland.proto.WlOutput.send_geometry(mut s.clients[c].out, id, 0, 0, s.physical_w, s.physical_h, 0, s.names.make, s.names.model, 0)
     if version >= 4 {
         hypoland.proto.WlOutput.send_name(mut s.clients[c].out, id, s.output)
-        hypoland.proto.WlOutput.send_description(mut s.clients[c].out, id, s.description())
+        hypoland.proto.WlOutput.send_description(mut s.clients[c].out, id, without_commas(s.long_description()))
     }
     if version >= 2 { hypoland.proto.WlOutput.send_scale(mut s.clients[c].out, id, 1) }
     s.send_mode(c, id)
 }
 
-pub fn Server.model(s: Server) -> str { if s.host.on { "wayland" } else { "headless" } }
+priv fn without_commas(text: str) -> str { std.text.join(std.text.split(text, ","), "") }
 
-pub fn Server.description(s: Server) -> str { "Hypoland ${s.model()} output" }
+/// Only a real screen has one.
+priv fn Server.long_description(s: Server) -> str {
+    if s.drm.on { "${s.names.make} ${s.names.model} ${s.names.serial} (${s.output})" } else { "" }
+}
+
+/// `m_shortDescription`, the one for people and monitor rules.
+pub fn Server.description(s: Server) -> str {
+    without_commas(std.text.trim("${s.names.make} ${s.names.model} ${s.names.serial}"))
+}
 
 pub fn Server.send_mode(mut s: Server, c: u64, id: u32) {
     let (w, h) = (s.frame.w.to_i32(), s.frame.h.to_i32())
@@ -317,7 +325,8 @@ priv fn Server.new_xdg_output(mut s: Server, c: u64, id: u32, output: u32, versi
     hypoland.proto.ZxdgOutputV1.send_logical_position(mut s.clients[c].out, id, 0, 0)
     if version >= 2 {
         hypoland.proto.ZxdgOutputV1.send_name(mut s.clients[c].out, id, s.output)
-        hypoland.proto.ZxdgOutputV1.send_description(mut s.clients[c].out, id, s.description())
+        let text = s.long_description()
+        if !text.is_empty() { hypoland.proto.ZxdgOutputV1.send_description(mut s.clients[c].out, id, text) }
     }
     s.send_logical_size(c, id)
     if version >= 3 && o.version >= 2 { hypoland.proto.WlOutput.send_done(mut s.clients[c].out, output) }

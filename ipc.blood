@@ -175,9 +175,9 @@ priv struct Monitor {
     id: i64 = 0
     name: str
     description: str
-    make: str = "Hypoland"
+    make: str
     model: str
-    serial: str = ""
+    serial: str
     width: i64
     height: i64
     physical_width: i64 = 0
@@ -434,7 +434,9 @@ priv fn monitor(s: hypoland.server.Server, f: Format) -> str {
     let m = Monitor {
         name: s.output.clone()
         description: s.description()
-        model: s.model()
+        make: s.names.make.clone()
+        model: s.names.model.clone()
+        serial: s.names.serial.clone()
         width: w
         height: h
         active_workspace: Ref { id: ws, name: "$ws" }
@@ -447,8 +449,8 @@ priv fn monitor(s: hypoland.server.Server, f: Format) -> str {
     }
     match f {
         .Text => std.text.join([
-            "Monitor ${m.name} (ID 0):", "${w}x$h@${std.text.fmt_f64_fixed(m.refresh_rate, 5)} at 0x0", "description: ${m.description}", "make: Hypoland"
-            "model: ${m.model}", "physical size (mm): ${m.physical_width}x${m.physical_height}", "serial: ", "active workspace: $ws ($ws)", "special workspace: 0 ()"
+            "Monitor ${m.name} (ID 0):", "${w}x$h@${std.text.fmt_f64_fixed(m.refresh_rate, 5)} at 0x0", "description: ${m.description}", "make: ${m.make}"
+            "model: ${m.model}", "physical size (mm): ${m.physical_width}x${m.physical_height}", "serial: ${m.serial}", "active workspace: $ws ($ws)", "special workspace: 0 ()"
             "reserved: ${kept[0]} ${kept[1]} ${kept[2]} ${kept[3]}", "scale: 1", "transform: 0", "focused: yes", "dpmsStatus: 1", "vrr: false"
             "disabled: false", "currentFormat: XRGB8888", "mirrorOf: none", "availableModes: ${std.text.join(m.available_modes, " ")}\n\n"
         ], "\n\t")

@@ -18,6 +18,7 @@ Quickshell code is not ported, only used as a client. README.md lists which file
   or on a claimed lab machine.
 - `scripts/input.py` after a change to `input.blood`, `c/input.c`, `seat.blood` or the seat in `c/drm.c`.
 - `scripts/cursor.py` after a change to `cursor.blood` or to how frames are drawn.
+- `scripts/edid.py` after a change to `edid.blood`.
 - `scripts/binds.py` after a change to `keys.blood` or `seat.blood`, and `scripts/compare_binds.py` on a lab machine.
 - `scripts/lua.py` after a change to `script.blood`, `prelude.blood` or `config.blood`. Never load a real config
   in a live session: it starts programs. A container without network will do.

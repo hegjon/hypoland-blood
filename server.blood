@@ -310,6 +310,7 @@ pub struct Server {
     pub cursors: Cursors = Cursors {}
     pub output: str = "HEADLESS-1"
     /// Its size in millimetres, and how often it shows a frame in thousandths of a hertz.
+    pub names: Names = Names {}
     pub physical_w: i32 = 0
     pub physical_h: i32 = 0
     pub refresh: i32 = 60000

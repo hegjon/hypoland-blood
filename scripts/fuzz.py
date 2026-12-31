@@ -23,7 +23,7 @@ import gbm
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SEARCH = [pathlib.Path("/usr/share/wayland"), pathlib.Path("/usr/share/wayland-protocols"), ROOT / "build/protocols"]
 FILES = ["wayland", "xdg-shell", "xdg-output-unstable-v1", "xdg-decoration-unstable-v1", "viewporter", "wlr-screencopy-unstable-v1", "linux-dmabuf-v1",
-         "wlr-layer-shell-unstable-v1"]
+         "cursor-shape-v1", "wlr-layer-shell-unstable-v1"]
 NUMBERS = [0, 1, 2, 3, 4, 7, 16, 64, 100, 255, 256, 4096, 65536, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0xFFFFFF00]
 
 # what a layer may be told: mostly the anchors that go without a size, or few of them would ever open

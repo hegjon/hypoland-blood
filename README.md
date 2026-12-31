@@ -3,8 +3,8 @@
 A port of [Hypoland](https://github.com/hegjon/hypoland), a Wayland compositor in C++, to
 [Blood](https://github.com/anomalyco/blood). It is a **tiling compositor in a window** of another one,
 on a screen of its own, or without any output but screenshots: real clients connect, get tiled, are drawn
-and take keyboard and mouse input, and the stock `hyprctl` drives it. On a screen of its own it has only run
-in a virtual machine so far, and much of a desktop session is missing.
+and take keyboard and mouse input, and the stock `hyprctl` drives it. On a screen of its own it has run
+in a virtual machine and on one laptop with Intel graphics, and much of a desktop session is missing.
 
     blood test
     blood build -o build/hypoland
@@ -32,6 +32,7 @@ the start. Without one, or with `--software`, it draws on the CPU, and clients c
 | `drm.blood`, `c/drm.c` | `subprojects/aquamarine/src/backend`: the seat of `Session.cpp`; from `drm/` the choice of card, CRTC, plane and mode, and atomic commits |
 | `input.blood`, `c/input.c` | the events of `Session.cpp`, `src/devices/IKeyboard.cpp`, and from `InputManager.cpp` the options of devices |
 | `cursor.blood`, `arrow.blood` | `src/managers/XCursorManager.cpp`, `src/protocols/CursorShape.cpp`, and from `src/render/Renderer.cpp` when the cursor is hidden |
+| `edid.blood` | `SDRMConnector::parseEDID` of aquamarine's `src/backend/drm/DRM.cpp`, and libdisplay-info |
 | `layers.blood` | `src/protocols/LayerShell.cpp`, `src/desktop/view/LayerSurface.cpp`, and from `src/render/Renderer.cpp` where layers go |
 | `popup.blood` | the positioner of `src/protocols/XDGShell.cpp` |
 | `keys.blood` | `src/keybinds`, with the parts of `tests/keybinds` that apply |
@@ -99,6 +100,7 @@ lock; the event socket (`.socket2.sock`); plugins.
   options, and that keys for another console stay there.
 - `scripts/cursor.py`: the cursor in screenshots that ask for it: themes, shapes, animations, a client's own
   picture, `setcursor` and hiding it.
+- `scripts/edid.py`: the names in broken and odd EDIDs, compared with libdisplay-info.
 - `scripts/lua.py`: configs with modules, errors and commands, and Lua from hyprctl.
 - `scripts/fuzz.py`: many clients sending well-formed messages with random contents. The server must
   not end, hang or leak.

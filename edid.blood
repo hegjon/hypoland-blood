@@ -1,0 +1,118 @@
+/// Who made a screen and what it is called, from its EDID: `SDRMConnector::parseEDID` of aquamarine, and what that
+/// takes from libdisplay-info. `scripts/edid.py` compares it with that library.
+namespace hypoland.server
+
+const EDID_BLOCK: u64 = 128
+/// Where the four descriptors are, and how long each is.
+const DESCRIPTORS: u64 = 54
+const DESCRIPTOR_SIZE: u64 = 18
+const SERIAL_TAG: u8 = 0xff
+const NAME_TAG: u8 = 0xfc
+/// The names of the makers. The C++ has them compiled in from that file.
+const MAKERS: str = "/usr/share/hwdata/pnp.ids"
+
+/// All are empty for a screen that is not real, as in the C++.
+@derive(Eq, Show)
+pub struct Names {
+    pub make: str = ""
+    pub model: str = ""
+    pub serial: str = ""
+}
+
+/// What a descriptor of that kind says.
+priv fn descriptor(edid: [u8], tag: u8) -> str {
+    for i in 0u64..4 {
+        let at = DESCRIPTORS + i * DESCRIPTOR_SIZE
+        // one that starts with a clock is a timing
+        if edid[at] != 0 || edid[at + 1] != 0 || edid[at + 3] != tag { continue }
+        let out = ""
+        for b in edid[at + 5..at + DESCRIPTOR_SIZE] {
+            if b == 0 || b == 10 { break }
+            let c: Vec<u8> = [b]
+            out = if b >= 0x20 && b < 0x7f { "$out${std.text.from_utf8_lossy(c)}" } else { "$out\\x${std.text.fmt_hex_u64(b.to_u64(), 2)}" }
+        }
+        if !out.is_empty() { return out }
+    }
+    ""
+}
+
+/// The names in an EDID, with the maker as its three letters. None if it is broken.
+pub fn names_in(edid: [u8]) -> Option<Names> {
+    // what comes after the first block may be cut short
+    if edid.len() < EDID_BLOCK { return .None }
+    if edid[0] != 0 || edid[7] != 0 { return .None }
+    for i in 1..7 {
+        if edid[i] != 0xff { return .None }
+    }
+    let sum = 0u32
+    for b in edid[0..EDID_BLOCK] { sum += b.to_u32() }
+    if sum % 256 != 0 || edid[18] != 1 { return .None }
+
+    let id = edid[8].to_u32() * 256 + edid[9].to_u32()
+    let letters: Vec<u8> = [(id / 1024 % 32 + 64).to_u8(), (id / 32 % 32 + 64).to_u8(), (id % 32 + 64).to_u8()]
+    let model = descriptor(edid, NAME_TAG)
+    if model.is_empty() { model = "0x${std.text.fmt_hex_u64_upper(edid[11].to_u64() * 256 + edid[10].to_u64(), 4)}" }
+    let serial = descriptor(edid, SERIAL_TAG)
+    if serial.is_empty() {
+        let n = 0u64
+        for i in 0u64..4 { n = n * 256 + edid[15 - i].to_u64() }
+        if n != 0 { serial = "0x${std.text.fmt_hex_u64_upper(n, 8)}" }
+    }
+    .Some(Names { make: std.text.from_utf8_lossy(letters), model: model, serial: serial })
+}
+
+/// The name for the three letters of a maker, or those if there is none.
+priv fn maker(list: str, id: str) -> str {
+    for line in std.text.split(list, "\n") {
+        if std.text.starts_with(line, "$id\t") { return std.text.trim("${line[4..]}") }
+    }
+    id.clone()
+}
+
+/// The names of the screen with that EDID.
+pub fn names_of_screen(edid: [u8]) -> Names needs { std.sys.Fs } {
+    let .Some(names) = names_in(edid) else { return Names {} }
+    let list = std.sys.Fs.read(MAKERS) catch { _ => return names }
+    names.make = maker(std.text.from_utf8_lossy(list), names.make)
+    names
+}
+
+priv fn edid_with(tag: u8, text: str) -> Vec<u8> {
+    let e: Vec<u8> = Vec.filled(EDID_BLOCK, 0u8)
+    for i in 1u64..7 { e[i] = 0xff }
+    // LGD, 0x04FF
+    e[8] = 0x30
+    e[9] = 0xe4
+    e[10] = 0xff
+    e[11] = 0x04
+    e[18] = 1
+    // the first is a timing that looks like the one asked for
+    e[DESCRIPTORS] = 1
+    e[DESCRIPTORS + 3] = tag
+    e[DESCRIPTORS + 5] = 65
+    let at = DESCRIPTORS + DESCRIPTOR_SIZE
+    e[at + 3] = tag
+    for b in std.text.into_bytes(text.clone()).into_vec() {
+        e[at + 5] = b
+        at += 1
+    }
+    let sum = 0u32
+    for b in e { sum += b.to_u32() }
+    e[127] = ((256 - sum % 256) % 256).to_u8()
+    e
+}
+
+test "the names in an EDID" {
+    let plain = names_in(edid_with(0x10, "")[..]) ?? Names {}
+    assert plain == Names { make: "LGD", model: "0x04FF", serial: "" }
+    assert (names_in(edid_with(NAME_TAG, "PA32 \n  ")[..]) ?? Names {}).model == "PA32 "
+    assert (names_in(edid_with(SERIAL_TAG, "a\u{7f}b\n")[..]) ?? Names {}).serial == "a\\x7fb"
+    let broken = edid_with(NAME_TAG, "x")
+    broken[20] = 1
+    assert names_in(broken[..]).is_none() && names_in(broken[0..127]).is_none()
+}
+
+test "the name of a maker" {
+    let list = "AUO\tAU Optronics\nLGD\tLG Display \nLGDX\tno\n"
+    assert maker(list, "LGD") == "LG Display" && maker(list, "XXX") == "XXX"
+}
