@@ -4,7 +4,8 @@ A port of [Hypoland](https://github.com/hegjon/hypoland), a Wayland compositor i
 [Blood](https://github.com/anomalyco/blood). It is a **tiling compositor in a window** of another one,
 on a screen of its own, or without any output but screenshots: real clients connect, get tiled, are drawn
 and take keyboard and mouse input, and the stock `hyprctl` drives it. On a screen of its own it has run
-in a virtual machine and on one laptop with Intel graphics, and much of a desktop session is missing.
+in a virtual machine and on four laptops with Intel graphics, from Bay Trail to Skylake, and much of a desktop
+session is missing.
 
     blood test
     blood build -o build/hypoland
