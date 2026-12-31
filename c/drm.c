@@ -17,6 +17,9 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
+/* of input.c */
+void hl_input_active(int32_t active);
+
 /* ---- the seat: aquamarine's Session.cpp */
 
 static struct {
@@ -27,11 +30,14 @@ static struct {
 static void enable_seat(struct libseat *handle, void *data) {
     (void)handle, (void)data;
     seat.active = 1;
+    hl_input_active(1);
 }
 
 static void disable_seat(struct libseat *handle, void *data) {
     (void)data;
     seat.active = 0;
+    /* before the devices are taken away */
+    hl_input_active(0);
     libseat_disable_seat(handle);
 }
 
@@ -94,6 +100,10 @@ int32_t hl_seat_open_device(const char *path, int32_t *id) {
 void hl_seat_close_device(int32_t id, int32_t fd) {
     libseat_close_device(seat.handle, id);
     close(fd);
+}
+
+const char *hl_seat_name(void) {
+    return libseat_seat_name(seat.handle);
 }
 
 int32_t hl_seat_switch(int32_t to) {

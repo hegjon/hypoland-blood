@@ -7,6 +7,7 @@ const IPC: u64 = 1
 const SIGNALS: u64 = 2
 const SEAT: u64 = 3
 const SCREEN: u64 = 4
+const DEVICES: u64 = 5
 /// Tokens from here on are clients.
 const CLIENTS: u64 = 16
 const FRAME_NS: u64 = 16666667
@@ -30,7 +31,7 @@ priv struct Options {
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Process } {
-    provide { Sys, hypoland.server.Gl, hypoland.server.Kms } {
+    provide { Sys, hypoland.server.Gl, hypoland.server.Kms, hypoland.server.Input } {
         try {
             run(options(std.os.args())?)?
             0
@@ -108,7 +109,10 @@ priv fn spawn(command: str) needs { Sys } fails { Fatal } {
 }
 
 priv fn run(o: Options)
-    needs { Sys, hypoland.server.Gl, hypoland.server.Kms, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Process }
+    needs {
+        Sys, hypoland.server.Gl, hypoland.server.Kms, hypoland.server.Input, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll,
+        std.sys.Process
+    }
     fails { Fatal } {
     let .Some(runtime) = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") else {
         fail Fatal { message: "XDG_RUNTIME_DIR is not set" }
@@ -124,14 +128,19 @@ priv fn run(o: Options)
         s.host.software = o.software
         let _ = s.start_host(fd, o.w, o.h)
     } else {
-        s.start_screen(o.software, std.sys.Env.var_non_empty("AQ_DRM_DEVICES") ?? "") catch {
+        try {
+            s.start_screen(o.software, std.sys.Env.var_non_empty("AQ_DRM_DEVICES") ?? "")?
+            s.start_input()?
+        } catch {
             hypoland.server.ScreenError { message } => {
+                s.stop_screen()
                 for line in s.drm.log { std.sys.Stdio.eprintln(line) }
                 fail Fatal { message: message }
             }
         }
     }
     defer s.stop_screen()
+    defer s.stop_input()
 
     let display = ""
     let wayland = -1i32
@@ -183,7 +192,9 @@ priv fn remove_tree(dir: str) needs { std.sys.Fs } {
 priv fn readable() -> std.sys.Interest { std.sys.Interest.of(.Readable) }
 
 priv fn serve(mut s: hypoland.server.Server, mut script: hypoland.script.Script, wayland: i32, ipc: i32, signals: i32)
-    needs { Sys, hypoland.server.Gl, hypoland.server.Kms, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Poll }
+    needs {
+        Sys, hypoland.server.Gl, hypoland.server.Kms, hypoland.server.Input, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Poll
+    }
     fails { std.sys.IoError } {
     let p = std.sys.Poll.open()?
     // clients are told of the GPU when they come, so they wait until the compositor outside has named it
@@ -193,6 +204,7 @@ priv fn serve(mut s: hypoland.server.Server, mut script: hypoland.script.Script,
     if s.drm.on {
         std.sys.Poll.register(mut p, s.drm.seat, std.sys.Token { raw: SEAT }, readable())?
         std.sys.Poll.register(mut p, s.drm.fd, std.sys.Token { raw: SCREEN }, readable())?
+        std.sys.Poll.register(mut p, s.devices.fd, std.sys.Token { raw: DEVICES }, readable())?
     }
     for c in 0..s.clients.len() {
         std.sys.Poll.register(mut p, s.clients[c].fd, std.sys.Token { raw: CLIENTS + c }, readable())?
@@ -210,6 +222,7 @@ priv fn serve(mut s: hypoland.server.Server, mut script: hypoland.script.Script,
             if s.gpu.on { std.sys.Stdio.eprintln("drawing with ${s.gpu.name}") }
             listening = true
         }
+        s.apply_input()
         let due = s.next_timer()
         if !s.host.on && !s.drm.on && s.wants_frame() { due = .Some(std.num.min(due ?? next_frame, next_frame)) }
         if s.drm.after != 0 { due = .Some(std.num.min(due ?? s.drm.after, s.drm.after)) }
@@ -231,7 +244,12 @@ priv fn serve(mut s: hypoland.server.Server, mut script: hypoland.script.Script,
                 WAYLAND => accept_wayland = true
                 IPC => accept_ipc = true
                 SIGNALS => s.quit = true
-                SEAT => s.on_seat()
+                SEAT => {
+                    s.on_seat()
+                    // devices are gone or back, which the descriptor of libinput does not tell
+                    s.on_input(mut script, ms)
+                }
+                DEVICES => s.on_input(mut script, ms)
                 SCREEN => s.on_flip()
                 token => {
                     let c = token - CLIENTS

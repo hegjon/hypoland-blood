@@ -240,7 +240,6 @@ pub struct Workspace {
 }
 
 /// The options that are ported, with Hypoland's defaults.
-@derive(Copy)
 pub struct Config {
     pub gaps_in: f64 = 5.0
     pub gaps_out: f64 = 20.0
@@ -252,6 +251,13 @@ pub struct Config {
     pub follow_mouse: i64 = 1
     pub repeat_rate: i64 = 25
     pub repeat_delay: i64 = 600
+    pub keymap: KeymapOptions = KeymapOptions {}
+    pub pointer: PointerOptions = PointerOptions {}
+    pub force_no_accel: bool = false
+    pub flip_x: bool = false
+    pub flip_y: bool = false
+    pub scroll_factor: f64 = 1.0
+    pub touchpad_scroll_factor: f64 = 1.0
     pub scroll_event_delay: i64 = 300
     pub drag_threshold: i64 = 0
 }
@@ -294,6 +300,7 @@ pub struct Server {
     pub host: Host
     /// The screen we are on, if any.
     pub drm: Drm = Drm {}
+    pub devices: Devices = Devices {}
     pub output: str = "HEADLESS-1"
     /// Its size in millimetres, and how often it shows a frame in thousandths of a hertz.
     pub physical_w: i32 = 0
@@ -321,7 +328,7 @@ pub struct ProtoError {
 
 pub fn Server.new(w: i64, h: i64, config: Config) -> Server {
     Server {
-        config: config
+        config: config.clone()
         clients: [], pools: [], buffers: [], surfaces: [], positioners: [], captures: [], windows: []
         workspaces: [Workspace { id: 1, tree: hypoland.dwindle.Tree.new() }]
         history: [], popups: []

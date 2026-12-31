@@ -9,6 +9,7 @@ pub extern service Kms {
     fn dispatch_seat() -> i32 fails { std.os.Errno } = "hl_seat_dispatch"
     fn open_device(path: std.ffi.CStr, mut id: i32) -> i32 fails { std.os.Errno } = "hl_seat_open_device"
     fn close_device(id: i32, fd: i32) = "hl_seat_close_device"
+    fn switch_to(vt: i32) -> i32 = "hl_seat_switch"
     fn cards(mut out: [u8]) -> i64 fails { std.os.Errno } = "hl_cards"
     fn device_of(fd: i32) -> u64 = "hl_device_of"
 
@@ -472,7 +473,10 @@ pub fn Server.on_seat(mut s: Server) needs { Kms } {
     }
     if (active != 0) == s.drm.active { return }
     s.drm.active = active != 0
-    if !s.drm.active { return }
+    if !s.drm.active {
+        s.forget_presses(.Keyboard)
+        return
+    }
     // whoever had the screen in between may have set another mode, and what was on its way does not arrive any more
     s.drm.pending = false
     s.drm.after = 0

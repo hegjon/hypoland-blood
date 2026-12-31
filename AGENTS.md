@@ -16,6 +16,7 @@ Quickshell code is not ported, only used as a client. README.md lists which file
 - `scripts/screen.py` after a change to `drm.blood` or `c/drm.c`. Its card is a virtual one, so try Intel and AMD
   on a lab machine too. Without `--headless` or a `WAYLAND_DISPLAY` the port takes the real screen: only in the VM
   or on a claimed lab machine.
+- `scripts/input.py` after a change to `input.blood`, `c/input.c`, `seat.blood` or the seat in `c/drm.c`.
 - `scripts/binds.py` after a change to `keys.blood` or `seat.blood`, and `scripts/compare_binds.py` on a lab machine.
 - `scripts/lua.py` after a change to `script.blood`, `prelude.blood` or `config.blood`. Never load a real config
   in a live session: it starts programs. A container without network will do.

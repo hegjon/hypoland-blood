@@ -3,8 +3,8 @@
 A port of [Hypoland](https://github.com/hegjon/hypoland), a Wayland compositor in C++, to
 [Blood](https://github.com/anomalyco/blood). It is a **tiling compositor in a window** of another one,
 on a screen of its own, or without any output but screenshots: real clients connect, get tiled, are drawn
-and take keyboard and mouse input, and the stock `hyprctl` drives it. It cannot read input devices itself
-yet, so on a screen of its own only `hyprctl` works, and it cannot be a desktop session.
+and take keyboard and mouse input, and the stock `hyprctl` drives it. On a screen of its own it has only run
+in a virtual machine so far, and it does not draw a cursor there yet, so it is not a desktop session.
 
     blood test
     blood build -o build/hypoland
@@ -30,6 +30,7 @@ the start. Without one, or with `--software`, it draws on the CPU, and clients c
 | `seat.blood` | `src/managers/SeatManager.cpp`, `src/managers/input/InputManager.cpp`, `src/protocols/core/Seat.cpp` |
 | `host.blood` | `subprojects/aquamarine/src/backend/Wayland.cpp`; frames go out as dmabufs, or in shared memory if there is no GPU |
 | `drm.blood`, `c/drm.c` | `subprojects/aquamarine/src/backend`: the seat of `Session.cpp`; from `drm/` the choice of card, CRTC, plane and mode, and atomic commits |
+| `input.blood`, `c/input.c` | the events of `Session.cpp`, `src/devices/IKeyboard.cpp`, and from `InputManager.cpp` the options of devices |
 | `layers.blood` | `src/protocols/LayerShell.cpp`, `src/desktop/view/LayerSurface.cpp`, and from `src/render/Renderer.cpp` where layers go |
 | `popup.blood` | the positioner of `src/protocols/XDGShell.cpp` |
 | `keys.blood` | `src/keybinds`, with the parts of `tests/keybinds` that apply |
@@ -60,13 +61,16 @@ Everything else answers with an error.
 the wheel, submaps and `catchall`. `resolve_binds_by_sym` is not there, so symbols are those of the first
 layout, and `locked`, `dont_inhibit` and `allow_input_capture` are only listed, as there is nothing yet that
 they make a difference to. The compositor outside comes first: keys that it binds itself do not get here.
+It also has the keymap and the options of mice then; `input.kb_*`, `input.touchpad` and the like are for a screen of
+its own, where Ctrl+Alt+F1 to F12 switch consoles.
 
 ## What is not
 
 On a screen: more than one, screens that come and go, the cursor (also not drawn), choosing the mode, gamma,
 HDR and VRR, showing a client's buffer directly, and frames for a card from the GPU of another; a card without
 atomic commits. Explicit sync, YUV buffers, screenshots into GPU memory and drawing only
-what has changed; libinput, so input only comes from the compositor outside; touch,
+what has changed; gestures, tablets, lid switches, options for one device (`hl.device`), a state for each keyboard
+and `emulate_discrete_scroll`; touch,
 the clipboard, dragging, pointer locks and cursor themes; focus going to what ends up under the pointer
 when the layout changes;
 floating, fullscreen, pinned, grouped and special-workspace windows; the master, scrolling and
@@ -89,6 +93,8 @@ lock; the event socket (`.socket2.sock`); plugins.
 - `scripts/screen.py`: a screen of its own, in a virtual machine with this machine's kernel and files
   (`scripts/vm.py`), with a GPU and without: that it shows what our screenshots do, switching consoles, and
   ending and starting again. Needs qemu, virtiofsd, KVM and seatd, but no root.
+- `scripts/input.py`: the keyboard, mouse and tablet of such a machine: what arrives in foot, layouts, binds,
+  options, and that keys for another console stay there.
 - `scripts/lua.py`: configs with modules, errors and commands, and Lua from hyprctl.
 - `scripts/fuzz.py`: many clients sending well-formed messages with random contents. The server must
   not end, hang or leak.

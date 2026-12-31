@@ -36,6 +36,55 @@ priv fn set(mut c: hypoland.server.Config, key: str, value: lua.Value) -> Done {
         "input.follow_mouse" => integer(value, 0, 3, |x| c.follow_mouse = x)
         "input.repeat_rate" => integer(value, 0, 200, |x| c.repeat_rate = x)
         "input.repeat_delay" => integer(value, 0, 2000, |x| c.repeat_delay = x)
+        "input.kb_file" => string(value, |x| c.keymap.file = x.clone())
+        "input.kb_rules" => string(value, |x| c.keymap.rules = x.clone())
+        "input.kb_model" => string(value, |x| c.keymap.model = x.clone())
+        "input.kb_layout" => string(value, |x| c.keymap.layout = x.clone())
+        "input.kb_variant" => string(value, |x| c.keymap.variant = x.clone())
+        "input.kb_options" => string(value, |x| c.keymap.options = x.clone())
+        "input.numlock_by_default" => boolean(value, |x| c.keymap.num_lock = x)
+        "input.sensitivity" => number(value, -1.0, 1.0, |x| c.pointer.sensitivity = x)
+        "input.accel_profile" => match choice(value, ["adaptive", "flat", "custom*"]) {
+            .Set => string(value, |x| c.pointer.accel_profile = x.clone())
+            wrong => wrong
+        }
+        "input.force_no_accel" => boolean(value, |x| c.force_no_accel = x)
+        "input.rotation" => integer(value, 0, 359, |x| c.pointer.rotation = x)
+        "input.left_handed" => boolean(value, |x| c.pointer.left_handed = x)
+        "input.scroll_points" => string(value, |x| c.pointer.scroll_points = x.clone())
+        "input.scroll_method" => {
+            // as libinput counts them
+            c.pointer.scroll_method = match hypoland.script.show(value) {
+                "no_scroll" => 0
+                "2fg" => 1
+                "edge" => 2
+                "on_button_down" => 4
+                _ => return choice(value, ["2fg", "edge", "on_button_down", "no_scroll"])
+            }
+            .Set
+        }
+        "input.scroll_button" => integer(value, 0, 300, |x| c.pointer.scroll_button = x)
+        "input.scroll_button_lock" => boolean(value, |x| c.pointer.scroll_button_lock = x)
+        "input.scroll_factor" => number(value, 0.0, 100.0, |x| c.scroll_factor = x)
+        "input.natural_scroll" => boolean(value, |x| c.pointer.natural_scroll = x)
+        "input.touchpad.disable_while_typing" => boolean(value, |x| c.pointer.while_typing_off = x)
+        "input.touchpad.natural_scroll" => boolean(value, |x| c.pointer.touchpad_natural_scroll = x)
+        "input.touchpad.scroll_factor" => number(value, 0.0, 100.0, |x| c.touchpad_scroll_factor = x)
+        "input.touchpad.middle_button_emulation" => boolean(value, |x| c.pointer.middle_emulation = x)
+        "input.touchpad.tap_button_map" => match choice(value, ["lrm", "lmr"]) {
+            .Set => {
+                c.pointer.tap_lmr = hypoland.script.show(value) == "lmr"
+                .Set
+            }
+            wrong => wrong
+        }
+        "input.touchpad.clickfinger_behavior" => boolean(value, |x| c.pointer.clickfinger = x)
+        "input.touchpad.tap_to_click" => boolean(value, |x| c.pointer.tap = x)
+        "input.touchpad.drag_lock" => integer(value, 0, 2, |x| c.pointer.drag_lock = x)
+        "input.touchpad.tap_and_drag" => boolean(value, |x| c.pointer.tap_and_drag = x)
+        "input.touchpad.flip_x" => boolean(value, |x| c.flip_x = x)
+        "input.touchpad.flip_y" => boolean(value, |x| c.flip_y = x)
+        "input.touchpad.drag_3fg" => integer(value, 0, 2, |x| c.pointer.drag_3fg = x)
         "binds.scroll_event_delay" => integer(value, 0, 2000, |x| c.scroll_event_delay = x)
         "binds.drag_threshold" => integer(value, 0, std.i32.MAX.to_i64(), |x| c.drag_threshold = x)
         "dwindle.preserve_split" => boolean(value, |x| c.dwindle.preserve_split = x)
@@ -99,6 +148,24 @@ priv fn boolean(value: lua.Value, put: |bool|) -> Done {
         _ => return .Wrong("boolean type requires a bool")
     }
     .Set
+}
+
+priv fn string(value: lua.Value, put: |str|) -> Done {
+    if !(value is .Str(_)) { return .Wrong("string type requires a string") }
+    put(hypoland.script.show(value))
+    .Set
+}
+
+/// Whether a string is one of those that are allowed, of which one can end with a `*`: `strChoice`.
+priv fn choice(value: lua.Value, allowed: Vec<str>) -> Done {
+    if !(value is .Str(_)) { return .Wrong("string type requires a string") }
+    let text = hypoland.script.show(value)
+    let quoted: Vec<str> = []
+    for a in allowed {
+        if text == a || (std.text.ends_with(a, "*") && std.text.starts_with(text, "${a[0..a.len() - 1]}")) { return .Set }
+        quoted.push("\"$a\"")
+    }
+    .Wrong("bad value \"$text\", allowed values are: ${std.text.join(quoted, ", ")}")
 }
 
 /// A color, or of a gradient the first one.
@@ -201,6 +268,18 @@ test "options are set and wrong ones reported" {
     let more = lua.eval("return { general = { border_size = 1.5, col = { active_border = { colors = { 'rgb(0000ff)', 'rgb(ffffff)' }, angle = 45 } } } }")?
     assert apply(mut c, more).len() == 1
     assert c.active_border == 0xff0000ff
+}
+
+test "options of devices" {
+    let c = hypoland.server.Config {}
+    let good = lua.eval("return { input = { kb_layout = 'no', accel_profile = 'custom 1 0 2', scroll_method = 'edge', touchpad = { tap_to_click = false, tap_button_map = 'lmr' } } }")?
+    assert apply(mut c, good).is_empty()
+    assert c.keymap.layout == "no" && c.pointer.accel_profile == "custom 1 0 2" && c.pointer.scroll_method == 2
+    assert !c.pointer.tap && c.pointer.tap_lmr
+    let bad = lua.eval("return { input = { scroll_method = 'up' } }")?
+    let errors = apply(mut c, bad)
+    assert errors == ["error setting 'input.scroll_method': bad value \"up\", allowed values are: \"2fg\", \"edge\", \"on_button_down\", \"no_scroll\""].to_vec()
+    assert c.pointer.scroll_method == 2
 }
 
 test "colors" {

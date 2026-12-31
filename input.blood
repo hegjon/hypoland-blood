@@ -1,0 +1,206 @@
+/// Keyboards, mice and touchpads when the output is a screen of this machine: libinput as in aquamarine's
+/// `src/backend/Session.cpp`, then `src/managers/input/InputManager.cpp` and `src/devices/IKeyboard.cpp`. All
+/// keyboards share one state, so Caps Lock on one of them counts for the others too.
+namespace hypoland.server
+
+pub extern service Input {
+    fn start() -> i32 fails { std.os.Errno } = "hl_input_start"
+    fn stop() = "hl_input_stop"
+    fn dispatch() -> i32 fails { std.os.Errno } = "hl_input_dispatch"
+    fn next(@ptr mut w: [u32], @ptr mut v: [f64]) -> i32 = "hl_input_next"
+    fn configure(options: [i32], speed: f64, profile: std.ffi.CStr, points: std.ffi.CStr) = "hl_input_options"
+    fn leds() = "hl_input_leds"
+    fn symbol(key: u32) -> u32 = "hl_input_symbol"
+    fn key(key: u32, down: i32, @ptr mut mods: [u32]) -> i32 = "hl_input_key"
+    fn keymap(
+        file: std.ffi.CStr, rules: std.ffi.CStr, model: std.ffi.CStr, layout: std.ffi.CStr, variant: std.ffi.CStr, options: std.ffi.CStr,
+        num_lock: i32, mut size: u32, @ptr mut mods: [u32]
+    ) -> i32 fails { std.os.Errno } = "hl_input_keymap"
+}
+
+/// What `next` returns, as in c/input.c.
+const DEVICES: i32 = 1
+const KEY: i32 = 2
+const MOTION: i32 = 3
+const ABSOLUTE: i32 = 4
+const BUTTON: i32 = 5
+const SCROLL: i32 = 6
+
+/// `XF86Switch_VT_1`; the eleven after it follow.
+const SWITCH_VT: u32 = 0x1008fe01
+
+/// The options that make the keymap.
+@derive(Eq, Show)
+pub struct KeymapOptions {
+    pub file: str = ""
+    pub rules: str = ""
+    pub model: str = ""
+    pub layout: str = "us"
+    pub variant: str = ""
+    pub options: str = ""
+    pub num_lock: bool = false
+}
+
+/// The options of mice and touchpads.
+@derive(Eq, Show)
+pub struct PointerOptions {
+    pub left_handed: bool = false
+    pub natural_scroll: bool = false
+    pub scroll_button: i64 = 0
+    pub scroll_button_lock: bool = false
+    pub rotation: i64 = 0
+    /// As libinput counts them, -1 for that of the device.
+    pub scroll_method: i64 = -1
+    pub sensitivity: f64 = 0.0
+    pub accel_profile: str = ""
+    pub scroll_points: str = ""
+    pub while_typing_off: bool = true
+    pub touchpad_natural_scroll: bool = false
+    pub middle_emulation: bool = false
+    pub clickfinger: bool = false
+    pub tap: bool = true
+    pub tap_lmr: bool = false
+    pub tap_and_drag: bool = true
+    pub drag_lock: i64 = 0
+    pub drag_3fg: i64 = 0
+}
+
+pub struct Devices {
+    /// Readable when there are events, -1 if we do not read devices.
+    pub fd: i32 = -1
+    keymap: Option<KeymapOptions> = Option.None
+    pointer: Option<PointerOptions> = Option.None
+}
+
+pub fn Server.start_input(mut s: Server) needs { Input } fails { ScreenError } {
+    s.devices.fd = Input.start() catch {
+        std.os.Errno { code } => fail ScreenError { message: "cannot read input devices (errno $code)" }
+    }
+}
+
+pub fn Server.stop_input(mut s: Server) needs { Input } {
+    if s.devices.fd < 0 { return }
+    Input.stop()
+    s.devices.fd = -1
+}
+
+/// Applies the options that have changed: `setKeyboardLayout` and `setPointerConfigs`.
+pub fn Server.apply_input(mut s: Server) needs { hypoland.Sys, Input } {
+    if s.devices.fd < 0 { return }
+    if s.devices.pointer != .Some(s.config.pointer.clone()) {
+        let o = s.config.pointer.clone()
+        s.devices.pointer = .Some(o.clone())
+        let options = [
+            flag(o.left_handed), flag(o.natural_scroll), o.scroll_button.to_i32(), flag(o.scroll_button_lock), o.rotation.to_i32(),
+            o.scroll_method.to_i32(), flag(o.while_typing_off), flag(o.touchpad_natural_scroll), flag(o.middle_emulation), flag(o.clickfinger),
+            flag(o.tap), flag(o.tap_lmr), flag(o.tap_and_drag), o.drag_lock.to_i32(), o.drag_3fg.to_i32()
+        ]
+        provide { std.mem.Arena } {
+            try {
+                Input.configure(options, o.sensitivity, std.ffi.CStr.from_str(o.accel_profile)?, std.ffi.CStr.from_str(o.scroll_points)?)
+            } catch { _ => s.drm.log.push("input options with a zero byte in them") }
+        }
+    }
+    if s.devices.keymap != .Some(s.config.keymap.clone()) {
+        let o = s.config.keymap.clone()
+        s.devices.keymap = .Some(o.clone())
+        if !s.use_keymap(o) {
+            let what = "rules: ${o.rules}, model: ${o.model}, variant: ${o.variant}, options: ${o.options}, layout: ${o.layout}"
+            s.drm.log.push("Invalid keyboard layout passed. ( $what )")
+            let _ = s.use_keymap(KeymapOptions { num_lock: o.num_lock })
+        }
+    }
+}
+
+priv fn flag(on: bool) -> i32 { if on { 1 } else { 0 } }
+
+priv fn Server.use_keymap(mut s: Server, o: KeymapOptions) -> bool needs { hypoland.Sys, Input } {
+    let size = 0u32
+    let m: Vec<u32> = Vec.filled(4, 0u32)
+    let fd = provide { std.mem.Arena } {
+        try {
+            Input.keymap(
+                std.ffi.CStr.from_str(o.file)?, std.ffi.CStr.from_str(o.rules)?, std.ffi.CStr.from_str(o.model)?, std.ffi.CStr.from_str(o.layout)?,
+                std.ffi.CStr.from_str(o.variant)?, std.ffi.CStr.from_str(o.options)?, flag(o.num_lock), mut size, mut m
+            )?
+        } catch { _ => -1i32 }
+    }
+    if fd < 0 { return false }
+    s.set_keymap(fd, size)
+    s.modifiers(mods_of(m))
+    Input.leds()
+    true
+}
+
+priv fn mods_of(m: Vec<u32>) -> Mods { Mods { depressed: m[0], latched: m[1], locked: m[2], group: m[3] } }
+
+/// Handles what the devices have sent: `handleLibinputEvent`.
+pub fn Server.on_input(mut s: Server, mut p: hypoland.script.Script, ms: u32)
+    needs { hypoland.Sys, Kms, Input, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if s.devices.fd < 0 { return }
+    let _ = Input.dispatch() catch {
+        std.os.Errno { code } => {
+            s.drm.log.push("cannot read input devices (errno $code)")
+            return
+        }
+    }
+    let w: Vec<u32> = Vec.filled(3, 0u32)
+    let v: Vec<f64> = Vec.filled(4, 0.0)
+    loop {
+        match Input.next(mut w, mut v) {
+            DEVICES => {
+                s.set_devices(w[0] != 0, w[1] != 0)
+                Input.leds()
+            }
+            KEY => s.on_key(mut p, w[0], w[1], w[2] != 0)
+            MOTION => {
+                let (dx, dy) = if s.config.force_no_accel { (v[2], v[3]) } else { (v[0], v[1]) }
+                let touchpad = w[1] != 0
+                if touchpad && s.config.flip_x { dx = -dx }
+                if touchpad && s.config.flip_y { dy = -dy }
+                s.pointer_to(ms, w[0], s.pointer.x + dx, s.pointer.y + dy)
+            }
+            ABSOLUTE => s.pointer_to(ms, w[0], v[0] * s.frame.w.to_f64(), v[1] * s.frame.h.to_f64())
+            BUTTON => s.button(mut p, w[0], w[1], w[2] != 0)
+            SCROLL => s.on_scroll(mut p, w, v)
+            _ => return
+        }
+    }
+}
+
+/// The key goes out before the modifiers it changes.
+priv fn Server.on_key(mut s: Server, mut p: hypoland.script.Script, ms: u32, key: u32, down: bool)
+    needs { hypoland.Sys, Kms, Input, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let symbol = Input.symbol(key)
+    if !s.drm.active {
+        // libinput lets go of what was down when the console was switched
+        s.key(ms, key, down)
+    } else if symbol >= SWITCH_VT && symbol < SWITCH_VT + 12 {
+        // neither binds nor clients get to see it
+        if down { let _ = Kms.switch_to((symbol - SWITCH_VT).to_i32() + 1) }
+    } else if s.bind_key(mut p, ms, key, down) {
+        s.key(ms, key, down)
+    }
+    let m: Vec<u32> = Vec.filled(4, 0u32)
+    if Input.key(key, flag(down), mut m) != 0 {
+        s.modifiers(mods_of(m))
+        Input.leds()
+    }
+}
+
+/// `onMouseWheel`.
+priv fn Server.on_scroll(mut s: Server, mut p: hypoland.script.Script, w: Vec<u32>, v: Vec<f64>)
+    needs { hypoland.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let fingers = s.config.touchpad_scroll_factor <= 0.0 || w[1] == hypoland.proto.WL_POINTER_AXIS_SOURCE_FINGER
+    let factor = if fingers { s.config.touchpad_scroll_factor } else { s.config.scroll_factor }
+    let passed: Vec<Scroll> = []
+    for i in 0..2u64 {
+        if (w[2] >> i.to_u32()) & 1 == 0 { continue }
+        let a = Scroll { axis: i.to_u32(), value: v[i], clicks: std.f64.round(v[i + 2]).to_i32(), source: w[1] }
+        if !s.bind_wheel(mut p, a) { continue }
+        a.value *= factor
+        a.clicks = std.f64.round(v[i + 2] * factor).to_i32()
+        passed.push(a)
+    }
+    if !passed.is_empty() { s.scroll(w[0], passed) }
+}
