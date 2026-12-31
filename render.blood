@@ -32,7 +32,7 @@ pub struct Source {
 /// One step of drawing a frame.
 @derive(Copy)
 pub enum Op {
-    /// The colour's alpha is not multiplied in yet, as in the config.
+    /// The colour has its alpha multiplied in, as in the config.
     Fill { area: Clip, color: u32 }
     /// What a surface shows, with its top left corner at `x`, `y`.
     Draw { surface: u64, src: Source, x: i64, y: i64, clip: Clip }
@@ -66,21 +66,13 @@ pub fn clip_of(r: hypoland.geom.Rect) -> Clip {
 
 pub fn Image.fill(mut i: Image, area: Clip, color: u32) {
     let c = area.and(i.clip())
-    let p = premultiplied(color)
     for y in c.y0..c.y1 {
         for x in c.x0..c.x1 {
             let at = (y * i.w + x).to_u64()
-            i.px[at] = over(p, i.px[at])
+            i.px[at] = over(color, i.px[at])
         }
     }
 }
-
-pub fn premultiplied(color: u32) -> u32 {
-    let a = color >> 24
-    (a << 24) | (times(color, 16, a) << 16) | (times(color, 8, a) << 8) | times(color, 0, a)
-}
-
-priv fn times(color: u32, shift: u32, a: u32) -> u32 { (((color >> shift) & 255) * a + 127) / 255 }
 
 /// A frame of `size` pixels around `r`.
 pub fn border(mut ops: Vec<Op>, r: Clip, size: i64, color: u32) {
@@ -130,11 +122,9 @@ test "opaque replaces, transparent keeps, half mixes" {
 }
 
 test "a colour with alpha is mixed in" {
-    assert premultiplied(0xff102030) == 0xff102030
-    assert premultiplied(0x80ff0000) == 0x80800000
     let i = Image.new(1, 1)
-    i.fill(i.clip(), 0x80ffffff)
-    assert i.px[0] == 0xff808080
+    i.fill(i.clip(), 0x80800000)
+    assert i.px[0] == 0xff800000
 }
 
 test "a colour brighter than its alpha does not spill over" {

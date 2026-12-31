@@ -69,6 +69,12 @@ def compare_painters():
             s.dispatch('hl.dsp.window.resize({ x = -500, y = 0, relative = true })')
         time.sleep(0.5)
         same_picture(sessions, "borders that shine through")
+        for s in sessions:
+            x, y, w, h = s.windows()["three"]
+            px = s.shot()
+            # ff0000 at 20 % on the background, 111111
+            assert difference(bytes.fromhex(e2e.pixel(px, x - 5, y + 50)), bytes((65, 14, 14)))[0] <= 1, e2e.pixel(px, x - 5, y + 50)
+        print("ok they have the colour they should")
     finally:
         for s in sessions:
             s.close()

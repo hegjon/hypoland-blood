@@ -204,8 +204,7 @@ priv fn Server.paint(mut s: Server, target: u32) needs { Gl } {
                 Gl.use_program(p.id)
                 Gl.uniform2(p.size, all.x1.to_f32(), all.y1.to_f32())
                 Gl.uniform4(p.box, 0.0, 0.0, all.x1.to_f32(), all.y1.to_f32())
-                let c = hypoland.render.premultiplied(color)
-                Gl.uniform4(p.color, part_of(c, 16), part_of(c, 8), part_of(c, 0), part_of(c, 24))
+                Gl.uniform4(p.color, part_of(color, 16), part_of(color, 8), part_of(color, 0), part_of(color, 24))
             }
             .Draw { surface, src, x, y, clip } => {
                 if src.to_w <= 0 || src.to_h <= 0 || !scissor(clip.and(all)) { continue }
