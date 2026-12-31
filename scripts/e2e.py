@@ -198,4 +198,5 @@ def cpu(pid):
     return int(f[11]) + int(f[12])
 
 
-main()
+if __name__ == "__main__":
+    main()
