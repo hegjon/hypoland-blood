@@ -653,9 +653,14 @@ priv fn Server.drop_empty(mut s: Server) {
 pub fn Server.show_workspace(mut s: Server, id: i64) {
     if id == s.active { return }
     let _ = s.workspace(id)
+    s.release_buttons(s.seat.now)
     s.former = s.active
     s.active = id
-    if !s.is_keyboard_taken() { s.current = 0 }
+    // a layer keeps the keyboard only if no window had the focus: `rawWindowFocus`
+    if s.current != 0 && !s.is_keyboard_taken() {
+        s.current = 0
+        s.seat.layer = .None
+    }
     if s.candidate(id) is .Some(w) { s.focus(w) }
     s.drop_empty()
     s.arrange()
