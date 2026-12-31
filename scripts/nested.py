@@ -20,6 +20,8 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 
+import wl
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SEARCH = [pathlib.Path("/usr/share/wayland"), pathlib.Path("/usr/share/wayland-protocols")]
 GLOBALS = [("wl_compositor", 6), ("wl_shm", 1), ("wl_seat", 9), ("xdg_wm_base", 6), ("wp_cursor_shape_manager_v1", 1)]
@@ -391,9 +393,31 @@ def main():
     for i in range(5):
         host.move(x + 100 + i, y + 100)
     s.wait(lambda: s.active() == "one", "the focus to follow the pointer")
-    s.wait(lambda: host.cursor == "surface", "foot's cursor")
+    s.wait(lambda: host.cursor == 9, "the shape that foot asks for")
     host.move(5, 5)
     s.wait(lambda: host.cursor == 1, "the plain cursor in the gap")
+
+    # one that draws its own
+    c = wl.Client(s.run / "wayland-1")
+    pointer = c.call(c.bind("wl_seat"), "get_pointer")
+    wl.Layer(c, "drawn", 2, 0xFF101010, anchor=wl.TOP | wl.LEFT, size=(60, 60))
+    c.sync()
+    c.sync()
+    host.move(30, 30)
+    s.pass_time(0.1)
+    c.sync()
+    serial = c.last(pointer, "enter")[0]
+    picture = c.call(next(i for i, t in c.objects.items() if t == "wl_compositor"), "create_surface")
+    c.call(picture, "attach", c.buffer(10, 20, 0xFFFFFF00), 0, 0)
+    c.call(picture, "commit")
+    c.call(pointer, "set_cursor", serial, picture, 5, 6)
+    c.sync()
+    s.wait(lambda: host.cursor == "surface", "a client's own cursor")
+    c.call(pointer, "set_cursor", serial, 0, 0, 0)
+    c.sync()
+    s.wait(lambda: host.cursor == "hidden", "no cursor")
+    c.close()
+    s.wait(lambda: host.cursor == 9, "that of foot below, after the client is gone")
     print("ok the focus follows the pointer, and the cursor is that of what is below")
 
     # foot tells about motion from one cell to another

@@ -6,7 +6,7 @@ namespace hypoland.server
 pub enum Kind {
     Display, Registry, Compositor, Subcompositor, Shm, Region, Output, Seat, Pointer, Keyboard, Touch
     WmBase, XdgOutputManager, XdgOutput, DecorationManager, ScreencopyManager
-    DataDeviceManager, DataDevice, DataSource, Viewporter
+    DataDeviceManager, DataDevice, DataSource, Viewporter, CursorShapes, CursorDevice
     Pool { at: u64 }
     Buffer { at: u64 }
     Surface { at: u64 }
@@ -221,6 +221,8 @@ pub struct Capture {
     pub client: u64
     pub id: u32
     pub area: hypoland.render.Clip
+    /// With the cursor on it.
+    pub cursor: bool
 }
 
 pub struct Window {
@@ -254,6 +256,10 @@ pub struct Config {
     pub keymap: KeymapOptions = KeymapOptions {}
     pub pointer: PointerOptions = PointerOptions {}
     pub force_no_accel: bool = false
+    pub cursor_invisible: bool = false
+    pub cursor_hide_on_key: bool = false
+    /// In seconds, 0 for never.
+    pub cursor_timeout: f64 = 0.0
     pub flip_x: bool = false
     pub flip_y: bool = false
     pub scroll_factor: f64 = 1.0
@@ -301,6 +307,7 @@ pub struct Server {
     /// The screen we are on, if any.
     pub drm: Drm = Drm {}
     pub devices: Devices = Devices {}
+    pub cursors: Cursors = Cursors {}
     pub output: str = "HEADLESS-1"
     /// Its size in millimetres, and how often it shows a frame in thousandths of a hertz.
     pub physical_w: i32 = 0
@@ -1000,6 +1007,7 @@ pub fn Server.render(mut s: Server) {
         match op {
             .Fill { area, color } => s.frame.fill(area, color)
             .Draw { surface, src, x, y, clip } => s.frame.draw(s.surfaces[surface].now.pixels, src, x, y, clip)
+            .Cursor { .. } => {}
         }
     }
     s.dirty = false

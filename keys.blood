@@ -548,6 +548,7 @@ priv fn Server.held_mods(s: Server) -> u32 { s.seat.mods.depressed & 0xff }
 /// Runs what a key is bound to, and returns whether clients get it: `onKeyEvent`.
 pub fn Server.bind_key(mut s: Server, mut p: hypoland.script.Script, ms: u32, key: u32, down: bool) -> bool
     needs { hypoland.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    s.hide_cursor_for_key()
     let code = key.to_u64() + 8
     if s.seat.symbols.is_empty() || code >= s.seat.symbols.len() { return true }
     let sym = s.seat.symbols[code]

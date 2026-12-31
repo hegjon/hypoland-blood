@@ -47,10 +47,10 @@ def settled(vm, wanted, secs=5):
 
 
 def own(vm):
-    """Our screenshot, which comes out of the VM as text."""
+    """Our screenshot with the cursor, which comes out of the VM as text."""
     import base64
     import zlib
-    vm.run("grim -t ppm /run/own.ppm")
+    vm.run("grim -c -t ppm /run/own.ppm")
     text = vm.run("python3 -c 'import base64, zlib; print(base64.b64encode(zlib.compress(open(\"/run/own.ppm\", \"rb\").read())).decode())'")
     return ppm(zlib.decompress(base64.b64decode(text.split()[-1])))
 

@@ -125,6 +125,9 @@ pub struct Drm {
     front: u64 = 1
     /// The card has not said yet that the last frame is on the screen.
     pending: bool = false
+    /// The cursor that is on the screen, and whether what it shows has changed since.
+    cursor: Option<hypoland.render.Op> = Option.None
+    pub redraw_cursor: bool = false
     /// Nothing is tried before this.
     pub after: u64 = 0
 }
@@ -495,7 +498,8 @@ pub fn Server.on_flip(mut s: Server) needs { Kms } {
 /// Shows the next frame, if the screen is ready for it and there is a reason to: `CDRMOutput::commitState`.
 pub fn Server.scan_out(mut s: Server, ms: u32, now: u64) needs { hypoland.Sys, Kms, Gl } {
     if !s.drm.active || s.drm.pending || now < s.drm.after { return }
-    let changed = s.dirty || s.unseen || s.drm.modeset
+    let cursor = s.cursor_op()
+    let changed = s.dirty || s.unseen || s.drm.modeset || s.drm.redraw_cursor || cursor != s.drm.cursor
     if !changed && !s.wants_frame() { return }
     // without a change the same frame again, which tells when it is time for the next one
     let at = if changed { 1 - s.drm.front } else { s.drm.front }
@@ -520,6 +524,8 @@ pub fn Server.scan_out(mut s: Server, ms: u32, now: u64) needs { hypoland.Sys, K
     s.drm.after = 0
     s.drm.front = at
     s.drm.pending = true
+    s.drm.cursor = cursor
+    s.drm.redraw_cursor = false
     s.dirty = false
     s.unseen = false
     s.send_frames(ms)
@@ -542,9 +548,9 @@ priv fn Server.draw_scanout(mut s: Server, at: u64) needs { hypoland.Sys, Kms, G
     }
     let b = s.drm.buffers[at]
     if b.texture != 0 {
-        s.paint_out(b.texture)
+        s.paint_out(b.texture, true)
     } else {
-        let px = s.picture(s.frame.clip())
+        let px = s.picture(s.frame.clip(), true)
         let _ = Kms.write_dumb(fd, b.handle, b.stride, w.to_i32(), px)?
     }
 }

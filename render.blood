@@ -18,7 +18,7 @@ pub struct Clip {
 }
 
 /// A buffer, and how it is shown: the part of it to take, and the size to give that.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Source {
     pub w: i64
     pub h: i64
@@ -30,12 +30,14 @@ pub struct Source {
 }
 
 /// One step of drawing a frame.
-@derive(Copy)
+@derive(Copy, Eq)
 pub enum Op {
     /// The colour has its alpha multiplied in, as in the config.
     Fill { area: Clip, color: u32 }
     /// What a surface shows, with its top left corner at `x`, `y`.
     Draw { surface: u64, src: Source, x: i64, y: i64, clip: Clip }
+    /// An image of our own cursor.
+    Cursor { shape: u64, frame: u64, src: Source, x: i64, y: i64 }
 }
 
 /// A whole buffer with `scale` pixels to each of the surface's.

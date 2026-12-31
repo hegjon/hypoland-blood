@@ -14,6 +14,8 @@ pub struct Mods {
 @derive(Copy, Eq, Show)
 pub enum Cursor {
     Default
+    /// One of cursor-shape-v1.
+    Shape { shape: u32 }
     Hidden
     Surface { at: u64, x: i32, y: i32 }
 }
@@ -172,11 +174,6 @@ pub fn Server.set_cursor(mut s: Server, c: u64, id: u32, surface: Option<u64>, x
     let .Some(over) = s.seat.over else { return }
     if s.surfaces[over].client != c { return }
     s.seat.cursor = if surface is .Some(i) { Cursor.Surface { at: i, x: x, y: y } } else { Cursor.Hidden }
-}
-
-/// The cursor to show: the client's on its window, ours in the gaps and on the borders.
-pub fn Server.shown_cursor(s: Server) -> Cursor {
-    if s.seat.inside { s.seat.cursor } else { Cursor.Default }
 }
 
 /// A surface is going away or has nothing to show any more.
@@ -460,6 +457,7 @@ pub fn Server.pointer_to(mut s: Server, now: u32, ms: u32, x: f64, y: f64) {
     }
     let recent = now >= s.seat.moved_at && now - s.seat.moved_at < 500
     s.seat.moved_at = now
+    s.unhide_cursor()
     s.pointer = to
     let pixel = hypoland.geom.Point { x: std.f64.floor(to.x), y: std.f64.floor(to.y) }
     let (dx, dy) = (pixel.x - s.seat.pixel.x, pixel.y - s.seat.pixel.y)

@@ -1,0 +1,376 @@
+/// The picture of the pointer: XCursor themes as in `src/managers/XCursorManager.cpp`, which of their shapes is shown
+/// as in `src/pointer/cursor/CursorManager.cpp`, and hiding it as in `src/render/Renderer.cpp`.
+namespace hypoland.server
+
+/// Where libXcursor looks for themes without an `XCURSOR_PATH`.
+const LIBRARY: str = "~/.local/share/icons:~/.icons:/usr/share/icons:/usr/share/pixmaps"
+/// "Xcur", and the kind of chunk that has an image.
+const XCURSOR_MAGIC: u32 = 0x72756358
+const XCURSOR_IMAGE: u32 = 0xfffd0002
+const XCURSOR_MAX: u32 = 0x7fff
+/// How many shapes there are in cursor-shape-v1.
+const SHAPES: u32 = 36
+
+pub struct CursorImage {
+    pub w: i64
+    pub h: i64
+    hot_x: i64
+    hot_y: i64
+    /// How long it is shown, in milliseconds.
+    delay: u32
+    pub px: Vec<u32>
+    pub texture: u32 = 0
+}
+
+/// A shape, with more than one image if it is animated.
+pub struct CursorShape { pub images: Vec<CursorImage> }
+
+priv struct Named {
+    name: str
+    at: u64
+}
+
+pub struct Cursors {
+    /// The first is the one for names that the theme does not have. Empty while no theme is loaded.
+    pub shapes: Vec<CursorShape> = Vec.new<CursorShape>()
+    /// The names that were asked for so far.
+    names: Vec<Named> = Vec.new<Named>()
+    dirs: Vec<str> = Vec.new<str>()
+    /// Of `hyprctl setcursor`, empty and 0 for those of the environment.
+    theme: str = ""
+    size: i64 = 0
+    /// What is shown of ours, and when the next image of it is due, 0 for never.
+    at: u64 = 0
+    frame: u64 = 0
+    pub due: u64 = 0
+    /// Hidden until the pointer moves.
+    by_key: bool = false
+    by_time: bool = false
+    started: u32 = 0
+}
+
+/// The name of a shape in cursor-shape-v1, and the one that older themes have for it.
+priv fn names_of(shape: u32) -> (str, str) {
+    match shape {
+        1 => ("default", "left_ptr")
+        2 => ("context-menu", "left_ptr")
+        3 => ("help", "left_ptr")
+        4 => ("pointer", "hand2")
+        5 => ("progress", "watch")
+        6 => ("wait", "watch")
+        7 => ("cell", "plus")
+        8 => ("crosshair", "cross")
+        9 => ("text", "xterm")
+        10 => ("vertical-text", "xterm")
+        11 => ("alias", "dnd-link")
+        12 => ("copy", "dnd-copy")
+        13 => ("move", "dnd-move")
+        14 => ("no-drop", "dnd-none")
+        15 => ("not-allowed", "crossed_circle")
+        16 => ("grab", "hand1")
+        17 => ("grabbing", "hand1")
+        18 => ("e-resize", "right_side")
+        19 => ("n-resize", "top_side")
+        20 => ("ne-resize", "top_right_corner")
+        21 => ("nw-resize", "top_left_corner")
+        22 => ("s-resize", "bottom_side")
+        23 => ("se-resize", "bottom_right_corner")
+        24 => ("sw-resize", "bottom_left_corner")
+        25 => ("w-resize", "left_side")
+        26 => ("ew-resize", "sb_h_double_arrow")
+        27 => ("ns-resize", "sb_v_double_arrow")
+        28 => ("nesw-resize", "fd_double_arrow")
+        29 => ("nwse-resize", "bd_double_arrow")
+        30 => ("col-resize", "sb_h_double_arrow")
+        31 => ("row-resize", "sb_v_double_arrow")
+        32 => ("all-scroll", "fleur")
+        33 => ("zoom-in", "left_ptr")
+        34 => ("zoom-out", "left_ptr")
+        35 => ("dnd-ask", "dnd-copy")
+        36 => ("all-resize", "fleur")
+        _ => ("left_ptr", "")
+    }
+}
+
+priv fn distance(a: i64, b: i64) -> i64 { if a < b { b - a } else { a - b } }
+
+/// The images of the size nearest to `wanted` in an XCursor file: `XcursorFileLoadImages`.
+priv fn images_in(file: [u8], wanted: i64) -> Option<Vec<CursorImage>> {
+    let r = std.bytes.Reader.new(file)
+    if r.u32_le()? != XCURSOR_MAGIC { return .None }
+    let header = r.u32_le()?
+    r.skip(4)?
+    let n = r.u32_le()?
+    r.seek(header.to_u64())?
+    let best: Option<i64> = .None
+    let places: Vec<u64> = []
+    for _ in 0..n {
+        let kind = r.u32_le()?
+        let size = r.u32_le()?.to_i64()
+        let place = r.u32_le()?.to_u64()
+        if kind != XCURSOR_IMAGE { continue }
+        if best.is_none() || distance(size, wanted) < distance(best ?? 0, wanted) {
+            best = .Some(size)
+            places.clear()
+        }
+        if best == .Some(size) { places.push(place) }
+    }
+    let out: Vec<CursorImage> = []
+    for place in places {
+        r.seek(place)?
+        // its header repeats what the table says
+        r.skip(16)?
+        let (w, h) = (r.u32_le()?, r.u32_le()?)
+        let (x, y) = (r.u32_le()?, r.u32_le()?)
+        let delay = r.u32_le()?
+        if w == 0 || h == 0 || w > XCURSOR_MAX || h > XCURSOR_MAX || x > w || y > h { return .None }
+        let count = w.to_u64() * h.to_u64()
+        if r.remaining() < count * 4 { return .None }
+        let px: Vec<u32> = Vec.with_capacity<u32>(count)
+        for _ in 0..count { px.push(r.u32_le()?) }
+        out.push(CursorImage { w: w.to_i64(), h: h.to_i64(), hot_x: x.to_i64(), hot_y: y.to_i64(), delay: delay, px: px })
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// The themes that an `index.theme` falls back to.
+priv fn inherited(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in std.text.split(text, "\n") {
+        let line = std.text.trim(raw)
+        if !std.text.starts_with(line, "Inherits") { continue }
+        let rest = std.text.trim("${line[8..]}")
+        if !std.text.starts_with(rest, "=") { continue }
+        for name in std.text.split("${rest[1..]}", ",") {
+            let t = std.text.trim(name)
+            if !t.is_empty() { out.push("$t") }
+        }
+    }
+    out
+}
+
+/// The directories with the shapes of a theme and of those it falls back to, in the order of their names: `themePaths`.
+priv fn theme_dirs(theme: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let library = std.sys.Env.var("XCURSOR_PATH") ?? LIBRARY
+    let themes = [theme.clone()].to_vec()
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < themes.len() {
+        for base in std.text.split(library, ":") {
+            let path = "$base/${themes[i]}"
+            if std.text.starts_with(path, "~") { path = "$home${path[1..]}" }
+            // only a directory has that in it
+            if std.sys.Fs.exists("$path/cursors/.") catch { _ => false } { out.push("$path/cursors") }
+            let index = std.sys.Fs.read("$path/index.theme") catch { _ => continue }
+            for t in inherited(std.text.from_utf8_lossy(index)) {
+                if !themes.contains(t) { themes.push(t.clone()) }
+            }
+        }
+        i += 1
+    }
+    out.sort()
+    out
+}
+
+priv fn load_shape(dirs: Vec<str>, name: str, size: i64) -> Option<CursorShape> needs { std.sys.Fs } {
+    for dir in dirs {
+        let file = std.sys.Fs.read("$dir/$name") catch { _ => continue }
+        if images_in(file, size) is .Some(images) { return .Some(CursorShape { images: images }) }
+    }
+    .None
+}
+
+/// Any shape at all, for a theme without an arrow.
+priv fn any_shape(dirs: Vec<str>, size: i64) -> Option<CursorShape> needs { std.sys.Fs } {
+    for dir in dirs {
+        let files = std.sys.Fs.list(dir) catch { _ => continue }
+        for f in files {
+            let file = std.sys.Fs.read("$dir/${f.name}") catch { _ => continue }
+            if images_in(file, size) is .Some(images) { return .Some(CursorShape { images: images }) }
+        }
+    }
+    .None
+}
+
+/// `loadTheme`, with the size and theme of the environment unless `hyprctl setcursor` has said others.
+priv fn Server.load_theme(mut s: Server) needs { std.sys.Fs, std.sys.Env } {
+    if s.cursors.size <= 0 {
+        s.cursors.size = std.num.parse_i64(std.sys.Env.var("XCURSOR_SIZE") ?? "") catch { _ => 0i64 }
+        if s.cursors.size <= 0 { s.cursors.size = 24 }
+    }
+    let theme = s.cursors.theme.clone()
+    if theme.is_empty() { theme = std.sys.Env.var_non_empty("XCURSOR_THEME") ?? "default" }
+    let dirs = theme_dirs(theme)
+    let size = s.cursors.size
+    let arrow = load_shape(dirs, "left_ptr", size)
+    if arrow.is_none() { arrow = load_shape(dirs, "arrow", size) }
+    if arrow.is_none() { arrow = any_shape(dirs, size) }
+    s.cursors.shapes.push(arrow ?? CursorShape { images: [CursorImage { w: 32, h: 32, hot_x: 3, hot_y: 2, delay: 0, px: arrow_pixels() }] })
+    s.cursors.dirs = dirs
+}
+
+/// `changeTheme`.
+pub fn Server.set_cursor_theme(mut s: Server, theme: str, size: i64) {
+    for shape in s.cursors.shapes {
+        for i in shape.images {
+            if i.texture != 0 { s.gpu.dead.push(i.texture) }
+        }
+    }
+    s.cursors.shapes.clear()
+    s.cursors.names.clear()
+    s.cursors.theme = theme.clone()
+    s.cursors.size = size
+    s.cursors.at = 0
+    s.cursors.frame = 0
+    s.cursors.due = 0
+    s.drm.redraw_cursor = true
+}
+
+/// Where a shape is, after loading it if this is the first time: `getShape`.
+priv fn Server.shape_named(mut s: Server, name: str, older: str) -> u64 needs { std.sys.Fs } {
+    for n in s.cursors.names {
+        if n.name == name { return n.at }
+    }
+    let found = load_shape(s.cursors.dirs, name, s.cursors.size)
+    if found.is_none() && !older.is_empty() { found = load_shape(s.cursors.dirs, older, s.cursors.size) }
+    let at = 0u64
+    if found is .Some(shape) {
+        at = s.cursors.shapes.len()
+        s.cursors.shapes.push(shape)
+    }
+    s.cursors.names.push(Named { name: name.clone(), at: at })
+    at
+}
+
+/// Loads what is to be shown, and goes on to the next image of it when that is due: `setCursorFromName` and
+/// `tickAnimatedCursor`.
+pub fn Server.pick_cursor(mut s: Server, now: u64) needs { std.sys.Fs, std.sys.Env } {
+    if s.cursors.shapes.is_empty() { s.load_theme() }
+    if s.cursors.started == 0 { s.cursors.started = s.seat.now }
+    let limit = s.config.cursor_timeout
+    let last = if s.seat.moved_at == 0 { s.cursors.started } else { s.seat.moved_at }
+    s.cursors.by_time = limit > 0.0 && s.seat.now > last && (s.seat.now - last).to_f64() > limit * 1000.0
+    s.cursors.by_key = s.cursors.by_key && s.config.cursor_hide_on_key
+
+    let (name, older) = match s.shown_cursor() {
+        .Default => names_of(0)
+        .Shape { shape } => names_of(shape)
+        _ => {
+            s.cursors.due = 0
+            return
+        }
+    }
+    let at = s.shape_named(name, older)
+    let images = s.cursors.shapes[at].images.len()
+    if at != s.cursors.at || images < 2 {
+        s.cursors.at = at
+        s.cursors.frame = 0
+        s.cursors.due = 0
+        if images < 2 { return }
+    } else if s.cursors.due != 0 {
+        if now < s.cursors.due { return }
+        s.cursors.frame = (s.cursors.frame + 1) % images
+    }
+    let delay = s.cursors.shapes[at].images[s.cursors.frame].delay.to_u64()
+    s.cursors.due = if delay == 0 { 0 } else { now + delay * 1000000 }
+}
+
+/// When the cursor is to be looked at again without anything having happened.
+pub fn Server.next_cursor(s: Server, now: u64) -> Option<u64> {
+    let due: Option<u64> = if s.cursors.due == 0 { .None } else { .Some(s.cursors.due) }
+    // `cursorTicker`
+    if s.config.cursor_timeout > 0.0 && !s.cursors.by_time { due = .Some(std.num.min(due ?? now + 500000000, now + 500000000)) }
+    due
+}
+
+/// `ensureCursorRenderingMode`.
+priv fn Server.is_cursor_hidden(s: Server) -> bool { s.config.cursor_invisible || s.cursors.by_key || s.cursors.by_time }
+
+/// A key went down or up.
+pub fn Server.hide_cursor_for_key(mut s: Server) {
+    if s.config.cursor_hide_on_key { s.cursors.by_key = true }
+}
+
+/// The pointer has moved.
+pub fn Server.unhide_cursor(mut s: Server) {
+    s.cursors.by_key = false
+    s.cursors.by_time = false
+}
+
+/// The cursor to show: the client's on its window, ours in the gaps and on the borders.
+pub fn Server.shown_cursor(s: Server) -> Cursor {
+    if s.is_cursor_hidden() { return .Hidden }
+    if s.seat.inside { s.seat.cursor } else { Cursor.Default }
+}
+
+/// How to draw it on top of everything else: `renderSoftwareCursorsFor`.
+pub fn Server.cursor_op(s: Server) -> Option<hypoland.render.Op> {
+    match s.shown_cursor() {
+        .Hidden => .None
+        .Default | .Shape { .. } => {
+            if s.cursors.shapes.is_empty() { return .None }
+            let (shape, frame) = (s.cursors.at, s.cursors.frame)
+            let i = s.cursors.shapes[shape].images[frame]
+            .Some(hypoland.render.Op.Cursor {
+                shape: shape, frame: frame, src: hypoland.render.whole(i.w, i.h, 1)
+                x: std.f64.round(s.pointer.x - i.hot_x.to_f64()).to_i64(), y: std.f64.round(s.pointer.y - i.hot_y.to_f64()).to_i64()
+            })
+        }
+        .Surface { at, x, y } => {
+            if s.surfaces[at].now.is_empty() { return .None }
+            let src = hypoland.render.whole(s.surfaces[at].now.w, s.surfaces[at].now.h, std.num.max(s.surfaces[at].now.scale, 1))
+            src.opaque = s.surfaces[at].now.opaque
+            .Some(hypoland.render.Op.Draw {
+                surface: at, src: src, x: std.f64.round(s.pointer.x - x.to_f64()).to_i64(), y: std.f64.round(s.pointer.y - y.to_f64()).to_i64()
+                clip: s.frame.clip()
+            })
+        }
+    }
+}
+
+/// `wp_cursor_shape_device_v1.set_shape`. Only the client under the pointer has a say.
+pub fn Server.set_shape(mut s: Server, c: u64, id: u32, shape: u32) fails { ProtoError } {
+    if shape == 0 || shape > SHAPES {
+        fail ProtoError { object: id, code: hypoland.proto.WP_CURSOR_SHAPE_DEVICE_V1_ERROR_INVALID_SHAPE, message: "The shape is invalid" }
+    }
+    let .Some(over) = s.seat.over else { return }
+    if s.surfaces[over].client == c { s.seat.cursor = Cursor.Shape { shape: shape } }
+}
+
+priv fn xcursor(sizes: Vec<(u32, u32)>) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for v in [XCURSOR_MAGIC, 16, 0x10000, sizes.len().to_u32()] { b.push_u32_le(v) }
+    let at = 16 + 12 * sizes.len().to_u32()
+    for (size, _) in sizes {
+        for v in [XCURSOR_IMAGE, size, at] { b.push_u32_le(v) }
+        at += 36 + 4 * 2
+    }
+    for (size, color) in sizes {
+        for v in [36u32, XCURSOR_IMAGE, size, 1, 2, 1, 1, 0, 50, color, color] { b.push_u32_le(v) }
+    }
+    b
+}
+
+test "the images of the nearest size" {
+    let file = xcursor([(24u32, 1u32), (24u32, 2u32), (48u32, 3u32)].to_vec())
+    let found = images_in(file, 30) ?? Vec.new<CursorImage>()
+    assert found.len() == 2 && found[0].px == [1u32, 1].to_vec() && found[1].px == [2u32, 2].to_vec()
+    assert found[0].w == 2 && found[0].h == 1 && found[0].hot_x == 1 && found[0].delay == 50
+    let big = images_in(file, 1000) ?? Vec.new<CursorImage>()
+    assert big.len() == 1 && big[0].px[0] == 3
+}
+
+test "a broken cursor file" {
+    let file = xcursor([(24u32, 1u32)].to_vec())
+    for n in 0..file.len() { assert images_in(file[0..n], 24).is_none() }
+    assert images_in(file, 24).is_some()
+    // more pixels than there are
+    file[16 + 12 + 16] = 0xff
+    assert images_in(file, 24).is_none()
+}
+
+test "the themes a theme falls back to" {
+    assert inherited("[Icon Theme]\nName=x\n  Inherits = Adwaita , hicolor,\nInheritsNot\n") == ["Adwaita", "hicolor"].to_vec()
+    assert inherited("Name=Inherits=a").is_empty()
+}

@@ -225,7 +225,11 @@ priv fn serve(mut s: hypoland.server.Server, mut script: hypoland.script.Script,
             listening = true
         }
         s.apply_input()
+        s.pick_cursor(std.sys.Clock.now())
         let due = s.next_timer()
+        if s.host.on || s.drm.on {
+            if s.next_cursor(std.sys.Clock.now()) is .Some(at) { due = .Some(std.num.min(due ?? at, at)) }
+        }
         if !s.host.on && !s.drm.on && s.wants_frame() { due = .Some(std.num.min(due ?? next_frame, next_frame)) }
         if s.drm.after != 0 { due = .Some(std.num.min(due ?? s.drm.after, s.drm.after)) }
         let timeout: Option<u64> = .None
@@ -274,11 +278,13 @@ priv fn serve(mut s: hypoland.server.Server, mut script: hypoland.script.Script,
         let now = std.sys.Clock.now()
         if s.host.on {
             // it says when the next frame is due
+            s.pick_cursor(now)
             try {
                 s.update_cursor()?
                 s.present(ms)?
             } catch { std.os.Errno { code } => s.lose_host("no memory to share with it (errno $code)") }
         } else if s.drm.on {
+            s.pick_cursor(now)
             s.scan_out(ms, now)
             for line in std.mem.replace(mut s.drm.log, Vec.new<str>()) { std.sys.Stdio.eprintln(line) }
         } else if s.wants_frame() && now >= next_frame {

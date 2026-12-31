@@ -190,13 +190,28 @@ priv fn Server.texture_for(mut s: Server, i: u64) -> u32 needs { Gl } {
     id
 }
 
-/// Draws the frame into a texture of the size of the output.
-priv fn Server.paint(mut s: Server, target: u32) needs { Gl } {
+/// The texture with an image of our cursor.
+priv fn Server.cursor_texture(mut s: Server, shape: u64, frame: u64) -> u32 needs { Gl } {
+    if s.cursors.shapes[shape].images[frame].texture == 0 {
+        let id = new_texture()
+        let (w, h) = (s.cursors.shapes[shape].images[frame].w.to_i32(), s.cursors.shapes[shape].images[frame].h.to_i32())
+        Gl.tex_image(TEXTURE_2D, 0, BGRA.to_i32(), w, h, 0, BGRA, UNSIGNED_BYTE, .Some(s.cursors.shapes[shape].images[frame].px[..]))
+        s.cursors.shapes[shape].images[frame].texture = id
+    }
+    s.cursors.shapes[shape].images[frame].texture
+}
+
+/// Draws the frame into a texture of the size of the output, with the cursor on it if that is wanted.
+priv fn Server.paint(mut s: Server, target: u32, cursor: bool) needs { Gl } {
     let all = s.frame.clip()
     Gl.bind_framebuffer(FRAMEBUFFER, s.gpu.framebuffer)
     Gl.framebuffer_texture(FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, target, 0)
     Gl.viewport(0, 0, all.x1.to_i32(), all.y1.to_i32())
-    for op in s.scene() {
+    let ops = s.scene()
+    if cursor {
+        if s.cursor_op() is .Some(op) { ops.push(op) }
+    }
+    for op in ops {
         match op {
             .Fill { area, color } => {
                 if !scissor(area.and(all)) { continue }
@@ -209,22 +224,33 @@ priv fn Server.paint(mut s: Server, target: u32) needs { Gl } {
             .Draw { surface, src, x, y, clip } => {
                 if src.to_w <= 0 || src.to_h <= 0 || !scissor(clip.and(all)) { continue }
                 let id = s.texture_for(surface)
-                let p = s.gpu.textured
-                Gl.use_program(p.id)
-                Gl.bind_texture(TEXTURE_2D, id)
-                let same = src.part.w == src.to_w.to_f64() && src.part.h == src.to_h.to_f64()
-                let filter = if same { NEAREST } else { LINEAR }
-                Gl.tex_parameter(TEXTURE_2D, MIN_FILTER, filter)
-                Gl.tex_parameter(TEXTURE_2D, MAG_FILTER, filter)
-                let (w, h) = (src.w.to_f64(), src.h.to_f64())
-                Gl.uniform2(p.size, all.x1.to_f32(), all.y1.to_f32())
-                Gl.uniform4(p.box, x.to_f32(), y.to_f32(), src.to_w.to_f32(), src.to_h.to_f32())
-                Gl.uniform4(p.part, (src.part.x / w).to_f32(), (src.part.y / h).to_f32(), (src.part.w / w).to_f32(), (src.part.h / h).to_f32())
-                Gl.uniform1(p.opaque, if src.opaque { 1.0 } else { 0.0 })
+                s.stretch(id, src, x, y)
+            }
+            .Cursor { shape, frame, src, x, y } => {
+                if !scissor(all) { continue }
+                let id = s.cursor_texture(shape, frame)
+                s.stretch(id, src, x, y)
             }
         }
         Gl.draw_arrays(TRIANGLE_STRIP, 0, 4)
     }
+}
+
+/// Sets a texture up to be drawn with its top left corner at `x`, `y`.
+priv fn Server.stretch(s: Server, id: u32, src: hypoland.render.Source, x: i64, y: i64) needs { Gl } {
+    let all = s.frame.clip()
+    let p = s.gpu.textured
+    Gl.use_program(p.id)
+    Gl.bind_texture(TEXTURE_2D, id)
+    let same = src.part.w == src.to_w.to_f64() && src.part.h == src.to_h.to_f64()
+    let filter = if same { NEAREST } else { LINEAR }
+    Gl.tex_parameter(TEXTURE_2D, MIN_FILTER, filter)
+    Gl.tex_parameter(TEXTURE_2D, MAG_FILTER, filter)
+    let (w, h) = (src.w.to_f64(), src.h.to_f64())
+    Gl.uniform2(p.size, all.x1.to_f32(), all.y1.to_f32())
+    Gl.uniform4(p.box, x.to_f32(), y.to_f32(), src.to_w.to_f32(), src.to_h.to_f32())
+    Gl.uniform4(p.part, (src.part.x / w).to_f32(), (src.part.y / h).to_f32(), (src.part.w / w).to_f32(), (src.part.h / h).to_f32())
+    Gl.uniform1(p.opaque, if src.opaque { 1.0 } else { 0.0 })
 }
 
 /// Limits drawing to an area, unless that is empty.
@@ -237,13 +263,13 @@ priv fn scissor(c: hypoland.render.Clip) -> bool needs { Gl } {
 priv fn part_of(color: u32, shift: u32) -> f32 { ((color >> shift) & 255).to_f32() / 255.0 }
 
 /// Draws the frame into the memory behind `target`, for another process to show.
-pub fn Server.paint_out(mut s: Server, target: u32) needs { Gl } {
-    s.paint(target)
+pub fn Server.paint_out(mut s: Server, target: u32, cursor: bool) needs { Gl } {
+    s.paint(target, cursor)
     if s.gpu.finish { Gl.finish() } else { Gl.flush() }
 }
 
-/// The pixels of a part of the output, as they are now.
-pub fn Server.picture(mut s: Server, area: hypoland.render.Clip) -> Vec<u32> needs { Gl } {
+/// The pixels of a part of the output, as they are now, with the cursor on them if that is wanted.
+pub fn Server.picture(mut s: Server, area: hypoland.render.Clip, cursor: bool) -> Vec<u32> needs { Gl } {
     let (w, h) = (area.x1 - area.x0, area.y1 - area.y0)
     if !s.gpu.on {
         if s.dirty { s.render() }
@@ -251,7 +277,15 @@ pub fn Server.picture(mut s: Server, area: hypoland.render.Clip) -> Vec<u32> nee
         for y in area.y0..area.y1 {
             for x in area.x0..area.x1 { px.push(s.frame.px[(y * s.frame.w + x).to_u64()]) }
         }
-        return px
+        if !cursor { return px }
+        let out = hypoland.render.Image { w: w, h: h, px: px }
+        match s.cursor_op() {
+            .Some(.Cursor { shape, frame, src, x, y }) =>
+                out.draw(s.cursors.shapes[shape].images[frame].px, src, x - area.x0, y - area.y0, out.clip())
+            .Some(.Draw { surface, src, x, y, .. }) => out.draw(s.surfaces[surface].now.pixels, src, x - area.x0, y - area.y0, out.clip())
+            _ => {}
+        }
+        return out.px
     }
     if s.gpu.own == 0 || s.gpu.own_w != s.frame.w || s.gpu.own_h != s.frame.h {
         if s.gpu.own == 0 { s.gpu.own = new_texture() }
@@ -261,7 +295,7 @@ pub fn Server.picture(mut s: Server, area: hypoland.render.Clip) -> Vec<u32> nee
         s.gpu.own_w = s.frame.w
         s.gpu.own_h = s.frame.h
     }
-    s.paint(s.gpu.own)
+    s.paint(s.gpu.own, cursor)
     let px: Vec<u32> = Vec.filled((w * h).to_u64(), 0u32)
     Gl.read_pixels(area.x0.to_i32(), area.y0.to_i32(), w.to_i32(), h.to_i32(), BGRA, UNSIGNED_BYTE, mut px)
     px

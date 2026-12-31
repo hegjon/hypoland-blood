@@ -382,9 +382,9 @@ pub fn Server.present(mut s: Server, ms: u32) needs { hypoland.Sys, Gl } fails {
     if s.dirty || s.unseen {
         let .Some(at) = s.free_swap()? else { return }
         if s.host.swaps[at].texture != 0 {
-            s.paint_out(s.host.swaps[at].texture)
+            s.paint_out(s.host.swaps[at].texture, false)
         } else {
-            let px = s.picture(s.frame.clip())
+            let px = s.picture(s.frame.clip(), false)
             let _ = hypoland.Sys.shm_write(s.host.swaps[at].fd, 0, s.frame.w * 4, s.frame.w, px)?
         }
         s.dirty = false
@@ -482,7 +482,10 @@ priv fn Server.host_buffer(mut s: Server, kind: Remote, fd: i32, w: i64, h: i64,
 /// The picture of the cursor's surface has changed.
 pub fn Server.redraw_cursor(mut s: Server, i: u64) {
     if s.seat.cursor is .Surface { at, .. } {
-        if at == i { s.host.shown = .None }
+        if at == i {
+            s.host.shown = .None
+            s.drm.redraw_cursor = true
+        }
     }
 }
 
@@ -494,8 +497,11 @@ pub fn Server.update_cursor(mut s: Server) needs { hypoland.Sys, Gl } fails { st
     s.host.shown = .Some(cursor)
     let c = s.host.slot
     match cursor {
-        .Default => if s.host.shape != 0 {
-            hypoland.client.WpCursorShapeDeviceV1.send_set_shape(mut s.clients[c].out, s.host.shape, s.host.enter, 1)
+        .Default | .Shape { .. } => if s.host.shape != 0 {
+            let shape = if cursor is .Shape { shape } { shape } else { 1u32 }
+            // the last two are only in version 2: the copy and the move of all sides from before
+            shape = if shape == 35 { 12 } else if shape == 36 { 32 } else { shape }
+            hypoland.client.WpCursorShapeDeviceV1.send_set_shape(mut s.clients[c].out, s.host.shape, s.host.enter, shape)
         }
         .Hidden => hypoland.client.WlPointer.send_set_cursor(mut s.clients[c].out, s.host.pointer, s.host.enter, 0, 0, 0)
         .Surface { at, x, y } => {

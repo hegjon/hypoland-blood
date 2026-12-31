@@ -23,6 +23,7 @@ pub fn Server.globals(s: Server) -> Vec<Global> {
         Global { kind: Kind.DataDeviceManager, version: 3 }
         Global { kind: Kind.Viewporter, version: 1 }
         Global { kind: Kind.LayerShell, version: 5 }
+        Global { kind: Kind.CursorShapes, version: 2 }
     ].to_vec()
     if s.gpu.on && !s.gpu.formats.is_empty() { all.push(Global { kind: Kind.Dmabuf, version: 5 }) }
     all
@@ -43,6 +44,7 @@ pub fn interface_of(k: Kind) -> str {
         .Viewporter => hypoland.proto.WP_VIEWPORTER
         .Dmabuf => hypoland.proto.ZWP_LINUX_DMABUF_V1
         .LayerShell => hypoland.proto.ZWLR_LAYER_SHELL_V1
+        .CursorShapes => hypoland.proto.WP_CURSOR_SHAPE_MANAGER_V1
         _ => ""
     }
 }
@@ -153,6 +155,15 @@ priv fn Server.dispatch(mut s: Server, c: u64, h: hypoland.wire.Header, body: [u
                 s.surfaces[at].viewport = id_
             }
         }
+        .CursorShapes => match hypoland.proto.WpCursorShapeManagerV1.decode(op, mut r, mut fds)? {
+            .Destroy => s.forget(c, id)
+            .GetPointer { cursor_shape_device, .. } => s.add(c, cursor_shape_device, Kind.CursorDevice, o.version)?
+            .GetTabletToolV2 { cursor_shape_device, .. } => s.add(c, cursor_shape_device, Kind.CursorDevice, o.version)?
+        }
+        .CursorDevice => match hypoland.proto.WpCursorShapeDeviceV1.decode(op, mut r, mut fds)? {
+            .Destroy => s.forget(c, id)
+            .SetShape { shape, .. } => s.set_shape(c, id, shape)?
+        }
         .Viewport { at } => s.on_viewport(c, id, at, hypoland.proto.WpViewport.decode(op, mut r, mut fds)?)?
         .WmBase => s.on_wm_base(c, id, o.version, hypoland.proto.XdgWmBase.decode(op, mut r, mut fds)?)?
         .Positioner { at } => s.on_positioner(c, id, at, hypoland.proto.XdgPositioner.decode(op, mut r, mut fds)?)?
@@ -186,12 +197,12 @@ priv fn Server.dispatch(mut s: Server, c: u64, h: hypoland.wire.Header, body: [u
         }
         .ScreencopyManager => match hypoland.proto.ZwlrScreencopyManagerV1.decode(op, mut r, mut fds)? {
             .Destroy => s.forget(c, id)
-            .CaptureOutput { frame, .. } => s.new_capture(c, frame, o.version, s.frame.clip())?
-            .CaptureOutputRegion { frame, x, y, width, height, .. } => {
+            .CaptureOutput { frame, overlay_cursor, .. } => s.new_capture(c, frame, o.version, s.frame.clip(), overlay_cursor != 0)?
+            .CaptureOutputRegion { frame, overlay_cursor, x, y, width, height, .. } => {
                 let area = hypoland.render.Clip {
                     x0: x.to_i64(), y0: y.to_i64(), x1: x.to_i64() + width.to_i64(), y1: y.to_i64() + height.to_i64()
                 }
-                s.new_capture(c, frame, o.version, area.and(s.frame.clip()))?
+                s.new_capture(c, frame, o.version, area.and(s.frame.clip()), overlay_cursor != 0)?
             }
         }
         .Frame { at } => match hypoland.proto.ZwlrScreencopyFrameV1.decode(op, mut r, mut fds)? {
@@ -929,7 +940,7 @@ priv fn Server.send_decoration(mut s: Server, i: u64) {
     }
 }
 
-priv fn Server.new_capture(mut s: Server, c: u64, id: u32, version: u32, area: hypoland.render.Clip) fails { ProtoError } {
+priv fn Server.new_capture(mut s: Server, c: u64, id: u32, version: u32, area: hypoland.render.Clip, cursor: bool) fails { ProtoError } {
     let at = s.captures.len()
     for i in 0..s.captures.len() {
         if !s.captures[i].alive {
@@ -938,7 +949,7 @@ priv fn Server.new_capture(mut s: Server, c: u64, id: u32, version: u32, area: h
         }
     }
     s.add(c, id, Kind.Frame { at: at }, version)?
-    let f = Capture { client: c, id: id, area: area }
+    let f = Capture { client: c, id: id, area: area, cursor: cursor }
     if at == s.captures.len() { s.captures.push(f) } else { s.captures[at] = f }
     let w = area.x1 - area.x0
     let h = area.y1 - area.y0
@@ -963,7 +974,7 @@ priv fn Server.copy_frame(mut s: Server, c: u64, id: u32, at: u64, buffer: u32, 
     if b.w != w || b.h != h || !b.opaque || b.dma.is_some() {
         fail ProtoError { object: id, code: hypoland.proto.ZWLR_SCREENCOPY_FRAME_V1_ERROR_INVALID_BUFFER, message: "the buffer does not match the frame" }
     }
-    let px = s.picture(a)
+    let px = s.picture(a, s.captures[at].cursor)
     let sent = try hypoland.Sys.shm_write(s.pools[b.pool].fd, b.offset, b.stride, b.w, px)
     if sent is .Err(_) {
         hypoland.proto.ZwlrScreencopyFrameV1.send_failed(mut s.clients[c].out, id)

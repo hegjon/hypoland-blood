@@ -177,6 +177,25 @@ def main():
         hands.point(500, 300)
         expect("the pointer too", near(pos(vm), (500, 300), 2), pos(vm))
 
+        # whether it is there is in the difference between two screenshots
+        def cursor():
+            vm.run("grim -t ppm /run/a.ppm; grim -c -t ppm /run/b.ppm")
+            return vm.run("cmp -s /run/a.ppm /run/b.ppm; echo $?").split()[-1] == "1"
+
+        expect("the cursor is shown", cursor())
+        vm.run("hyprctl eval 'hl.config({ cursor = { hide_on_key_press = true } })'")
+        hands.type("z")
+        expect("a key hides it", not cursor())
+        hands.move(5, 5)
+        expect("and a movement brings it back", cursor())
+        vm.run("hyprctl eval 'hl.config({ cursor = { hide_on_key_press = false, inactive_timeout = 0.5 } })'")
+        time.sleep(1.2)
+        expect("it hides after a while", not cursor())
+        hands.move(-5, -5)
+        expect("until it moves", cursor())
+        vm.run("hyprctl eval 'hl.config({ cursor = { inactive_timeout = 0 } })'")
+        hands.type("\n")
+
         vm.run("hyprctl eval 'hl.config({ input = { kb_layout = \"nonsense\" } })'")
         time.sleep(0.2)
         hands.type("us\n")

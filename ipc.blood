@@ -66,12 +66,27 @@ priv fn single(mut s: hypoland.server.Server, mut p: hypoland.script.Script, req
     }
     if std.text.starts_with(command, "repl ") { return p.eval(mut s, "${command[5..]}", true) }
     if std.text.starts_with(command, "dispatch ") { return p.eval(mut s, "return hl.dispatch(${command[9..]})", false) }
+    if std.text.starts_with(command, "setcursor") { return set_cursor(mut s, command) }
     if std.text.starts_with(command, "reload") {
         p.load(mut s)
         return OK
     }
     if command == "configerrors" { return config_errors(p, f) }
     "unknown request"
+}
+
+/// `dispatchSetCursor`: the last word is the size, and what is before it the theme.
+priv fn set_cursor(mut s: hypoland.server.Server, command: str) -> str {
+    let words: Vec<str> = []
+    for w in std.text.split(command, " ") {
+        if !w.is_empty() { words.push("$w") }
+    }
+    let size = std.num.parse_i64(words[words.len() - 1]) catch { _ => return "size not int" }
+    if size <= 0 { return "size not positive" }
+    let theme = ""
+    for i in 1..words.len() - 1 { theme = if i == 1 { words[i].clone() } else { "$theme ${words[i]}" } }
+    s.set_cursor_theme(theme, size)
+    OK
 }
 
 /// The replies as `std.json` writes them: the C++'s names in its order. What has a default is always that here.
