@@ -481,12 +481,19 @@ priv fn Server.ideal(s: Server, r: hypoland.geom.Rect) -> hypoland.geom.Rect {
 
 priv fn near(a: f64, b: f64) -> bool { a - b < 1.0 && b - a < 1.0 }
 
+/// The gap at the left or right edge of a node: none at its own end of the work area, and twice as much
+/// at the other end. The C++ has that for scrolling, but a full dwindle layout gets there too.
+priv fn side_gap(edge: f64, own: f64, other: f64, gap: f64) -> f64 {
+    if hypoland.geom.sticks(edge, own) { return 0.0 }
+    if hypoland.geom.sticks(edge, other) { 2.0 * gap } else { gap }
+}
+
 /// A window's place in its layout node: gaps towards other windows, then room for the border.
 pub fn inset(node: hypoland.geom.Rect, area: hypoland.geom.Rect, c: Config) -> hypoland.geom.Rect {
     let b = c.border_size.to_f64()
-    let left = b + if hypoland.geom.sticks(node.x, area.x) { 0.0 } else { c.gaps_in }
+    let left = b + side_gap(node.x, area.x, area.x + area.w, c.gaps_in)
     let top = b + if hypoland.geom.sticks(node.y, area.y) { 0.0 } else { c.gaps_in }
-    let right = b + if hypoland.geom.sticks(node.x + node.w, area.x + area.w) { 0.0 } else { c.gaps_in }
+    let right = b + side_gap(node.x + node.w, area.x + area.w, area.x, c.gaps_in)
     let bottom = b + if hypoland.geom.sticks(node.y + node.h, area.y + area.h) { 0.0 } else { c.gaps_in }
     // less than nothing where the gaps leave no room, as in the C++
     hypoland.geom.Rect { x: node.x + left, y: node.y + top, w: node.w - left - right, h: node.h - top - bottom }
@@ -946,4 +953,13 @@ pub fn Server.wants_frame(s: Server) -> bool {
         if s.surfaces[s.root_of(i)].window == 0 || s.is_shown(i) { return true }
     }
     false
+}
+
+test "gaps at the edges of the work area" {
+    let area = hypoland.geom.Rect { x: 20.0, y: 20.0, w: 581.0, h: 630.0 }
+    let c = Config { gaps_in: 5.0, border_size: 1 }
+    let all = inset(area, area, c)
+    assert all.x == 21.0 && all.w == 579.0 && all.y == 21.0 && all.h == 628.0
+    let last = inset(hypoland.geom.Rect { x: 600.0, y: 511.0, w: 1.0, h: 27.0 }, area, c)
+    assert last.x == 611.0 && last.w == -11.0 && last.y == 517.0 && last.h == 15.0
 }
