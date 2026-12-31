@@ -39,8 +39,45 @@ priv fn outside(v: f64, lo: f64, hi: f64) -> f64 {
 pub fn Rect.rounded(r: Rect) -> Rect {
     let x = std.f64.round(r.x)
     let y = std.f64.round(r.y)
-    rect(x, y, std.f64.round(r.x + r.w - x), std.f64.round(r.y + r.h - y))
+    // a size of nothing can become -1 here, as in the C++
+    Rect { x: x, y: y, w: std.f64.round(r.x + r.w - x), h: std.f64.round(r.y + r.h - y) }
+}
+
+/// Whether something can be reserved around `free`, as `CReservedArea` has it: two of its corners have to be on the
+/// output. So layers can reserve more than there is, and leave less than nothing.
+pub fn Rect.can_hold(all: Rect, free: Rect) -> bool {
+    let within = 0.0001
+    let (x0, y0, x1, y1) = (free.x + within, free.y + within, free.x + free.w - within, free.y + free.h - within)
+    free.w != 0.0 && free.h != 0.0 && x0 >= 0.0 && y0 >= 0.0 && x0 < all.w && y0 < all.h
+        && x1 >= 0.0 && y1 >= 0.0 && x1 < all.w && y1 < all.h
+}
+
+/// Whether the low edge of `a` is at the high edge of `b`, along one axis: up to half of the smaller one may overlap.
+pub fn adjacent(a_min: f64, a_max: f64, b_min: f64, b_max: f64) -> bool {
+    if sticks(a_min, b_max) { return true }
+    if a_min >= b_max { return false }
+    if (b_min <= a_min && b_max >= a_max) || (a_min <= b_min && a_max >= b_max) { return false }
+    b_max - a_min <= std.num.min(a_max - a_min, b_max - b_min) * 0.5
 }
 
 /// Whether two edges are the same one, give or take rounding.
 pub fn sticks(a: f64, b: f64) -> bool { a - b < 2.0 && b - a < 2.0 }
+
+test "edges that touch" {
+    assert adjacent(100.0, 200.0, 0.0, 100.0)
+    assert adjacent(101.0, 200.0, 0.0, 100.0)
+    assert !adjacent(102.0, 200.0, 0.0, 100.0)
+    // half of the smaller one may overlap, but one may not be in the other
+    assert adjacent(60.0, 140.0, 0.0, 100.0)
+    assert !adjacent(59.0, 139.0, 0.0, 100.0)
+    assert !adjacent(20.0, 90.0, 0.0, 100.0)
+}
+
+test "what can be reserved" {
+    let screen = rect(0.0, 0.0, 621.0, 670.0)
+    assert screen.can_hold(rect(20.0, 20.0, 581.0, 630.0))
+    // less than nothing is left, up to where the far corner is outside
+    assert screen.can_hold(Rect { x: 20.0, y: 20.0, w: 581.0, h: -10.0 })
+    assert !screen.can_hold(Rect { x: 20.0, y: 20.0, w: 581.0, h: -20.0 })
+    assert !screen.can_hold(Rect { x: 20.0, y: 20.0, w: 581.0, h: 0.0 })
+}

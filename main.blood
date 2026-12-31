@@ -203,6 +203,7 @@ priv fn serve(mut s: hypoland.server.Server, mut script: hypoland.script.Script,
         let _ = std.sys.Poll.wait(mut p, mut events, timeout)?
         // as in the events that are passed on from outside
         let ms = (std.sys.Clock.now() / 1000000 & 0xffffffff).to_u32()
+        s.seat.now = ms
 
         // new clients last: they may get the slot, and so the token, of one that these events close
         let accept_wayland = false

@@ -1,0 +1,450 @@
+/// Bars, wallpapers and launchers: `src/protocols/LayerShell.cpp`, `src/desktop/view/LayerSurface.cpp` and
+/// `arrangeLayersForMonitor` of `src/render/Renderer.cpp`.
+namespace hypoland.server
+
+/// What a client sets, in force from its next commit.
+@derive(Copy)
+pub struct LayerState {
+    pub anchor: u32 = 0
+    pub exclusive: i64 = 0
+    pub edge: u32 = 0
+    pub w: i64 = 0
+    pub h: i64 = 0
+    pub left: i64 = 0
+    pub right: i64 = 0
+    pub top: i64 = 0
+    pub bottom: i64 = 0
+    pub keyboard: u32 = 0
+    /// 0 is the background, 1 the bottom, 2 the top, 3 the overlay.
+    pub level: u32 = 0
+}
+
+/// A size a client was asked for and has not acknowledged.
+@derive(Copy)
+priv struct Asked { serial: u32 }
+
+pub struct Layer {
+    pub id: u64
+    pub surface: u64
+    pub name: str
+    pub next: LayerState
+    pub now: LayerState
+    /// Something was set since the last commit, and these among it.
+    pub changed: bool = false
+    pub changed_keyboard: bool = false
+    pub changed_level: bool = false
+    /// Where it is on the output, without a size until it is known.
+    pub rect: hypoland.geom.Rect = hypoland.geom.Rect {}
+    pub level: u32
+    pub keyboard: u32 = 0
+    pub mapped: bool = false
+    pub configured: bool = false
+    asked: Vec<Asked> = Vec.new<Asked>()
+}
+
+pub const BOTTOM_LAYER: u32 = 1
+pub const TOP_LAYER: u32 = 2
+const OVERLAY: u32 = 3
+const TOP: u32 = hypoland.proto.ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP
+const BOTTOM: u32 = hypoland.proto.ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM
+const LEFT: u32 = hypoland.proto.ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT
+const RIGHT: u32 = hypoland.proto.ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT
+const NO_KEYS: u32 = hypoland.proto.ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE
+const EXCLUSIVE: u32 = hypoland.proto.ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE
+const ON_DEMAND: u32 = hypoland.proto.ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND
+/// The C++ says -1 where the protocol has no code.
+const NO_CODE: u32 = 0xffffffff
+
+pub fn Server.layer_index(s: Server, surface: u64) -> Option<u64> {
+    for i in 0..s.layers.len() {
+        if s.layers[i].surface == surface { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Server.on_layer_shell(mut s: Server, c: u64, id: u32, version: u32, q: hypoland.proto.ZwlrLayerShellV1) fails { ProtoError } {
+    match q {
+        .Destroy => s.forget(c, id)
+        .GetLayerSurface { id_, surface, output, layer_: layer, namespace_ } => {
+            if output != 0 {
+                let known = if s.object(c, output) is .Some(o) { o.kind == Kind.Output } else { false }
+                if !known { fail ProtoError { object: id, code: NO_CODE, message: "Invalid output" } }
+            }
+            let i = s.surface_of(c, id, surface)?
+            if !(s.surfaces[i].role is .Nothing) || s.surfaces[i].xdg != 0 {
+                fail ProtoError { object: id, code: NO_CODE, message: "Surface already has a different role" }
+            }
+            if layer > OVERLAY {
+                fail ProtoError { object: id, code: hypoland.proto.ZWLR_LAYER_SHELL_V1_ERROR_INVALID_LAYER, message: "Invalid layer" }
+            }
+            s.add(c, id_, Kind.Layer { at: i }, version)?
+            s.surfaces[i].role = Role.Layer
+            s.surfaces[i].role_object = id_
+            s.next_layer += 1
+            s.layers.push(Layer {
+                id: s.next_layer, surface: i, name: namespace_.clone(), level: layer, next: LayerState { level: layer }, now: LayerState { level: layer }
+            })
+        }
+    }
+}
+
+pub fn Server.on_layer(mut s: Server, c: u64, id: u32, i: u64, q: hypoland.proto.ZwlrLayerSurfaceV1) fails { ProtoError } {
+    let ours = s.surfaces[i].alive && s.surfaces[i].client == c && s.surfaces[i].role_object == id
+    if q is .Destroy {
+        if ours { s.destroy_layer(i) }
+        s.forget(c, id)
+        return
+    }
+    if !ours { return }
+    let .Some(at) = s.layer_index(i) else { return }
+    let n = s.layers[at].next
+    match q {
+        .Destroy => return
+        .GetPopup { popup } => {
+            let .Some(o) = s.object(c, popup) else { fail ProtoError { object: id, code: 0, message: "invalid object $popup" } }
+            let .Popup { at: p } = o.kind else { fail ProtoError { object: id, code: 0, message: "invalid object $popup" } }
+            if s.surfaces[p].parent.is_some() || s.surfaces[p].role_object != popup {
+                fail ProtoError { object: id, code: NO_CODE, message: "Parent already exists!" }
+            }
+            s.surfaces[p].parent = .Some(i)
+            s.place_popup(p)
+            return
+        }
+        .AckConfigure { serial } => {
+            for k in 0..s.layers[at].asked.len() {
+                if s.layers[at].asked[k].serial == serial {
+                    let _ = s.layers[at].asked.try_remove(k)
+                    s.layers[at].configured = true
+                    return
+                }
+            }
+            fail ProtoError {
+                object: id, code: hypoland.proto.ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_SURFACE_STATE, message: "Serial invalid in ack_configure"
+            }
+        }
+        .SetSize { width, height } => {
+            // as in the C++, more than there is room for in an i32 is negative
+            n.w = signed(width)
+            n.h = signed(height)
+        }
+        .SetAnchor { anchor } => {
+            if anchor > (TOP | BOTTOM | LEFT | RIGHT) {
+                fail ProtoError { object: id, code: hypoland.proto.ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_ANCHOR, message: "Invalid anchor" }
+            }
+            n.anchor = anchor
+        }
+        .SetExclusiveZone { zone } => n.exclusive = zone.to_i64()
+        .SetMargin { top, right, bottom, left } => {
+            n.top = top.to_i64()
+            n.right = right.to_i64()
+            n.bottom = bottom.to_i64()
+            n.left = left.to_i64()
+        }
+        .SetKeyboardInteractivity { keyboard_interactivity } => {
+            if keyboard_interactivity > ON_DEMAND {
+                fail ProtoError {
+                    object: id, code: hypoland.proto.ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_KEYBOARD_INTERACTIVITY, message: "Invalid keyboard interactivity"
+                }
+            }
+            n.keyboard = keyboard_interactivity
+            s.layers[at].changed_keyboard = true
+        }
+        .SetLayer { layer_: layer } => {
+            if layer > OVERLAY {
+                fail ProtoError { object: id, code: hypoland.proto.ZWLR_LAYER_SHELL_V1_ERROR_INVALID_LAYER, message: "Invalid layer" }
+            }
+            n.level = layer
+            s.layers[at].changed_level = true
+        }
+        .SetExclusiveEdge { edge } => {
+            if edge > (TOP | BOTTOM | LEFT | RIGHT) {
+                fail ProtoError { object: id, code: hypoland.proto.ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_EXCLUSIVE_EDGE, message: "Invalid exclusive edge" }
+            }
+            if edge != 0 && (n.anchor & edge) == 0 {
+                fail ProtoError {
+                    object: id, code: hypoland.proto.ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_EXCLUSIVE_EDGE, message: "Exclusive edge doesn't align with anchor"
+                }
+            }
+            n.edge = edge
+        }
+    }
+    s.layers[at].next = n
+    s.layers[at].changed = true
+}
+
+priv fn signed(x: u32) -> i64 { if x > 0x7fffffff { x.to_i64() - 0x100000000 } else { x.to_i64() } }
+
+/// The commit of a layer's surface: `commitSurface` of the protocol, and then `onCommit` of the view.
+pub fn Server.commit_layer(mut s: Server, i: u64, ms: u32) fails { ProtoError } {
+    let .Some(at) = s.layer_index(i) else { return }
+    let changed = std.mem.replace(mut s.layers[at].changed, false)
+    let changed_keyboard = std.mem.replace(mut s.layers[at].changed_keyboard, false)
+    // one that is set before the layer is shown is lost, as in the C++
+    let changed_level = std.mem.replace(mut s.layers[at].changed_level, false)
+    s.layers[at].now = s.layers[at].next
+    let n = s.layers[at].now
+    let full = !s.surfaces[i].now.is_empty()
+    let wrong = if full && !s.layers[at].configured {
+        "layerSurface was not configured, but a buffer was attached"
+    } else if n.w <= 0 && (n.anchor & (LEFT | RIGHT)) != (LEFT | RIGHT) {
+        "x == 0 but anchor doesn't have left and right"
+    } else if n.h <= 0 && (n.anchor & (TOP | BOTTOM)) != (TOP | BOTTOM) {
+        "y == 0 but anchor doesn't have top and bottom"
+    } else {
+        ""
+    }
+    if !wrong.is_empty() { fail ProtoError { object: s.surfaces[i].id, code: NO_CODE, message: wrong } }
+
+    if !s.layers[at].mapped {
+        if full {
+            s.map_layer(i, ms)
+        } else {
+            s.layers[at].rect = hypoland.geom.Rect {}
+            s.arrange_layers()
+        }
+        return
+    }
+    if !full {
+        s.unmap_layer(i, ms)
+        if s.layer_index(i) is .Some(k) { s.layers[k].configured = false }
+        return
+    }
+
+    if changed {
+        if changed_level && n.level != s.layers[at].level {
+            // to the end of the other layer
+            let .Some(l) = s.layers.try_remove(at) else { return }
+            l.level = n.level
+            s.layers.push(l)
+            at = s.layers.len() - 1
+            if s.seat.over == .Some(i) { s.simulate_motion() }
+        }
+        s.arrange_layers()
+    } else {
+        let (w, h) = s.surfaces[i].now.size()
+        s.layers[at].rect.w = w.to_f64()
+        s.layers[at].rect.h = h.to_f64()
+    }
+
+    let was = s.layers[at].keyboard
+    s.layers[at].keyboard = n.keyboard
+    if !changed_keyboard { return }
+    let typing = if s.seat.typing is .Some(k) { s.root_of(k) == i } else { false }
+    if typing && n.keyboard == NO_KEYS {
+        s.focus_layer(.None)
+        s.refocus_last(ms)
+    } else if typing && was == EXCLUSIVE && n.keyboard == ON_DEMAND {
+        s.simulate_motion()
+    } else if was != EXCLUSIVE && n.keyboard == EXCLUSIVE {
+        s.drop_grab()
+        s.give_keyboard(i, ms)
+        s.simulate_motion()
+    }
+}
+
+priv fn Server.map_layer(mut s: Server, i: u64, ms: u32) {
+    let .Some(at) = s.layer_index(i) else { return }
+    s.layers[at].mapped = true
+    s.layers[at].keyboard = s.layers[at].now.keyboard
+    s.arrange_layers()
+    s.enter_output(i)
+    if s.layers[at].keyboard != NO_KEYS {
+        if !s.accepts(i) { s.drop_grab() }
+        s.give_keyboard(i, ms)
+    }
+    s.simulate_motion()
+}
+
+priv fn Server.unmap_layer(mut s: Server, i: u64, ms: u32) {
+    let .Some(at) = s.layer_index(i) else { return }
+    s.layers[at].mapped = false
+    let had = s.seat.typing == .Some(i) || s.seat.over == .Some(i) || s.seat.layer == .Some(i)
+    s.forget_input(i)
+    s.leave_output(i)
+    if had { s.refocus_last(ms) }
+    // before the others move: one that gets under the pointer by that does not take the keyboard
+    s.simulate_motion()
+    s.arrange_layers()
+}
+
+/// The role object or its surface goes away.
+pub fn Server.destroy_layer(mut s: Server, i: u64) {
+    let .Some(at) = s.layer_index(i) else { return }
+    if s.layers[at].mapped { s.unmap_layer(i, 0) }
+    s.layers.retain { l => l.surface != i }
+    s.surfaces[i].role = Role.Nothing
+    s.surfaces[i].role_object = 0
+    for k in 0..s.surfaces.len() {
+        if s.surfaces[k].alive && s.surfaces[k].role is .Popup && s.surfaces[k].parent == .Some(i) { s.surfaces[k].parent = .None }
+    }
+    s.arrange_layers()
+}
+
+/// Gives every layer its place, those that reserve space first, and the windows what is left.
+pub fn Server.arrange_layers(mut s: Server) {
+    let all = hypoland.geom.rect(0.0, 0.0, s.frame.w.to_f64(), s.frame.h.to_f64())
+    let free = all
+    for reserving in [true, false] {
+        for level in 0..4u32 {
+            for k in 0..s.layers.len() {
+                let n = s.layers[k].now
+                if s.layers[k].level != level || (n.exclusive > 0) != reserving { continue }
+                let .Some(r) = n.place(if n.exclusive == -1 { all } else { free }) else { continue }
+                let old = s.layers[k].rect
+                s.layers[k].rect = r
+                free = n.reserve(free)
+                if old.w != r.w || old.h != r.h { s.configure_layer(k) }
+            }
+        }
+    }
+    s.usable = if all.can_hold(free) { free } else { all }
+    s.arrange()
+}
+
+priv fn Server.configure_layer(mut s: Server, k: u64) {
+    let i = s.layers[k].surface
+    let c = s.surfaces[i].client
+    let serial = s.next_serial()
+    s.layers[k].asked.push(Asked { serial: serial })
+    let (w, h) = (s.layers[k].rect.w.to_i64().to_u32(), s.layers[k].rect.h.to_i64().to_u32())
+    hypoland.proto.ZwlrLayerSurfaceV1.send_configure(mut s.clients[c].out, s.surfaces[i].role_object, serial, w, h)
+}
+
+/// One axis of a layer's place. `size` is 0 for all there is, `low` and `high` tell which ends it is anchored to.
+priv fn along(from: f64, room: f64, size: f64, low: bool, high: bool, before: f64, after: f64) -> (f64, f64) {
+    if size == 0.0 { return (from + before, room - (before + after)) }
+    if low == high { return (from + (room / 2.0 - size / 2.0), size) }
+    if low { (from + before, size) } else { (from + (room - size) - after, size) }
+}
+
+/// Where a layer goes in `area`, nowhere if nothing is left of it: `arrangeLayerArray`.
+priv fn LayerState.place(n: LayerState, area: hypoland.geom.Rect) -> Option<hypoland.geom.Rect> {
+    let (x, w) = along(
+        area.x, area.w, n.w.to_f64(), (n.anchor & LEFT) != 0, (n.anchor & RIGHT) != 0, n.left.to_f64(), n.right.to_f64()
+    )
+    let (y, h) = along(
+        area.y, area.h, n.h.to_f64(), (n.anchor & TOP) != 0, (n.anchor & BOTTOM) != 0, n.top.to_f64(), n.bottom.to_f64()
+    )
+    if w <= 0.0 || h <= 0.0 { return .None }
+    .Some(hypoland.geom.rect(x, y, w, h).rounded())
+}
+
+/// What a layer leaves of `area`: `applyExclusive`, which has it from Sway.
+priv fn LayerState.reserve(n: LayerState, area: hypoland.geom.Rect) -> hypoland.geom.Rect {
+    if n.exclusive <= 0 { return area }
+    let r = area
+    for (side, three, margin) in [
+        (TOP, LEFT | RIGHT | TOP, n.top), (BOTTOM, LEFT | RIGHT | BOTTOM, n.bottom)
+        (LEFT, LEFT | TOP | BOTTOM, n.left), (RIGHT, RIGHT | TOP | BOTTOM, n.right)
+    ] {
+        let by = (n.exclusive + margin).to_f64()
+        if (n.edge == side || n.anchor == side || n.anchor == three) && by > 0.0 {
+            if side == TOP { r.y += by }
+            if side == LEFT { r.x += by }
+            if side == TOP || side == BOTTOM { r.h -= by } else { r.w -= by }
+            break
+        }
+    }
+    r
+}
+
+/// What the layers reserve at the left, top, right and bottom.
+pub fn Server.reserved(s: Server) -> Vec<i64> {
+    let u = s.usable
+    [
+        u.x.to_i64(), u.y.to_i64()
+        (s.frame.w.to_f64() - u.x - u.w).to_i64(), (s.frame.h.to_f64() - u.y - u.h).to_i64()
+    ]
+}
+
+/// The keyboard goes to a surface of a layer, or back to the window that has the focus.
+pub fn Server.focus_layer(mut s: Server, to: Option<u64>) {
+    if s.seat.layer == to { return }
+    s.seat.layer = to
+    // a window is only activated while it has the keyboard
+    s.arrange()
+}
+
+/// Whether the layer that has the keyboard wants to keep it.
+pub fn Server.is_layer_exclusive(s: Server) -> bool {
+    let .Some(i) = s.seat.layer else { return false }
+    let .Some(k) = s.layer_of(i) else { return false }
+    s.layers[k].keyboard == EXCLUSIVE
+}
+
+/// The pointer is on a surface of a layer. That takes the keyboard if it wants it.
+pub fn Server.hover_layer(mut s: Server, i: u64, allow: bool) {
+    let .Some(k) = s.layer_of(i) else { return }
+    let keys = s.layers[k].keyboard
+    if keys == NO_KEYS || s.config.follow_mouse == 3 { return }
+    if allow || keys == EXCLUSIVE { s.focus_layer(.Some(i)) }
+}
+
+/// Windows do not get the focus while a layer has it for itself.
+pub fn Server.is_keyboard_taken(s: Server) -> bool {
+    for l in s.layers {
+        if l.mapped && l.keyboard == EXCLUSIVE { return true }
+    }
+    false
+}
+
+/// Whether a new window has to do without the focus, because a layer that wants keys has it.
+pub fn Server.is_focus_on_layer(s: Server) -> bool {
+    let .Some(i) = s.seat.layer else { return false }
+    let .Some(k) = s.layer_of(i) else { return false }
+    s.layers[k].now.keyboard != NO_KEYS
+}
+
+/// The layer that a surface belongs to.
+pub fn Server.layer_of(s: Server, i: u64) -> Option<u64> { s.layer_index(s.root_of(i)) }
+
+/// `CLayerSurface::takeKeyboardFocus`.
+priv fn Server.give_keyboard(mut s: Server, i: u64, ms: u32) {
+    s.release_buttons(ms)
+    s.focus_layer(.Some(i))
+    s.sync_keyboard()
+}
+
+/// After a layer has lost the keyboard: another one under the pointer gets it, or the last window:
+/// `CInputManager::refocusLastWindow`.
+priv fn Server.refocus_last(mut s: Server, ms: u32) {
+    if s.is_keyboard_taken() {
+        s.refocus(ms)
+        return
+    }
+    s.release_buttons(ms)
+    let found: Option<u64> = .None
+    for level in [OVERLAY, TOP_LAYER] {
+        if found.is_some() { break }
+        if s.layer_under(level) is .Some(h) {
+            if s.layer_of(h.surface) is .Some(k) {
+                if s.layers[k].keyboard != ON_DEMAND { found = .Some(k) }
+            }
+        }
+    }
+    let shown = if s.window_index(s.current) is .Some(w) { s.windows[w].workspace == s.active } else { false }
+    if found is .Some(k) {
+        if s.layers[k].keyboard == NO_KEYS { s.focus(s.current) }
+        s.refocus(ms)
+    } else if shown {
+        s.focus(s.current)
+    } else {
+        s.refocus(ms)
+    }
+}
+
+test "where layers go" {
+    let area = hypoland.geom.rect(0.0, 0.0, 1000.0, 600.0)
+    let bar = LayerState { anchor: TOP | LEFT | RIGHT, h: 30, exclusive: 30, left: 5, right: 7, top: 3 }
+    assert bar.place(area) == .Some(hypoland.geom.rect(5.0, 3.0, 988.0, 30.0))
+    assert bar.reserve(area) == hypoland.geom.rect(0.0, 33.0, 1000.0, 567.0)
+    // no margin for what is held at both ends, and the middle for what is held at none
+    let middle = LayerState { anchor: LEFT | RIGHT, w: 101, h: 50, left: 40 }
+    assert middle.place(area) == .Some(hypoland.geom.rect(450.0, 275.0, 101.0, 50.0))
+    let corner = LayerState { anchor: BOTTOM | RIGHT, w: 100, h: 50, right: 10, bottom: 20 }
+    assert corner.place(area) == .Some(hypoland.geom.rect(890.0, 530.0, 100.0, 50.0))
+    assert LayerState { anchor: LEFT | RIGHT | TOP | BOTTOM, left: 600, right: 400 }.place(area).is_none()
+    // a corner reserves nothing, unless it says at which edge
+    assert LayerState { anchor: TOP | LEFT, w: 9, h: 9, exclusive: 20 }.reserve(area) == area
+    assert LayerState { anchor: TOP | LEFT, w: 9, h: 9, exclusive: 20, edge: LEFT }.reserve(area) == hypoland.geom.rect(20.0, 0.0, 980.0, 600.0)
+}

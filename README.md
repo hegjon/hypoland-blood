@@ -28,9 +28,11 @@ the start. Without one, or with `--software`, it draws on the CPU, and clients c
 | `server.blood` | windows, workspaces and focus from `src/desktop`, `src/state`, `src/config/shared/actions` |
 | `seat.blood` | `src/managers/SeatManager.cpp`, `src/managers/input/InputManager.cpp`, `src/protocols/core/Seat.cpp` |
 | `host.blood` | `subprojects/aquamarine/src/backend/Wayland.cpp`; frames go out as dmabufs, or in shared memory if there is no GPU |
+| `layers.blood` | `src/protocols/LayerShell.cpp`, `src/desktop/view/LayerSurface.cpp`, and from `src/render/Renderer.cpp` where layers go |
+| `popup.blood` | the positioner of `src/protocols/XDGShell.cpp` |
 | `keys.blood` | `src/keybinds`, with the parts of `tests/keybinds` that apply |
 | `requests.blood` | `src/protocols`: core, xdg-shell, xdg-output, xdg-decoration, viewporter, wlr-screencopy |
-| `ipc.blood` | `src/ipc/s1`: `clients`, `activewindow`, `workspaces`, `activeworkspace`, `monitors`, `cursorpos`, `binds`, `submap`, `version`, `--batch`, each also with `-j` |
+| `ipc.blood` | `src/ipc/s1`: `clients`, `activewindow`, `workspaces`, `activeworkspace`, `monitors`, `layers`, `cursorpos`, `binds`, `submap`, `version`, `--batch`, each also with `-j` |
 | `script.blood`, `prelude.blood`, `config.blood` | `src/config/lua`: the config file, `eval`, `repl`, `dispatch`, `reload` and `configerrors` |
 | `gpu.blood`, `c/gpu.c` | `src/render/OpenGL.cpp`: surfaces, borders and the background; `subprojects/aquamarine/src/allocator/GBM.cpp` |
 | `render.blood` | what there is to draw, and drawing it on the CPU |
@@ -64,8 +66,8 @@ what has changed; libinput, so input only comes from the compositor outside; tou
 the clipboard, dragging, pointer locks and cursor themes; focus going to what ends up under the pointer
 when the layout changes;
 floating, fullscreen, pinned, grouped and special-workspace windows; the master, scrolling and
-monocle layouts; layer-shell, so no bars or wallpapers; more than one output, scaling and
-transforms; keeping popups on the screen; animations, blur, shadows and rounding; window and workspace rules; XWayland; session
+monocle layouts; more than one output, scaling and
+transforms; layer rules; animations, blur, shadows and rounding; window and workspace rules; XWayland; session
 lock; the event socket (`.socket2.sock`); plugins.
 
 ## Tests
@@ -78,6 +80,8 @@ lock; the event socket (`.socket2.sock`); plugins.
 - `scripts/binds.py`: key binds in that same compositor: which run, and which keys foot still gets.
 - `scripts/gpu.py`: that the GPU draws what the CPU does, clients that use EGL and Vulkan, wrong dmabufs, and
   frames going out both ways, in a window of another one of these.
+- `scripts/layers.py`: bars, wallpapers and launchers: where they go, what they reserve, their popups, and
+  who has the keyboard. Most are made by hand with `scripts/wl.py`; quickshell and slurp are tried if they are here.
 - `scripts/lua.py`: configs with modules, errors and commands, and Lua from hyprctl.
 - `scripts/fuzz.py`: many clients sending well-formed messages with random contents. The server must
   not end, hang or leak.
@@ -90,6 +94,8 @@ lock; the event socket (`.socket2.sock`); plugins.
   pointer after each one. Needs a Wayland session with Hypoland installed. It leaves out going to the last
   window where a closed one is in the way: Hypoland 0.4.0 keeps the window that was closed last in its
   history, so that does nothing there, while the port goes to the last one that is still open.
+- `scripts/compare_layers.py`: opens, changes and closes the same random layers and windows on both, and
+  compares after each step where they are, what is reserved, the focus, and the sizes that were asked for.
 - `scripts/compare_binds.py`: gives both the same random binds and, from a virtual keyboard, the same keys,
   and compares after each key which binds ran and the submap, and in the end what foot was typed.
 

@@ -1,5 +1,5 @@
 /// What each request does. Follows `src/protocols/core`, `XDGShell`, `XDGOutput`, `XDGDecoration`
-/// and `Screencopy`.
+/// and `Screencopy`. Layers are in `layers.blood`, and buffers in GPU memory in `dmabuf.blood`.
 namespace hypoland.server
 
 @derive(Copy)
@@ -22,6 +22,7 @@ pub fn Server.globals(s: Server) -> Vec<Global> {
         Global { kind: Kind.ScreencopyManager, version: 3 }
         Global { kind: Kind.DataDeviceManager, version: 3 }
         Global { kind: Kind.Viewporter, version: 1 }
+        Global { kind: Kind.LayerShell, version: 5 }
     ].to_vec()
     if s.gpu.on && !s.gpu.formats.is_empty() { all.push(Global { kind: Kind.Dmabuf, version: 5 }) }
     all
@@ -41,6 +42,7 @@ pub fn interface_of(k: Kind) -> str {
         .DataDeviceManager => hypoland.proto.WL_DATA_DEVICE_MANAGER
         .Viewporter => hypoland.proto.WP_VIEWPORTER
         .Dmabuf => hypoland.proto.ZWP_LINUX_DMABUF_V1
+        .LayerShell => hypoland.proto.ZWLR_LAYER_SHELL_V1
         _ => ""
     }
 }
@@ -85,6 +87,8 @@ priv fn Server.dispatch(mut s: Server, c: u64, h: hypoland.wire.Header, body: [u
             let _ = hypoland.proto.ZwpLinuxDmabufFeedbackV1.decode(op, mut r, mut fds)?
             s.forget(c, id)
         }
+        .LayerShell => s.on_layer_shell(c, id, o.version, hypoland.proto.ZwlrLayerShellV1.decode(op, mut r, mut fds)?)?
+        .Layer { at } => s.on_layer(c, id, at, hypoland.proto.ZwlrLayerSurfaceV1.decode(op, mut r, mut fds)?)?
         .Region => s.on_region(c, id, hypoland.proto.WlRegion.decode(op, mut r, mut fds)?)
         .Shm => s.on_shm(c, id, hypoland.proto.WlShm.decode(op, mut r, mut fds)?)?
         .Pool { at } => s.on_pool(c, id, at, hypoland.proto.WlShmPool.decode(op, mut r, mut fds)?)?
@@ -93,7 +97,7 @@ priv fn Server.dispatch(mut s: Server, c: u64, h: hypoland.wire.Header, body: [u
             s.destroy_buffer(at)
             s.forget(c, id)
         }
-        .Surface { at } => s.on_surface(c, id, at, hypoland.proto.WlSurface.decode(op, mut r, mut fds)?)?
+        .Surface { at } => s.on_surface(c, id, at, hypoland.proto.WlSurface.decode(op, mut r, mut fds)?, ms)?
         .Subsurface { at } => s.on_subsurface(c, id, at, hypoland.proto.WlSubsurface.decode(op, mut r, mut fds)?)?
         .Output => {
             let _ = hypoland.proto.WlOutput.decode(op, mut r, mut fds)?
@@ -219,7 +223,7 @@ pub fn Server.forget(mut s: Server, c: u64, id: u32) {
     if id < 0xff000000 { hypoland.proto.WlDisplay.send_delete_id(mut s.clients[c].out, 1, id) }
 }
 
-priv fn Server.surface_of(s: Server, c: u64, on: u32, id: u32) -> u64 fails { ProtoError } {
+pub fn Server.surface_of(s: Server, c: u64, on: u32, id: u32) -> u64 fails { ProtoError } {
     let .Some(o) = s.object(c, id) else { fail no_object(on, id) }
     let .Surface { at } = o.kind else { fail no_object(on, id) }
     at
@@ -412,13 +416,11 @@ pub fn Server.new_buffer(mut s: Server, b: Buffer) -> u64 {
     s.buffers.len() - 1
 }
 
-priv fn Server.on_surface(mut s: Server, c: u64, id: u32, at: u64, q: hypoland.proto.WlSurface)
+priv fn Server.on_surface(mut s: Server, c: u64, id: u32, at: u64, q: hypoland.proto.WlSurface, ms: u32)
     needs { hypoland.Sys } fails { ProtoError } {
     match q {
         .Destroy => {
-            if s.surfaces[at].role_object != 0 {
-                fail ProtoError { object: id, code: hypoland.proto.WL_SURFACE_ERROR_DEFUNCT_ROLE_OBJECT, message: "the surface's role object still exists" }
-            }
+            // its role object may still be there, which the C++ does not mind
             s.destroy_surface(at)
             s.forget(c, id)
         }
@@ -441,7 +443,7 @@ priv fn Server.on_surface(mut s: Server, c: u64, id: u32, at: u64, q: hypoland.p
                 fail ProtoError { object: id, code: hypoland.proto.WL_SURFACE_ERROR_INVALID_TRANSFORM, message: "buffer transforms are not supported" }
             }
         }
-        .Commit => s.commit(c, at)?
+        .Commit => s.commit(c, at, ms)?
         .SetInputRegion { region_: from } => {
             let area = Area { whole: from == 0 }
             if from != 0 {
@@ -498,7 +500,7 @@ pub fn Content.absorb(mut old: Content, move new: Content) -> Option<u64> {
     gone
 }
 
-priv fn Server.commit(mut s: Server, c: u64, i: u64) needs { hypoland.Sys } fails { ProtoError } {
+priv fn Server.commit(mut s: Server, c: u64, i: u64, ms: u32) needs { hypoland.Sys } fails { ProtoError } {
     let new = std.mem.replace(mut s.surfaces[i].pending, Content {})
     if s.surfaces[i].attach is .Some(buffer) {
         s.surfaces[i].attach = .None
@@ -520,8 +522,9 @@ priv fn Server.commit(mut s: Server, c: u64, i: u64) needs { hypoland.Sys } fail
     if s.is_synced(i) { return }
     s.apply(i)
     match s.surfaces[i].role {
-        .Toplevel => s.commit_toplevel(i)
+        .Toplevel => s.commit_toplevel(i, ms)
         .Popup => s.commit_popup(i)
+        .Layer => s.commit_layer(i, ms)?
         .Cursor => s.redraw_cursor(i)
         _ => {}
     }
@@ -720,26 +723,9 @@ priv fn Server.on_positioner(mut s: Server, c: u64, id: u32, at: u64, q: hypolan
             s.positioners[at].dx = x.to_i64()
             s.positioners[at].dy = y.to_i64()
         }
-        .SetConstraintAdjustment { .. } | .SetReactive | .SetParentSize { .. } | .SetParentConfigure { .. } => {}
+        .SetConstraintAdjustment { constraint_adjustment } => s.positioners[at].adjust = constraint_adjustment
+        .SetReactive | .SetParentSize { .. } | .SetParentConfigure { .. } => {}
     }
-}
-
-/// Where a popup goes, relative to its parent's window geometry.
-pub fn Positioner.place(p: Positioner) -> (i64, i64) {
-    // anchor and gravity: 1 top, 2 bottom, 3 left, 4 right, 5 top left, 6 bottom left, 7 top right, 8 bottom right
-    let left = p.anchor == 3 || p.anchor == 5 || p.anchor == 6
-    let right = p.anchor == 4 || p.anchor == 7 || p.anchor == 8
-    let top = p.anchor == 1 || p.anchor == 5 || p.anchor == 7
-    let bottom = p.anchor == 2 || p.anchor == 6 || p.anchor == 8
-    let x = p.ax + if left { 0 } else if right { p.aw } else { p.aw / 2 }
-    let y = p.ay + if top { 0 } else if bottom { p.ah } else { p.ah / 2 }
-    let to_left = p.gravity == 3 || p.gravity == 5 || p.gravity == 6
-    let to_right = p.gravity == 4 || p.gravity == 7 || p.gravity == 8
-    let to_top = p.gravity == 1 || p.gravity == 5 || p.gravity == 7
-    let to_bottom = p.gravity == 2 || p.gravity == 6 || p.gravity == 8
-    x -= if to_left { p.w } else if to_right { 0 } else { p.w / 2 }
-    y -= if to_top { p.h } else if to_bottom { 0 } else { p.h / 2 }
-    (x + p.dx, y + p.dy)
 }
 
 priv fn Server.on_xdg_surface(mut s: Server, c: u64, id: u32, i: u64, version: u32, q: hypoland.proto.XdgSurface) fails { ProtoError } {
@@ -768,13 +754,18 @@ priv fn Server.on_xdg_surface(mut s: Server, c: u64, id: u32, i: u64, version: u
             }
             let .Some(po) = s.object(c, positioner) else { fail no_object(id, positioner) }
             let .Positioner { at } = po.kind else { fail no_object(id, positioner) }
-            let .Some(xo) = s.object(c, parent) else { fail no_object(id, parent) }
-            let .XdgSurface { at: p } = xo.kind else { fail no_object(id, parent) }
-            if !s.surfaces[p].alive || s.surfaces[p].xdg != parent || s.root_of(p) == i { fail no_object(id, parent) }
+            // without a parent, a layer will be it
+            let from: Option<u64> = .None
+            if parent != 0 {
+                let .Some(xo) = s.object(c, parent) else { fail no_object(id, parent) }
+                let .XdgSurface { at: p } = xo.kind else { fail no_object(id, parent) }
+                if !s.surfaces[p].alive || s.surfaces[p].xdg != parent || s.root_of(p) == i { fail no_object(id, parent) }
+                from = .Some(p)
+            }
             s.add(c, id_, Kind.Popup { at: i }, version)?
             s.surfaces[i].role = Role.Popup
             s.surfaces[i].role_object = id_
-            s.surfaces[i].parent = .Some(p)
+            s.surfaces[i].parent = from
             s.position_popup(i, at)
         }
         .SetWindowGeometry { x, y, width, height } => {
@@ -791,12 +782,41 @@ priv fn Server.on_xdg_surface(mut s: Server, c: u64, id: u32, i: u64, version: u
 }
 
 priv fn Server.position_popup(mut s: Server, i: u64, positioner: u64) {
-    let p = s.positioners[positioner]
-    let (x, y) = p.place()
-    s.surfaces[i].x = x
-    s.surfaces[i].y = y
-    s.surfaces[i].sent_w = p.w
-    s.surfaces[i].sent_h = p.h
+    s.surfaces[i].rules = .Some(s.positioners[positioner])
+    s.place_popup(i)
+}
+
+/// Works out where a popup goes: on the output for a layer's, and beside what layers reserve for a window's.
+pub fn Server.place_popup(mut s: Server, i: u64) {
+    let .Some(rules) = s.surfaces[i].rules else { return }
+    let own = s.surfaces[i].next_geometry ?? hypoland.geom.Rect {}
+    let root = s.root_of(i)
+    let area = s.usable
+    let from = hypoland.geom.Point {}
+    if s.layer_index(root) is .Some(k) {
+        area = hypoland.geom.rect(0.0, 0.0, s.frame.w.to_f64(), s.frame.h.to_f64())
+        from = hypoland.geom.Point { x: s.layers[k].rect.x, y: s.layers[k].rect.y }
+    } else if s.window_index(s.surfaces[root].window) is .Some(w) {
+        from = hypoland.geom.Point { x: s.windows[w].rect.x, y: s.windows[w].rect.y }
+    }
+    area.x += own.x
+    area.y += own.y
+    let at = s.surfaces[i].parent
+    while at is .Some(p) {
+        if s.surfaces[p].geometry is .Some(g) {
+            from.x += g.x
+            from.y += g.y
+        }
+        if !(s.surfaces[p].role is .Popup) { break }
+        from.x += s.surfaces[p].x.to_f64()
+        from.y += s.surfaces[p].y.to_f64()
+        at = s.surfaces[p].parent
+    }
+    let r = rules.place(area, from)
+    s.surfaces[i].x = r.x.to_i64()
+    s.surfaces[i].y = r.y.to_i64()
+    s.surfaces[i].sent_w = r.w.to_i64()
+    s.surfaces[i].sent_h = r.h.to_i64()
     s.dirty = true
 }
 
@@ -818,7 +838,10 @@ priv fn Server.commit_popup(mut s: Server, i: u64) {
     }
     let shown = s.popups.contains(i)
     let empty = s.surfaces[i].now.is_empty()
-    if !empty && !shown { s.popups.push(i) }
+    if !empty && !shown {
+        s.popups.push(i)
+        s.simulate_motion()
+    }
     if empty && shown { s.unmap(i) }
 }
 
@@ -874,7 +897,7 @@ priv fn Server.on_toplevel(mut s: Server, c: u64, id: u32, i: u64, q: hypoland.p
 }
 
 /// The first commit asks for a size, the first content opens the window, no content closes it.
-priv fn Server.commit_toplevel(mut s: Server, i: u64) {
+priv fn Server.commit_toplevel(mut s: Server, i: u64, ms: u32) {
     if s.surfaces[i].role_object == 0 { return }
     let empty = s.surfaces[i].now.is_empty()
     if !s.surfaces[i].configured {
@@ -886,7 +909,7 @@ priv fn Server.commit_toplevel(mut s: Server, i: u64) {
         let r = s.predict()
         s.configure(i, r.w.to_i64(), r.h.to_i64(), true)
     } else if s.surfaces[i].window == 0 && !empty {
-        s.map(i)
+        s.map(i, ms)
     } else if s.surfaces[i].window != 0 && empty {
         s.unmap(i)
         s.surfaces[i].configured = false

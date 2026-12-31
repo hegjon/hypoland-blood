@@ -27,6 +27,7 @@ PROTOCOLS = [
     "xdg-decoration-unstable-v1",
     "viewporter",
     "linux-dmabuf-v1",
+    "wlr-layer-shell-unstable-v1",
     "wlr-screencopy-unstable-v1",
 ]
 CLIENT = {

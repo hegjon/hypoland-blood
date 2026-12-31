@@ -52,6 +52,7 @@ priv fn single(mut s: hypoland.server.Server, mut p: hypoland.script.Script, req
         "activeworkspace" => return active_workspace(s, f)
         "version" => return version(f)
         "cursorpos" => return pointer(s, f)
+        "layers" => return layers(s, f)
         "binds" => return binds(s, f)
         "submap" => {
             let name = if s.binds.submap.is_empty() { "default" } else { s.binds.submap.clone() }
@@ -184,6 +185,21 @@ priv struct Monitor {
 }
 
 @derive(std.Json)
+priv struct Layer {
+    address: str
+    x: i64
+    y: i64
+    w: i64
+    h: i64
+    alpha: i64 = 1
+    @std.Json(rename: "namespace") name: str
+    pid: i32
+}
+
+@derive(std.Json)
+priv struct Levels { levels: Map<str, Vec<Layer>> }
+
+@derive(std.Json)
 priv struct Version {
     version: str
     @std.Json(rename: "hypolandVersion") hypoland: str
@@ -223,6 +239,32 @@ priv fn pointer(s: hypoland.server.Server, f: Format) -> str {
         .Text => "${at.x}, ${at.y}"
         .Json => json(at)
     }
+}
+
+priv fn layers(s: hypoland.server.Server, f: Format) -> str {
+    let levels = Map.new<str, Vec<Layer>>()
+    let text: Vec<str> = ["Monitor ${s.output}:\n"]
+    for level in 0..4u32 {
+        let name = ["background", "bottom", "top", "overlay"][level.to_u64()]
+        text.push("\tLayer level $level ($name):\n")
+        let all: Vec<Layer> = []
+        for l in s.layers {
+            if l.level != level || !l.mapped { continue }
+            let r = l.rect
+            let it = Layer {
+                address: "0x${hex(l.id)}", x: r.x.to_i64(), y: r.y.to_i64(), w: r.w.to_i64(), h: r.h.to_i64()
+                name: l.name.clone(), pid: s.clients[s.surfaces[l.surface].client].pid
+            }
+            text.push("\t\tLayer ${hex(l.id)}: xywh: ${it.x} ${it.y} ${it.w} ${it.h}, a: 1, namespace: ${it.name}, pid: ${it.pid}\n")
+            all.push(it)
+        }
+        levels.insert("$level", all)
+    }
+    text.push("\n\n")
+    if f == .Text { return std.text.join(text, "") }
+    let monitors = Map.new<str, Levels>()
+    monitors.insert(s.output.clone(), Levels { levels: levels })
+    json(monitors)
 }
 
 priv fn clients(s: hypoland.server.Server, f: Format) -> str {
@@ -366,6 +408,7 @@ priv fn workspace_text(w: Workspace) -> str {
 
 priv fn monitor(s: hypoland.server.Server, f: Format) -> str {
     let (w, h, ws) = (s.frame.w, s.frame.h, s.active)
+    let kept = s.reserved()
     let m = Monitor {
         name: s.output.clone()
         description: s.description()
@@ -374,14 +417,14 @@ priv fn monitor(s: hypoland.server.Server, f: Format) -> str {
         height: h
         active_workspace: Ref { id: ws, name: "$ws" }
         special_workspace: Ref { id: 0, name: "" }
-        reserved: [0, 0, 0, 0]
+        reserved: s.reserved()
         available_modes: ["${w}x$h@60.00Hz"]
     }
     match f {
         .Text => std.text.join([
             "Monitor ${m.name} (ID 0):", "${w}x$h@60.00000 at 0x0", "description: ${m.description}", "make: Hypoland"
             "model: ${m.model}", "physical size (mm): 0x0", "serial: ", "active workspace: $ws ($ws)", "special workspace: 0 ()"
-            "reserved: 0 0 0 0", "scale: 1", "transform: 0", "focused: yes", "dpmsStatus: 1", "vrr: false"
+            "reserved: ${kept[0]} ${kept[1]} ${kept[2]} ${kept[3]}", "scale: 1", "transform: 0", "focused: yes", "dpmsStatus: 1", "vrr: false"
             "disabled: false", "currentFormat: XRGB8888", "mirrorOf: none", "availableModes: ${w}x$h@60.00Hz\n\n"
         ], "\n\t")
         .Json => {
@@ -415,7 +458,7 @@ pub fn dispatch(mut s: hypoland.server.Server, c: hypoland.call.Call) -> str nee
                 x: std.num.clamp(x, 0.0, s.frame.w.to_f64() - 1.0)
                 y: std.num.clamp(y, 0.0, s.frame.h.to_f64() - 1.0)
             }
-            s.seat.stale = true
+            s.simulate_motion()
             OK
         }
         "hl.dsp.window.close" => {
@@ -448,10 +491,7 @@ pub fn dispatch(mut s: hypoland.server.Server, c: hypoland.call.Call) -> str nee
         "hl.dsp.window.cycle_next" => {
             // there are no floating windows to leave out or to look for
             if c.get("floating") == .Some("true") && c.get("tiled") != .Some("true") { return OK }
-            if s.after(window, c.get("next") != .Some("false")) is .Some(id) {
-                s.focus(id)
-                s.warp(id)
-            }
+            if s.after(window, c.get("next") != .Some("false")) is .Some(id) { s.switch_to(id) }
             OK
         }
         "hl.dsp.window.bring_to_top" => {
@@ -548,10 +588,7 @@ priv fn focus(mut s: hypoland.server.Server, c: hypoland.call.Call) -> str {
         if s.focused() is .Some(id) {
             let next = s.toward(id, dir)
             if next.is_none() { next = s.across(id, dir) }
-            if next is .Some(other) {
-                s.focus(other)
-                s.warp(other)
-            }
+            if next is .Some(other) { s.switch_to(other) }
         }
         return OK
     }

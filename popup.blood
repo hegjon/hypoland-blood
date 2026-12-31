@@ -1,0 +1,121 @@
+/// Where popups go: `CXDGPositionerRules::getPosition` of `src/protocols/XDGShell.cpp`.
+namespace hypoland.server
+
+const SLIDE_X: u32 = hypoland.proto.XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X
+const SLIDE_Y: u32 = hypoland.proto.XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y
+const FLIP_X: u32 = hypoland.proto.XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X
+const FLIP_Y: u32 = hypoland.proto.XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y
+const RESIZE_X: u32 = hypoland.proto.XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_X
+const RESIZE_Y: u32 = hypoland.proto.XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_Y
+/// What a popup keeps from the edges.
+const PADDING: f64 = 4.0
+
+/// One axis of the rules. For both, -1 is left or top, 1 is right or bottom, and 0 the middle.
+@derive(Copy)
+priv struct Axis {
+    /// The anchor rectangle, on the output.
+    from: f64
+    to: f64
+    size: f64
+    offset: f64
+    anchor: i64
+    gravity: i64
+    slide: bool
+    flip: bool
+    resize: bool
+    /// Where there is room.
+    low: f64
+    high: f64
+}
+
+/// Which side an anchor or a gravity is on: 1 top, 2 bottom, 3 left, 4 right, 5 top left, 6 bottom left,
+/// 7 top right, 8 bottom right.
+priv fn sideways(edge: u32) -> i64 {
+    match edge {
+        3 | 5 | 6 => -1
+        4 | 7 | 8 => 1
+        _ => 0
+    }
+}
+
+priv fn upright(edge: u32) -> i64 {
+    match edge {
+        1 | 5 | 7 => -1
+        2 | 6 | 8 => 1
+        _ => 0
+    }
+}
+
+priv fn Axis.anchored(a: Axis, side: i64) -> f64 { if side < 0 { a.from } else if side > 0 { a.to } else { (a.from + a.to) / 2.0 } }
+
+priv fn Axis.start(a: Axis, at: f64, gravity: i64) -> f64 {
+    if gravity < 0 { at - a.size } else if gravity > 0 { at } else { at - a.size / 2.0 }
+}
+
+/// What fits of a popup that starts at `at`: its start and its size.
+priv fn Axis.cut(a: Axis, at: f64) -> (f64, f64) {
+    let start = std.num.max(at, a.low)
+    let size = a.size - (start - at)
+    if start + size > a.high { size -= start + size - a.high }
+    (start, size)
+}
+
+priv fn Axis.solve(a: Axis) -> (f64, f64) {
+    let at = a.start(a.anchored(a.anchor), a.gravity)
+    // the offset has a say in whether to flip, but is not flipped itself
+    let over = (a.gravity < 0 && at + a.offset < a.low) || (a.gravity > 0 && at + a.offset + a.size > a.high)
+    if a.flip && over {
+        let other = a.start(a.anchored(-a.anchor), -a.gravity)
+        let (_, room) = a.cut(at)
+        let (_, more) = a.cut(other)
+        if more > room { at = other }
+    }
+    at += a.offset
+    if a.slide {
+        // the start is what stays on the output of one that is too large
+        if at + a.size > a.high { at = a.high - a.size }
+        if at < a.low { at = a.low }
+    }
+    if a.resize { a.cut(at) } else { (at, a.size) }
+}
+
+/// The place and size of a popup relative to its parent, which is at `parent` on the output.
+pub fn Positioner.place(p: Positioner, area: hypoland.geom.Rect, parent: hypoland.geom.Point) -> hypoland.geom.Rect {
+    let (x, w) = Axis {
+        from: parent.x + p.ax.to_f64(), to: parent.x + (p.ax + p.aw).to_f64(), size: p.w.to_f64(), offset: p.dx.to_f64()
+        anchor: sideways(p.anchor), gravity: sideways(p.gravity)
+        slide: (p.adjust & SLIDE_X) != 0, flip: (p.adjust & FLIP_X) != 0, resize: (p.adjust & RESIZE_X) != 0
+        low: area.x + PADDING, high: area.x + area.w - PADDING
+    }.solve()
+    let (y, h) = Axis {
+        from: parent.y + p.ay.to_f64(), to: parent.y + (p.ay + p.ah).to_f64(), size: p.h.to_f64(), offset: p.dy.to_f64()
+        anchor: upright(p.anchor), gravity: upright(p.gravity)
+        slide: (p.adjust & SLIDE_Y) != 0, flip: (p.adjust & FLIP_Y) != 0, resize: (p.adjust & RESIZE_Y) != 0
+        low: area.y + PADDING, high: area.y + area.h - PADDING
+    }.solve()
+    hypoland.geom.Rect { x: x - parent.x, y: y - parent.y, w: w, h: h }
+}
+
+test "a popup stays where there is room" {
+    let area = hypoland.geom.rect(0.0, 0.0, 1000.0, 600.0)
+    let origin = hypoland.geom.Point {}
+    // below a button of 100x20, growing to the right
+    let p = Positioner { client: 0, w: 200, h: 300, ax: 50, ay: 100, aw: 100, ah: 20, anchor: 6, gravity: 8 }
+    assert p.place(area, origin) == hypoland.geom.rect(50.0, 120.0, 200.0, 300.0)
+    assert p.place(area, hypoland.geom.Point { x: 10.0, y: 20.0 }) == hypoland.geom.rect(50.0, 120.0, 200.0, 300.0)
+    // no room below, so it goes above
+    p.ay = 400
+    p.adjust = FLIP_Y
+    assert p.place(area, origin) == hypoland.geom.rect(50.0, 100.0, 200.0, 300.0)
+    // nor there, so it stays
+    p.ay = 290
+    p.h = 500
+    assert p.place(area, origin) == hypoland.geom.rect(50.0, 310.0, 200.0, 500.0)
+    p.adjust = FLIP_Y | SLIDE_Y
+    assert p.place(area, origin) == hypoland.geom.rect(50.0, 96.0, 200.0, 500.0)
+    p.adjust = RESIZE_Y
+    assert p.place(area, origin) == hypoland.geom.rect(50.0, 310.0, 200.0, 286.0)
+    p.ax = 900
+    p.adjust = SLIDE_X
+    assert p.place(area, origin).x == 796.0
+}
