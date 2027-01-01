@@ -84,13 +84,13 @@ priv fn around(middle: hypoland.geom.Point, size: hypoland.geom.Point) -> hypola
     hypoland.geom.Point { x: middle.x - size.x / 2.0, y: middle.y - size.y / 2.0 }
 }
 
-priv fn centered(middle: hypoland.geom.Point, size: hypoland.geom.Point) -> hypoland.geom.Rect {
+pub fn centered(middle: hypoland.geom.Point, size: hypoland.geom.Point) -> hypoland.geom.Rect {
     let at = around(middle, size)
     hypoland.geom.Rect { x: at.x, y: at.y, w: size.x, h: size.y }
 }
 
 /// The work area for floating windows, which has gaps of its own.
-priv fn Server.float_area(s: Server) -> hypoland.geom.Rect {
+pub fn Server.float_area(s: Server) -> hypoland.geom.Rect {
     let g = if s.config.float_gaps < 0.0 { s.config.gaps_out } else { s.config.float_gaps }
     let u = s.usable
     hypoland.geom.Rect { x: u.x + g, y: u.y + g, w: u.w - 2.0 * g, h: u.h - 2.0 * g }
@@ -119,6 +119,7 @@ priv fn fit(r: hypoland.geom.Rect, area: hypoland.geom.Rect, border: f64, force:
 pub fn Server.place_at(mut s: Server, id: u64, to: hypoland.geom.Rect) {
     let .Some(k) = s.window_index(id) else { return }
     s.windows[k].box = fit(to, s.float_area(), s.config.border_size.to_f64(), s.config.float_onscreen).rounded()
+    s.windows[k].last_box = .Some(s.windows[k].box)
 }
 
 /// A place for a window that has none: `newTarget`. A window that opens gets the size it asks for.
@@ -134,6 +135,7 @@ pub fn Server.float_new(mut s: Server, id: u64, opens: bool) {
         if d.at is .Some(p) { to = hypoland.geom.Rect { x: p.x, y: p.y, w: size.x, h: size.y } }
     }
     s.windows[k].box = fit(to, area, s.config.border_size.to_f64(), s.config.new_float_onscreen).rounded()
+    s.windows[k].last_box = .Some(s.windows[k].box)
     s.raise(id, true)
 }
 
@@ -157,12 +159,16 @@ pub fn Server.lift(mut s: Server, id: u64) {
     let .Some(k) = s.window_index(id) else { return }
     if s.workspace_index(s.windows[k].workspace) is .Some(w) { s.workspaces[w].floats.retain { f => f != id } }
     s.windows[k].float_size = hypoland.geom.Point { x: s.windows[k].box.w, y: s.windows[k].box.h }
+    s.windows[k].last_box = .None
 }
 
 /// Lets a window float, or tiles it: `changeFloatingMode`.
 pub fn Server.set_floating(mut s: Server, id: u64, floating: bool) {
     let .Some(k) = s.window_index(id) else { return }
     if s.windows[k].floating == floating { return }
+    let mode = s.windows[k].cover
+    if mode != Cover.No { s.set_cover(id, .Some(Cover.No), .None, false) }
+    s.keep_told(k)
     if !floating {
         s.lift(id)
         s.tile(id, false)
@@ -186,6 +192,8 @@ pub fn Server.set_floating(mut s: Server, id: u64, floating: bool) {
     if s.window_index(id) is .Some(now) {
         if s.windows[now].floating && s.drag.window != id { s.raise(id, true) }
     }
+    s.load_told(id)
+    if mode != Cover.No { s.set_cover(id, .Some(mode), .None, false) }
     s.arrange()
 }
 
@@ -222,7 +230,7 @@ pub fn Server.move_to(mut s: Server, id: u64, to: hypoland.geom.Point, relative:
 /// Puts a floating window into the middle of what layers leave free. False if it does not float.
 pub fn Server.center(mut s: Server, id: u64) -> bool {
     let .Some(k) = s.window_index(id) else { return false }
-    if !s.windows[k].floating { return false }
+    if !s.windows[k].floating || s.windows[k].cover != Cover.No { return false }
     let r = s.windows[k].box
     s.place_at(id, centered(s.usable.middle(), hypoland.geom.Point { x: r.w, y: r.h }))
     s.arrange()
@@ -250,8 +258,9 @@ pub fn Server.float_toward(s: Server, a: hypoland.geom.Rect, id: u64, dir: hypol
     let found: Option<u64> = .None
     let nearest = -1i64
     let best = (2.0 * std.f64.PI).to_f32()
-    for w in s.windows {
-        if w.id == id || !w.floating || w.workspace != s.active { continue }
+    for k in 0..s.windows.len() {
+        let w = s.windows[k].clone()
+        if w.id == id || (!w.floating && w.cover == Cover.No) || w.workspace != s.active || s.is_blocked(k) { continue }
         let to = w.rect.middle()
         let (x, y) = (to.x - from.x, to.y - from.y)
         let far = std.f64.sqrt(x * x + y * y)

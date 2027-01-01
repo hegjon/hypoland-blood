@@ -46,23 +46,41 @@ pub struct Drag {
 }
 
 /// Where a tiled or floating window is without its gaps: `position` of its target.
-priv fn Server.position(s: Server, id: u64) -> hypoland.geom.Rect {
+pub fn Server.position(s: Server, id: u64) -> hypoland.geom.Rect {
     let .Some(k) = s.window_index(id) else { return hypoland.geom.Rect {} }
     if s.windows[k].floating { return s.windows[k].box }
     let .Some(w) = s.workspace_index(s.windows[k].workspace) else { return hypoland.geom.Rect {} }
-    (s.workspaces[w].tree.rect_of(id) ?? hypoland.geom.Rect {}).rounded()
+    let node = s.workspaces[w].tree.rect_of(id) ?? hypoland.geom.Rect {}
+    // one that covers the workspace counts as being in its tile again as soon as the layout has given it that, for example
+    // as another one opens below it, although it does not move
+    if s.windows[k].cover != Cover.No && !s.workspaces[w].tree.is_placed(id) {
+        return if s.windows[k].cover == Cover.Full { s.screen() } else { s.work_area().rounded() }
+    }
+    node.rounded()
 }
 
 /// The part of `length` that `at` is into it, from 0 to 1.
 priv fn part(at: f64, length: f64) -> f64 { if length > 0.0 { std.num.clamp(at / length, 0.0, 1.0) } else { 0.5 } }
 
-/// `updateDragWindow`: lets a tiled window float under the pointer if it is moved, and remembers where everything is.
-priv fn Server.pick_up(mut s: Server) {
+/// `updateDragWindow`: lets a tiled window float under the pointer if it is moved, and remembers where everything is. Says
+/// whether it can be moved at all: not under one that covers the workspace.
+priv fn Server.pick_up(mut s: Server) -> bool {
     let id = s.drag.window
-    let .Some(k) = s.window_index(id) else { return }
+    let .Some(k) = s.window_index(id) else { return false }
+    let before = s.position(id)
+    let full = s.windows[k].cover != Cover.No
+    if s.drag.reached {
+        if full { s.set_cover(id, .Some(Cover.No), .None, false) }
+        if s.covering(s.windows[k].workspace).is_some() && (!s.windows[k].floating || s.is_blocked(k)) {
+            let _ = s.end_drag()
+            return false
+        }
+    }
     s.drag.tiled = false
     s.drag.float_size = s.windows[k].float_size
-    if !s.windows[k].floating && s.drag.mode == .Move {
+    if full && s.windows[k].floating && s.drag.reached {
+        s.hold(id, before)
+    } else if !s.windows[k].floating && s.drag.mode == .Move {
         let was = s.position(id)
         let (least, _) = s.size_limits(s.windows[k].surface)
         let size = hypoland.geom.Point { x: was.w * 0.8489, y: was.h * 0.8489 }
@@ -71,12 +89,7 @@ priv fn Server.pick_up(mut s: Server) {
         if s.drag.reached {
             s.set_floating(id, true)
             s.drag.tiled = true
-            let now = s.position(id)
-            let held = hypoland.geom.Point { x: now.w / 2.0, y: now.h / 2.0 }
-            if !s.config.drag_center {
-                held = hypoland.geom.Point { x: part(s.pointer.x - was.x, was.w) * now.w, y: part(s.pointer.y - was.y, was.h) * now.h }
-            }
-            s.put(id, hypoland.geom.Rect { x: s.pointer.x - held.x, y: s.pointer.y - held.y, w: now.w, h: now.h })
+            s.hold(id, before)
         }
     }
     let box = s.position(id)
@@ -84,6 +97,17 @@ priv fn Server.pick_up(mut s: Server) {
     s.drag.began = s.pointer
     s.drag.last = s.pointer
     s.drag.held = hypoland.geom.Point { x: s.pointer.x - box.x, y: s.pointer.y - box.y }
+    true
+}
+
+/// Puts a window under the pointer that had another size before: by its middle, or by the same part of it.
+priv fn Server.hold(mut s: Server, id: u64, was: hypoland.geom.Rect) {
+    let now = s.position(id)
+    let held = hypoland.geom.Point { x: now.w / 2.0, y: now.h / 2.0 }
+    if !s.config.drag_center {
+        held = hypoland.geom.Point { x: part(s.pointer.x - was.x, was.w) * now.w, y: part(s.pointer.y - was.y, was.h) * now.h }
+    }
+    s.put(id, hypoland.geom.Rect { x: s.pointer.x - held.x, y: s.pointer.y - held.y, w: now.w, h: now.h })
 }
 
 /// Gives a floating window that place, whatever `misc:float_force_onscreen` says.
@@ -99,7 +123,7 @@ pub fn Server.begin_drag(mut s: Server, id: u64, mode: DragMode, edges: Option<h
     s.drag.exclusive = exclusive
     s.drag.count = 1
     s.drag.reached = s.config.drag_threshold <= 0
-    s.pick_up()
+    if !s.pick_up() { return }
 
     let middle = s.drag.box.middle()
     let (left, top) = (s.drag.began.x < middle.x, s.drag.began.y < middle.y)
@@ -112,7 +136,7 @@ pub fn Server.begin_drag(mut s: Server, id: u64, mode: DragMode, edges: Option<h
 
     if exclusive { s.point_at(.None) }
     s.shadow(.None)
-    s.focus(id)
+    s.focus_raw(id)
     s.raise(id, true)
     // its client is told of a resize
     s.arrange()
@@ -173,7 +197,7 @@ pub fn Server.drag_on(mut s: Server) {
         let (x, y) = (p.x - s.drag.began.x, p.y - s.drag.began.y)
         if x * x + y * y <= far * far && s.drag.began == s.drag.last { return }
         s.drag.reached = true
-        s.pick_up()
+        if !s.pick_up() { return }
         s.arrange()
     }
     let by = hypoland.geom.Point { x: p.x - s.drag.last.x, y: p.y - s.drag.last.y }
@@ -193,13 +217,18 @@ pub fn Server.drag_on(mut s: Server) {
     } else if s.windows[k].floating {
         s.put(id, s.stretched(id, s.windows[k].surface))
     } else if s.workspace_index(s.windows[k].workspace) is .Some(w) {
-        s.workspaces[w].tree.resize(id, by, s.drag.edges, s.usable, s.config.dwindle)
+        s.workspaces[w].tree.resize(id, s.position(id), by, s.drag.edges, s.usable, s.config.dwindle)
     }
 
     // it is on the workspace that is shown
     if s.windows[k].floating && s.windows[k].workspace != s.active {
         if s.workspace_index(s.windows[k].workspace) is .Some(w) { s.workspaces[w].floats.retain { f => f != id } }
+        // it comes along without its mode, which stays with the layout there, and keeps its place
+        s.keep_told(k)
+        s.windows[k].cover = Cover.No
+        s.windows[k].last_box = .None
         s.windows[k].workspace = s.active
+        s.load_told(id)
         let w = s.workspace(s.active)
         s.workspaces[w].floats.push(id)
     }
@@ -284,7 +313,7 @@ priv fn Server.snapped(s: Server, id: u64, r: hypoland.geom.Rect, e: hypoland.dw
     if o.window_gap > 0.0 {
         let g = if o.respect_gaps { 2.0 * s.config.gaps_in } else { 0.0 }
         for w in s.windows {
-            if w.id == id || w.workspace != home { continue }
+            if w.id == id || w.workspace != home || (!w.over && s.covering(home).is_some()) { continue }
             let box = w.rect.grown(b)
             // the first edge goes to the last one of the other window, and the other way round
             let ox = Span { a: box.x + box.w + g, b: box.x - g }

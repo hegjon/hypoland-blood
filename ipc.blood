@@ -319,6 +319,11 @@ priv fn client(s: hypoland.server.Server, i: u64) -> Client {
         size: [r.w.to_i64(), r.h.to_i64()]
         workspace: Ref { id: ws, name: "$ws" }
         floating: s.windows[i].floating
+        accepts_input: !s.is_blocked(i)
+        fullscreen: s.windows[i].cover.number()
+        fullscreen_client: s.windows[i].told.number()
+        fullscreen_handler: "default"
+        allowed_over_fullscreen: s.windows[i].over
         class: s.surfaces[surface].app_id.clone()
         title: s.surfaces[surface].title.clone()
         initial_class: s.windows[i].initial_class.clone()
@@ -331,11 +336,12 @@ priv fn client(s: hypoland.server.Server, i: u64) -> Client {
 
 priv fn client_text(c: Client) -> str {
     std.text.join([
-        "Window ${c.stable_id} -> ${c.title}:", "mapped: 1", "hidden: 0", "visible: 1", "acceptsInput: 1"
+        "Window ${c.stable_id} -> ${c.title}:", "mapped: 1", "hidden: 0", "visible: 1", "acceptsInput: ${if c.accepts_input { 1u32 } else { 0u32 }}"
         "at: ${c.at[0]},${c.at[1]}", "size: ${c.size[0]},${c.size[1]}", "workspace: ${c.workspace.id} (${c.workspace.name})"
         "floating: ${if c.floating { 1u32 } else { 0u32 }}", "monitor: 0", "class: ${c.class}", "title: ${c.title}", "initialClass: ${c.initial_class}"
-        "initialTitle: ${c.initial_title}", "pid: ${c.pid}", "xwayland: 0", "pinned: 0", "pinFullscreened: 0", "fullscreen: 0"
-        "fullscreenClient: 0", "fullscreenHandler: ", "allowedOverFullscreen: 0", "grouped: 0", "tags: ", "swallowing: 0"
+        "initialTitle: ${c.initial_title}", "pid: ${c.pid}", "xwayland: 0", "pinned: 0", "pinFullscreened: 0", "fullscreen: ${c.fullscreen}"
+        "fullscreenClient: ${c.fullscreen_client}", "fullscreenHandler: ${c.fullscreen_handler}"
+        "allowedOverFullscreen: ${if c.allowed_over_fullscreen { 1u32 } else { 0u32 }}", "grouped: 0", "tags: ", "swallowing: 0"
         "focusHistoryID: ${c.recent}", "inhibitingIdle: 0", "xdgTag: ", "xdgDescription: ", "contentType: none"
         "tearingHint: 0", "stableID: ${c.stable_id}\n\n"
     ], "\n\t")
@@ -410,6 +416,7 @@ priv fn workspace(s: hypoland.server.Server, i: u64) -> Workspace {
         name: "$id"
         monitor: s.output.clone()
         windows: count
+        hasfullscreen: s.covering(id).is_some()
         lastwindow: "0x${hex(last)}"
         lastwindowtitle: if s.window_index(last) is .Some(k) { s.surfaces[s.windows[k].surface].title.clone() } else { "" }
     }
@@ -417,7 +424,7 @@ priv fn workspace(s: hypoland.server.Server, i: u64) -> Workspace {
 
 priv fn workspace_text(w: Workspace) -> str {
     std.text.join([
-        "workspace ID ${w.id} (${w.name}) on monitor ${w.monitor}:", "monitorID: 0", "windows: ${w.windows}", "hasfullscreen: 0"
+        "workspace ID ${w.id} (${w.name}) on monitor ${w.monitor}:", "monitorID: 0", "windows: ${w.windows}", "hasfullscreen: ${if w.hasfullscreen { 1u32 } else { 0u32 }}"
         "lastwindow: ${w.lastwindow}", "lastwindowtitle: ${w.lastwindowtitle}", "ispersistent: 0", "tiledLayout: dwindle\n\n"
     ], "\n\t")
 }
@@ -507,10 +514,13 @@ pub fn dispatch(mut s: hypoland.server.Server, c: hypoland.call.Call) -> str nee
             if window is .Some(id) { s.close_window(id) }
             OK
         }
+        "hl.dsp.window.fullscreen" => fullscreen(mut s, c, window)
+        "hl.dsp.window.fullscreen_state" => fullscreen_state(mut s, c, window)
         "hl.dsp.window.move" => {
             if c.get("direction") is .Some(d) {
                 let .Some(dir) = direction(d) else { return bad_direction("hl.window.move", d) }
                 if window is .Some(id) {
+                    if covers(s, id) { return "warning: Can't move fullscreen window" }
                     s.move_window(id, dir)
                     s.warp(id)
                 }
@@ -519,6 +529,7 @@ pub fn dispatch(mut s: hypoland.server.Server, c: hypoland.call.Call) -> str nee
             if c.get("x").is_some() && c.get("y").is_some() {
                 let x = std.num.parse_f64(c.get("x") ?? "") catch { _ => return "error: hl.window.move: unrecognized arguments" }
                 let y = std.num.parse_f64(c.get("y") ?? "") catch { _ => return "error: hl.window.move: unrecognized arguments" }
+                if window is .Some(id) { if covers(s, id) { return "warning: Window is fullscreen" } }
                 if window is .Some(id) { s.move_to(id, hypoland.geom.Point { x: x, y: y }, c.get("relative") == .Some("true")) }
                 return OK
             }
@@ -541,6 +552,7 @@ pub fn dispatch(mut s: hypoland.server.Server, c: hypoland.call.Call) -> str nee
             let y = std.num.parse_f64(c.get("y") ?? "") catch { _ => return BAD_RESIZE }
             let relative = c.get("relative") == .Some("true")
             let .Some(id) = window else { return OK }
+            if covers(s, id) { return "warning: Window is fullscreen" }
             if !relative && (x < 1.0 || y < 1.0) { return "error: Invalid size" }
             s.resize_window(id, hypoland.geom.Point { x: x, y: y }, relative)
             OK
@@ -584,6 +596,7 @@ pub fn dispatch(mut s: hypoland.server.Server, c: hypoland.call.Call) -> str nee
             let d = c.get("direction") ?? ""
             let .Some(dir) = direction(d) else { return bad_direction("hl.window.swap", d) }
             let .Some(id) = window else { return OK }
+            if covers(s, id) { return "warning: Can't swap fullscreen window" }
             let .Some(other) = s.toward(id, dir) else { return "info: No window to swap with in that direction" }
             s.swap(id, other)
             s.warp(id)
@@ -591,6 +604,70 @@ pub fn dispatch(mut s: hypoland.server.Server, c: hypoland.call.Call) -> str nee
         }
         _ => "error: ${c.name} is not ported"
     }
+}
+
+priv fn covers(s: hypoland.server.Server, id: u64) -> bool {
+    let .Some(k) = s.window_index(id) else { return false }
+    s.windows[k].cover != .No
+}
+
+@derive(Copy, Eq)
+priv enum Action { Toggle, Set, Unset }
+
+priv fn action_of(c: hypoland.call.Call, usual: Action) -> Option<Action> {
+    match c.get("action") ?? "" {
+        "" => .Some(usual)
+        "toggle" => .Some(Action.Toggle)
+        "set" => .Some(Action.Set)
+        "unset" => .Some(Action.Unset)
+        _ => .None
+    }
+}
+
+priv fn fullscreen(mut s: hypoland.server.Server, c: hypoland.call.Call, window: Option<u64>) -> str {
+    let text = c.get("mode") ?? "fullscreen"
+    let mode = match text {
+        "maximized" | "1" => hypoland.server.Cover.Maximized
+        "fullscreen" | "0" => hypoland.server.Cover.Full
+        _ => return "error: hl.window.fullscreen: invalid mode \"$text\" (expected fullscreen/maximized)"
+    }
+    let .Some(action) = action_of(c, .Toggle) else {
+        return "error: hl.window.fullscreen: invalid action \"${c.get("action") ?? ""}\" (expected toggle/set/unset)"
+    }
+    let .Some(id) = window else { return if action == .Toggle { OK } else { "warning: hl.window.fullscreen: no target" } }
+    let .Some(k) = s.window_index(id) else { return OK }
+    let on = s.windows[k].cover == mode
+    if (action == .Set && on) || (action == .Unset && !on) { return OK }
+    s.set_cover(id, .Some(if on { hypoland.server.Cover.No } else { mode }), .None, c.get("layout_aware") != .Some("false"))
+    OK
+}
+
+/// What is less than nothing stays as it is.
+priv fn fullscreen_state(mut s: hypoland.server.Server, c: hypoland.call.Call, window: Option<u64>) -> str {
+    let .Some(action) = action_of(c, .Set) else {
+        return "error: hl.window.fullscreen_state: invalid action \"${c.get("action") ?? ""}\" (expected toggle/set/unset)"
+    }
+    let internal = std.num.parse_f64(c.get("internal") ?? "") catch { _ => return "error: hl.window.fullscreen_state: 'internal' and 'client' are required" }
+    let client = std.num.parse_f64(c.get("client") ?? "") catch { _ => return "error: hl.window.fullscreen_state: 'internal' and 'client' are required" }
+    let .Some(id) = window else { return OK }
+    let .Some(k) = s.window_index(id) else { return OK }
+    let (was, told) = (s.windows[k].cover, s.windows[k].told)
+    let there = was.number().to_f64() == std.f64.trunc(internal) && told.number().to_f64() == std.f64.trunc(client)
+    if (action == .Set && there) || (action == .Unset && !there) { return OK }
+    if action == .Toggle {
+        if was.number().to_f64() == std.f64.trunc(internal) { internal = 0.0 }
+        if told.number().to_f64() == std.f64.trunc(client) { client = 0.0 }
+    }
+    let (to, tell) = (hypoland.server.cover_of(internal), hypoland.server.cover_of(client))
+    let aware = c.get("layout_aware") != .Some("false")
+    s.windows[k].sync = false
+    if was == to && told == tell {
+        s.set_cover(id, .Some(.No), .Some(.No), aware)
+    } else {
+        s.set_cover(id, if internal <= -1.0 { .None } else { .Some(to) }, if client <= -1.0 { .None } else { .Some(tell) }, aware)
+    }
+    if s.window_index(id) is .Some(n) { s.windows[n].sync = s.windows[n].cover == s.windows[n].told }
+    OK
 }
 
 /// The window a dispatcher is for: `window = "address:0x1"`, or the focused one.
@@ -661,7 +738,14 @@ priv fn focus(mut s: hypoland.server.Server, c: hypoland.call.Call) -> str {
     if c.get("direction") is .Some(d) {
         let .Some(dir) = direction(d) else { return bad_direction("hl.focus", d) }
         if s.focused() is .Some(id) {
-            let next = s.toward(id, dir)
+            // from one that is covered there is no way on
+            if s.window_index(id) is .Some(k) { if s.is_blocked(k) { return OK } }
+            let next: Option<u64> = .None
+            if s.config.full_cycle && covers(s, id) {
+                next = s.after(.Some(id), dir is .Right | .Down, .None)
+            } else {
+                next = s.toward(id, dir)
+            }
             if next.is_none() { next = s.across(id, dir) }
             if next is .Some(other) { s.switch_to(other) }
         }
@@ -717,15 +801,19 @@ priv fn layout(mut s: hypoland.server.Server, message: str) -> str {
     let .Some(w) = s.workspace_index(s.active) else { return "error: no workspace" }
     let id = s.focused() ?? 0
     let o = s.config.dwindle
+    let full = covers(s, id)
     let done = match words[0] {
-        "togglesplit" => s.workspaces[w].tree.toggle_split(id, o)
-        "swapsplit" => s.workspaces[w].tree.swap_split(id, o)
+        "togglesplit" => !full && s.workspaces[w].tree.toggle_split(id, o)
+        "swapsplit" => !full && s.workspaces[w].tree.swap_split(id, o)
         "rotatesplit" => {
             let angle = std.text.parse_i64(if one.is_empty() { "90" } else { one }) catch { _ => return "error: Invalid angle argument" }
-            let _ = s.workspaces[w].tree.rotate_split(id, angle, o)
+            if !full { let _ = s.workspaces[w].tree.rotate_split(id, angle, o) }
             true
         }
-        "movetoroot" => s.workspaces[w].tree.move_to_root(if one.is_empty() { id } else { select(s, one) ?? id }, two != "unstable", o)
+        "movetoroot" => {
+            let it = if one.is_empty() { id } else { select(s, one) ?? id }
+            !covers(s, it) && s.workspaces[w].tree.move_to_root(it, two != "unstable", o)
+        }
         "preselect" => {
             if one.is_empty() { return "error: No direction for preselect" }
             s.workspaces[w].tree.preselect = direction("${one[0..1]}")

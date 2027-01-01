@@ -1,0 +1,225 @@
+/// Fullscreen and maximized windows: `src/managers/fullscreen/FullscreenController.cpp` and `handler/FullscreenHandler.cpp`.
+///
+/// A window has a mode of ours, which decides where it is, and one that its client was told. They are the same unless
+/// `window.fullscreen_state` says otherwise. Dwindle uses the handler for all layouts, so `aware` only tells whether the
+/// C++ takes the window out of its mode before it gets the new one.
+namespace hypoland.server
+
+@derive(Copy, Eq, Show)
+pub enum Cover { No, Maximized, Full }
+
+pub fn Cover.number(c: Cover) -> i64 {
+    match c {
+        .No => 0
+        .Maximized => 1
+        .Full => 2
+    }
+}
+
+/// From a number of a dispatcher, which is cut to the ones that there are.
+pub fn cover_of(n: f64) -> Cover { if n >= 2.0 { Cover.Full } else if n >= 1.0 { Cover.Maximized } else { Cover.No } }
+
+/// The window that covers a workspace. A floating one is on top of a tiled one: `getFullscreenWindow`.
+pub fn Server.covering(s: Server, workspace: i64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for w in s.windows {
+        if w.workspace != workspace || w.cover == Cover.No { continue }
+        if w.floating { return .Some(w.id) }
+        if found.is_none() { found = .Some(w.id) }
+    }
+    found
+}
+
+/// How the workspace is covered.
+pub fn Server.cover_on(s: Server, workspace: i64) -> Cover {
+    let .Some(id) = s.covering(workspace) else { return Cover.No }
+    let .Some(k) = s.window_index(id) else { return Cover.No }
+    s.windows[k].cover
+}
+
+/// Whether a window is hidden by the one that covers its workspace, and then does not get input: `isBlockedByFullscreen`.
+pub fn Server.is_blocked(s: Server, k: u64) -> bool {
+    if s.windows[k].over { return false }
+    let .Some(id) = s.covering(s.windows[k].workspace) else { return false }
+    id != s.windows[k].id
+}
+
+/// `setFullscreenMode`: what is not given stays as it is.
+pub fn Server.set_cover(mut s: Server, id: u64, internal: Option<Cover>, client: Option<Cover>, aware: bool) {
+    let .Some(k) = s.window_index(id) else { return }
+    let (was, told, sync) = (s.windows[k].cover, s.windows[k].told, s.windows[k].sync)
+    let to = internal ?? Cover.No
+    let tell = client ?? Cover.No
+    if client == .Some(Cover.Full) && was == Cover.Maximized {
+        // it is maximized again when its client has had enough
+        s.windows[k].restore = true
+    } else if client == .Some(Cover.No) && s.windows[k].restore {
+        tell = Cover.Maximized
+        s.windows[k].restore = false
+    } else {
+        to = internal ?? was
+        tell = client ?? told
+    }
+
+    let changed = aware || (internal ?? was) != was || (client ?? told) != told
+    if aware {
+        s.windows[k].told = Cover.No
+        s.windows[k].flagged = false
+        if sync || was != Cover.No { s.cover(id, Cover.No, false) }
+    }
+    if sync {
+        if to != tell { changed = true }
+        if internal.is_some() && client.is_none() { tell = to } else { to = tell }
+    }
+    if changed {
+        if s.window_index(id) is .Some(n) {
+            s.windows[n].told = tell
+            s.windows[n].flagged = tell == Cover.Full
+        }
+        s.cover(id, to, aware)
+    }
+    if s.window_index(id) is .Some(n) {
+        if s.windows[n].cover != Cover.Full { s.windows[n].restore = false }
+    }
+}
+
+/// `setWindowFullscreenModeInternal`.
+priv fn Server.cover(mut s: Server, id: u64, to: Cover, aware: bool) {
+    let .Some(k) = s.window_index(id) else { return }
+    let (was, home, floating) = (s.windows[k].cover, s.windows[k].workspace, s.windows[k].floating)
+    if was == Cover.No && !aware {
+        if s.covering(home) is .Some(other) { s.set_cover(other, .Some(Cover.No), .None, false) }
+    }
+    if was == to {
+        s.arrange()
+        return
+    }
+    // clients that leave fullscreen like to ask for what they were told before
+    if !floating && was == Cover.Full { s.windows[k].echo = true }
+    if floating && was == Cover.No {
+        s.windows[k].float_size = hypoland.geom.Point { x: s.windows[k].box.w, y: s.windows[k].box.h }
+    }
+    s.windows[k].cover = to
+    if floating {
+        let size = s.windows[k].float_size
+        match to {
+            .Full => s.windows[k].box = s.screen()
+            .Maximized => s.windows[k].box = s.float_area()
+            .No => if s.windows[k].last_box is .Some(at) {
+                s.windows[k].box = at
+            } else if size.x > 5.0 && size.y > 5.0 {
+                s.windows[k].box = centered(s.work_area().middle(), size).rounded()
+            }
+        }
+    }
+
+    // nothing stays above it, and everything is back without one
+    let any = false
+    for w in s.windows {
+        if w.workspace == home && w.floating == floating && w.cover != Cover.No { any = true }
+    }
+    for n in 0..s.windows.len() {
+        if s.windows[n].workspace != home || (s.windows[n].cover != Cover.No && s.windows[n].floating == floating) { continue }
+        s.windows[n].over = !any
+    }
+    for n in 0..s.layers.len() { s.layers[n].above = false }
+    s.arrange()
+    if s.workspace_index(home) is .Some(w) { s.workspaces[w].tree.forget_place(id) }
+}
+
+/// The mode that a client was told in one of the layouts of a workspace.
+@derive(Copy)
+pub struct Mark {
+    pub workspace: i64
+    floating: bool
+    told: Cover
+}
+
+/// A window leaves its layout, and what its client was told stays there.
+pub fn Server.keep_told(mut s: Server, k: u64) {
+    let told = std.mem.replace(mut s.windows[k].told, Cover.No)
+    if told == Cover.No { return }
+    s.windows[k].marks.push(Mark { workspace: s.windows[k].workspace, floating: s.windows[k].floating, told: told })
+}
+
+/// It is in another one now, or in one where it has been.
+pub fn Server.load_told(mut s: Server, id: u64) {
+    let .Some(k) = s.window_index(id) else { return }
+    for n in 0..s.windows[k].marks.len() {
+        let m = s.windows[k].marks[n]
+        if m.workspace != s.windows[k].workspace || m.floating != s.windows[k].floating { continue }
+        s.windows[k].told = m.told
+        let _ = s.windows[k].marks.try_remove(n)
+        return
+    }
+}
+
+pub fn Server.screen(s: Server) -> hypoland.geom.Rect {
+    hypoland.geom.rect(0.0, 0.0, s.frame.w.to_f64(), s.frame.h.to_f64())
+}
+
+/// Where a window is that covers its workspace: all of the screen, or the work area with its border.
+pub fn Server.covered_place(s: Server, k: u64) -> hypoland.geom.Rect {
+    if s.windows[k].cover == Cover.Full { return s.screen() }
+    let area = if s.windows[k].floating { s.float_area() } else { s.work_area() }
+    area.rounded().grown(0.0 - s.config.border_size.to_f64())
+}
+
+/// A window gets the focus that is not the one on top: `onFullscreenWorkspaceFocusWindow`. Returns the one that has it in
+/// the end. With `cycle` a fullscreen window hands its mode on.
+pub fn Server.uncover_for(mut s: Server, id: u64, cycle: bool) -> u64 {
+    let .Some(k) = s.window_index(id) else { return id }
+    let home = s.windows[k].workspace
+    let .Some(top) = s.covering(home) else { return id }
+    if top == id { return id }
+    if s.windows[k].floating {
+        s.windows[k].over = true
+        return id
+    }
+    let mode = s.cover_on(home)
+    if s.config.focus_under == 0 { return top }
+    s.set_cover(top, .Some(Cover.No), .None, false)
+    if s.config.focus_under == 1 || cycle { s.set_cover(id, .Some(mode), .None, false) }
+    id
+}
+
+/// What a client asks for with `xdg_toplevel`: `requestClientFullscreen`. Without a window yet it waits for that.
+pub fn Server.ask_cover(mut s: Server, i: u64, full: bool) {
+    let id = s.surfaces[i].window
+    let .Some(k) = s.window_index(id) else {
+        if full {
+            s.surfaces[i].wants_cover = .Some(Cover.Full)
+        } else if s.surfaces[i].wants_cover == .Some(Cover.Full) {
+            s.surfaces[i].wants_cover = .None
+        }
+        return
+    }
+    // some say it again with every frame, and would take the window out of the hand that moves it
+    if s.drag.window == id { return }
+    if full {
+        s.set_cover(id, .None, .Some(Cover.Full), false)
+    } else if s.windows[k].told == Cover.Full {
+        s.set_cover(id, .None, .Some(Cover.No), false)
+    }
+}
+
+/// The same for maximized. All windows are told that they are, so asking for it or against it is the same: the opposite of
+/// what it is. Before the window is there it does not count: `shouldIgnoreInitialMaximizeds`.
+pub fn Server.ask_maximized(mut s: Server, i: u64) {
+    let id = s.surfaces[i].window
+    let .Some(k) = s.window_index(id) else { return }
+    let want = s.windows[k].cover != Cover.Maximized
+    if std.mem.replace(mut s.windows[k].echo, false) && want { return }
+    let told = s.windows[k].told
+    if want && told != Cover.Full {
+        s.set_cover(id, .None, .Some(Cover.Maximized), false)
+    } else if told == Cover.Maximized {
+        s.set_cover(id, .None, .Some(Cover.No), false)
+    }
+}
+
+test "modes by number" {
+    assert cover_of(0.0) == Cover.No && cover_of(1.0) == Cover.Maximized && cover_of(2.0) == Cover.Full
+    assert cover_of(-1.0) == Cover.No && cover_of(7.0) == Cover.Full
+    for c in [Cover.No, Cover.Maximized, Cover.Full] { assert cover_of(c.number().to_f64()) == c }
+}

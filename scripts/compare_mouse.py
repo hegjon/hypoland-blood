@@ -29,8 +29,8 @@ def config(rng):
     dwindle = {{ force_split = {pick(2, 0, 1)}, preserve_split = {pick("true", "false")}, smart_split = {pick("false", "true")},
         smart_resizing = {pick("true", "false")}, precise_mouse_move = {pick("false", "true")} }},
     input = {{ follow_mouse = {pick(1, 0, 2, 3)}, float_switch_override_focus = {pick(1, 0, 2)} }},
-    misc = {{ float_force_onscreen = {pick(0, 1, 2)} }},
-    binds = {{ drag_threshold = {pick(0, 30)}, drag_center_window = {pick("true", "false")} }},
+    misc = {{ float_force_onscreen = {pick(0, 1, 2)}, on_focus_under_fullscreen = {pick(2, 0, 1)} }},
+    binds = {{ movefocus_cycles_fullscreen = {pick("false", "true")}, drag_threshold = {pick(0, 30)}, drag_center_window = {pick("true", "false")} }},
 }})
 hl.bind("mouse:{MOVE}", hl.dsp.window.drag())
 hl.bind("mouse:{RESIZE}", hl.dsp.window.resize({ratio}))
@@ -91,6 +91,12 @@ def gesture(rng, state, held, size):
     return [*out, ("up", button)]
 
 
+def is_glitch(code, state, held):
+    """Whether a step takes a fullscreen window along to another workspace, in the middle of a drag. Hypoland 0.4.0 shows it
+    where it was fullscreen until the next movement, and the port under the pointer."""
+    return bool(held) and "workspace" in code and any(str(x).startswith("fullscreen") for x in state[0].get(state[1], ()))
+
+
 def show(seed, history, before, a, b):
     print(f"seed {seed}: different after {len(history)} steps")
     print("\n".join("    " + h for h in history[-14:]))
@@ -107,7 +113,7 @@ def run(ref, port, seed, steps, size):
     sides = ref, port
     compare.begin(sides, size)
     mice = [Pointer(s, size) for s in sides]
-    history, held, count = [], [], 0
+    history, held, count, moved = [], [], 0, 0
     a, b = compare.settle(ref, port, 0)
     for _ in range(steps):
         if rng.random() < 0.5:
@@ -118,14 +124,20 @@ def run(ref, port, seed, steps, size):
                     m.do(action)
                 # both look at the pointer once for each frame
                 time.sleep(0.04)
+                moved = time.time()
                 a, b = compare.settle(ref, port)
                 if a != b:
                     show(seed, history, before, a, b)
                     return False
             continue
         kind, code = compare.step(rng, a[0], size)
-        if code and "last = true" in code:
+        if code and ("last = true" in code or compare.is_odd(code, a)):
             continue
+        if code and is_glitch(code, a, held):
+            continue
+        # for half a second after a movement some dispatchers count as another one: not near the end of that
+        if 0.2 < time.time() - moved < 0.6:
+            time.sleep(0.6 - time.time() + moved)
         before, expected = a, None
         history.append(code or f"open w{count}")
         if kind == "open":

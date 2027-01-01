@@ -335,7 +335,15 @@ priv fn Server.layer_popup_under(s: Server) -> Option<Hit> {
 priv fn Server.under(s: Server) -> Option<Hit> {
     let h = s.layer_popup_under()
     if h.is_none() { h = s.layer_under(3) }
-    if h.is_none() { h = s.layer_under(TOP_LAYER) }
+    if h.is_none() {
+        h = s.layer_under(TOP_LAYER)
+        if h is .Some(at) {
+            // behind a fullscreen window
+            if s.layer_of(at.surface) is .Some(k) { if s.is_layer_hidden(k) { h = .None } }
+        }
+    }
+    // next to a maximized window there can be bars
+    if h.is_none() && s.cover_on(s.active) == Cover.Maximized && !s.usable.holds(s.pointer) { h = s.layer_under(BOTTOM_LAYER) }
     if h.is_none() { h = s.window_under() }
     if h.is_none() { h = s.layer_under(BOTTOM_LAYER) }
     if h.is_none() { h = s.layer_under(0) }
@@ -344,7 +352,10 @@ priv fn Server.under(s: Server) -> Option<Hit> {
 
 /// What is under the pointer of the windows and their popups.
 priv fn Server.window_under(s: Server) -> Option<Hit> {
-    let .Some(id) = s.window_at(s.pointer, 0, true) else { return .None }
+    // in the gaps around a maximized one the pointer is on that
+    let at = s.window_at(s.pointer, 0, true)
+    if at.is_none() { at = s.covering(s.active) }
+    let .Some(id) = at else { return .None }
     let popup = s.popup_at(id, s.pointer)
     if popup.is_some() { return popup }
     let .Some(w) = s.window_index(id) else { return .None }
@@ -375,8 +386,13 @@ pub fn Server.window_at(s: Server, p: hypoland.geom.Point, skip: u64, floats: bo
     while n > 0 {
         n -= 1
         let id = s.windows[n].id
-        if !s.windows[n].floating || s.windows[n].workspace != s.active || id == skip { continue }
+        if !s.windows[n].floating || s.windows[n].workspace != s.active || id == skip || s.is_blocked(n) { continue }
         if s.windows[n].rect.grown(border).holds(p) || s.popup_at(id, p).is_some() { return .Some(id) }
+    }
+    if s.covering(s.active) is .Some(top) {
+        // not in the gaps around a maximized one
+        let .Some(k) = s.window_index(top) else { return .None }
+        return if s.windows[k].cover == Cover.Full || s.windows[k].rect.grown(border).holds(p) { .Some(top) } else { .None }
     }
     for i in 0..s.windows.len() {
         let id = s.windows[i].id
@@ -472,9 +488,9 @@ priv fn Server.hover(mut s: Server, ms: u32, why: Why) {
     } else {
         let nothing = s.current == 0 && s.seat.layer.is_none() && !(why is .Changed)
         if why is .Clicked || (follow == 1 && (follows || nothing)) {
-            if allow { s.focus(window) }
+            if allow { s.focus_raw(window) }
         } else if follow != 1 && !(why is .Changed) && s.changes_style(window) {
-            if follow != 3 && allow { s.focus(window) }
+            if follow != 3 && allow { s.focus_raw(window) }
         } else if follow == 0 {
             // the pointer stays with the window that has the focus, but does not move in it
             return

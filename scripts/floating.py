@@ -16,7 +16,7 @@ W, H = e2e.W, e2e.H
 class Window:
     """A toplevel that takes every size it is given, or keeps its own."""
 
-    def __init__(self, c, title, color, own=(300, 200), parent=None, least=None, most=None):
+    def __init__(self, c, title, color, own=(300, 200), parent=None, least=None, most=None, first=None):
         self.c, self.color, self.own = c, color, own
         self.surface = c.call(c.compositor, "create_surface")
         self.xdg = c.call(c.wm, "get_xdg_surface", self.surface)
@@ -25,6 +25,8 @@ class Window:
         if parent:
             c.call(self.top, "set_parent", parent.top)
         self.limit(least, most)
+        if first:
+            first(self)
         c.call(self.surface, "commit")
         c.sync()
         self.first = tuple(c.last(self.top, "configure")[:2])

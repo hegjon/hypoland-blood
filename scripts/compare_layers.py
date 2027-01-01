@@ -121,6 +121,11 @@ def run(ref, port, seed, steps, size):
             try:
                 s.do(kind, name, value)
                 s.client.sync()
+            except AssertionError as e:
+                stat = pathlib.Path(f"/proc/{s.side.proc.pid}/stat")
+                print(f"seed {seed}: {s.side.name} says nothing after {len(history)} steps: {history[-3:]}")
+                print(f"  ended with {s.side.proc.poll()}, {stat.read_text()[:200] if stat.exists() else 'gone'}")
+                raise e
             except Refused as e:
                 ended.append((e.interface, e.code, e.message))
         if ended:

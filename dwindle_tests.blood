@@ -137,7 +137,7 @@ test "movetoroot swaps with the other half" {
 
 test "resizing moves the border between two windows" {
     let t = three(Options {})
-    t.resize(1, hypoland.geom.Point { x: 96.0, y: 50.0 }, Edges {}, screen(), Options {})
+    t.resize(1, t.rect_of(1) ?? hypoland.geom.Rect {}, hypoland.geom.Point { x: 96.0, y: 50.0 }, Edges {}, screen(), Options {})
     let .Some(a) = t.rect_of(1) else { return }
     let .Some(b) = t.rect_of(2) else { return }
     assert a.w > 1055.9 && a.w < 1056.1

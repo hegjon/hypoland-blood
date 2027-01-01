@@ -38,6 +38,8 @@ pub struct Layer {
     pub level: u32
     pub keyboard: u32 = 0
     pub mapped: bool = false
+    /// It opened, or went to its level, after a window had become fullscreen: `LAYER_FLAG_ABOVE_FULLSCREEN`.
+    pub above: bool = false
     pub configured: bool = false
     asked: Vec<Asked> = Vec.new<Asked>()
 }
@@ -215,6 +217,7 @@ pub fn Server.commit_layer(mut s: Server, i: u64, ms: u32) fails { ProtoError } 
             // to the end of the other layer
             let .Some(l) = s.layers.try_remove(at) else { return }
             l.level = n.level
+            l.above = n.level == OVERLAY || (n.level == TOP_LAYER && s.config.new_top_over)
             s.layers.push(l)
             at = s.layers.len() - 1
             if s.seat.over == .Some(i) { s.simulate_motion() }
@@ -249,6 +252,7 @@ pub fn Server.commit_layer(mut s: Server, i: u64, ms: u32) fails { ProtoError } 
 priv fn Server.map_layer(mut s: Server, i: u64, ms: u32) {
     let .Some(at) = s.layer_index(i) else { return }
     s.layers[at].mapped = true
+    s.layers[at].above = s.layers[at].level == OVERLAY || (s.layers[at].level == TOP_LAYER && s.config.new_top_over)
     s.layers[at].keyboard = s.layers[at].now.keyboard
     s.arrange_layers()
     s.enter_output(i)

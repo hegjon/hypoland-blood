@@ -622,7 +622,7 @@ priv fn windows(s: hypoland.server.Server) -> lua.Value {
             ("at", table([("x", number(r.x)), ("y", number(r.y))])), ("size", table([("x", number(r.w)), ("y", number(r.h))]))
             ("workspace", table([("id", lua.Value.from_i64(on)), ("name", text_value("$on"))]))
             ("pid", lua.Value.from_i64(s.clients[s.surfaces[w.surface].client].pid.to_i64())), ("floating", .Bool(w.floating))
-            ("pinned", .Bool(false)), ("xwayland", .Bool(false)), ("fullscreen", number(0.0))
+            ("pinned", .Bool(false)), ("xwayland", .Bool(false)), ("fullscreen", number(w.cover.number().to_f64()))
             ("monitor", monitor(s)), ("active", .Bool(s.focused() == .Some(w.id))), ("visible", .Bool(on == s.active))
         ]))
     }

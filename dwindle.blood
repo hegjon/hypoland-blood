@@ -57,6 +57,8 @@ pub struct Node {
     pub rect: hypoland.geom.Rect
     pub split_top: bool
     pub ratio: f32
+    /// It was given a place, also if that was the same, since this was last taken back.
+    pub placed: bool = false
 }
 
 pub struct Tree {
@@ -64,6 +66,8 @@ pub struct Tree {
     pub order: Vec<u64>
     pub free: Vec<u64>
     pub preselect: Option<Dir>
+    /// A window covers the workspace, and the places of the others wait for the end of that.
+    pub held: bool = false
 }
 
 pub fn Tree.new() -> Tree {
@@ -201,12 +205,21 @@ pub fn Tree.remove(mut t: Tree, window: u64, area: hypoland.geom.Rect, o: Option
     true
 }
 
-/// Lays the whole tree out in the work area.
+/// Lays the whole tree out in the work area, unless a window covers all of it.
 pub fn Tree.arrange(mut t: Tree, area: hypoland.geom.Rect, o: Options) {
+    if t.held { return }
     let .Some(root) = t.root() else { return }
     t.nodes[root].rect = area
     t.recalc(root, o, .None)
 }
+
+/// Whether a window was given a place since `forget_place`.
+pub fn Tree.is_placed(t: Tree, window: u64) -> bool {
+    let .Some(i) = t.node_of(window) else { return false }
+    t.nodes[i].placed
+}
+
+pub fn Tree.forget_place(mut t: Tree, window: u64) { if t.node_of(window) is .Some(i) { t.nodes[i].placed = false } }
 
 pub fn Tree.swap_windows(mut t: Tree, a: u64, b: u64) {
     let i = t.node_of(a)
@@ -286,9 +299,12 @@ pub fn Tree.move_to_root(mut t: Tree, window: u64, stable: bool, o: Options) -> 
 
 /// Moves the borders of a window. `edges` are those being dragged, none for a keyboard resize.
 /// `area` is the screen without what layers reserve, but with the gaps, so with those no window is at its edge.
-pub fn Tree.resize(mut t: Tree, window: u64, delta: hypoland.geom.Point, edges: Edges, area: hypoland.geom.Rect, o: Options) {
+/// `box` is where the window is, which is all of the area if it covers that.
+pub fn Tree.resize(
+    mut t: Tree, window: u64, box: hypoland.geom.Rect, delta: hypoland.geom.Point, edges: Edges
+    area: hypoland.geom.Rect, o: Options
+) {
     let .Some(i) = t.node_of(window) else { return }
-    let box = t.nodes[i].rect
     let at_left = hypoland.geom.sticks(box.x, area.x)
     let at_right = hypoland.geom.sticks(box.x + box.w, area.x + area.w)
     let at_top = hypoland.geom.sticks(box.y, area.y)
@@ -375,7 +391,10 @@ priv fn Tree.shift(mut t: Tree, split: u64, d: f64, vertical: bool) {
 /// direction of this split only: true for top and bottom.
 priv fn Tree.recalc(mut t: Tree, i: u64, o: Options, forced: Option<bool>) {
     let n = t.nodes[i]
-    if n.window != 0 { return }
+    if n.window != 0 {
+        t.nodes[i].placed = true
+        return
+    }
     let b = n.rect
     let top = n.split_top
     if !o.preserve_split && !o.smart_split && !o.precise_mouse_move {

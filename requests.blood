@@ -983,7 +983,11 @@ priv fn Server.on_toplevel(mut s: Server, c: u64, id: u32, i: u64, q: hypoland.p
                 s.begin_drag(s.surfaces[i].window, .Resize, if edges == 0 { .None } else { .Some(e) }, true)
             }
         }
-        // fullscreen windows are not ported yet
+        .SetFullscreen { .. } => if ours { s.ask_cover(i, true) }
+        .UnsetFullscreen => if ours { s.ask_cover(i, false) }
+        .SetMaximized => if ours { s.ask_maximized(i) }
+        .UnsetMaximized => if ours { s.ask_maximized(i) }
+        // nothing is minimized, and there is no menu
         _ => {}
     }
 }

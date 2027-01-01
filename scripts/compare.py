@@ -26,6 +26,11 @@ CONFIG = """hl.config({
     input = { follow_mouse = 0 },
 })
 """
+# what happens to a window that covers the others when one of those gets the focus
+FULLSCREEN = """hl.config({
+    misc = { on_focus_under_fullscreen = %d }, binds = { movefocus_cycles_fullscreen = %s },
+})
+"""
 REF_ONLY = """hl.monitor({ output = "", mode = "preferred", position = "0x0", scale = "1" })
 hl.config({
     animations = { enabled = false },
@@ -75,7 +80,12 @@ class Side:
 
     def state(self):
         clients = self.json("clients")
-        windows = {c["title"]: (c["workspace"]["id"], *c["at"], *c["size"], *["floating"] * c["floating"]) for c in clients}
+        windows = {}
+        for c in clients:
+            modes = c["fullscreen"], c["fullscreenClient"]
+            windows[c["title"]] = (
+                c["workspace"]["id"], *c["at"], *c["size"], *["floating"] * c["floating"], *["fullscreen %d %d" % modes] * any(modes),
+                *["covered"] * (not c["acceptsInput"]), *["under"] * (not c["allowedOverFullscreen"]))
         order = [c["title"] for c in clients]
         return windows, self.json("activewindow").get("title"), self.json("activeworkspace")["id"], self.ctl("cursorpos"), order
 
@@ -130,7 +140,7 @@ def step(rng, windows, size):
         "close": 2 if windows else 0,
         "point": 3, "focus": 5, "swap": 3, "move": 3, "layout": 8, "show": 1, "send": 1,
         "resize": 3, "cycle": 2, "order": 1, "relative": 2, "last": 2, "monitor": 1,
-        "float": 5, "place": 3, "nudge": 2, "center": 1, "size": 1,
+        "float": 5, "place": 3, "nudge": 2, "center": 1, "size": 1, "full": 5, "modes": 1,
     }
     kind = rng.choices(list(kinds), kinds.values())[0]
     if kind == "open":
@@ -155,6 +165,11 @@ def step(rng, windows, size):
         "place": f"hl.dsp.window.move({{ x = {rng.randrange(-100, size[0])}, y = {rng.randrange(-100, size[1])} }})",
         "nudge": f"hl.dsp.window.move({{ x = {rng.randrange(-90, 91, 45)}, y = {rng.randrange(-90, 91, 45)}, relative = true }})",
         "center": "hl.dsp.window.center()",
+        "full": "hl.dsp.window.fullscreen({ %s })" % ", ".join(
+            [f'mode = "{rng.choice(["fullscreen", "maximized"])}"'] + rng.choice([[], [], ['action = "set"'], ['action = "unset"']])
+            + rng.choice([[], [], ["layout_aware = false"]])),
+        "modes": "hl.dsp.window.fullscreen_state({ internal = %d, client = %d%s })" % (
+            rng.randint(-1, 2), rng.randint(-1, 2), rng.choice(["", ', action = "toggle"', ', action = "unset"'])),
         "size": f"hl.dsp.window.resize({{ x = {rng.randrange(100, size[0])}, y = {rng.randrange(100, size[1])} }})",
         "last": f"hl.dsp.focus({{ {rng.choice(['last', 'last', 'urgent_or_last'])} = true }})",
         "monitor": f'hl.dsp.focus({{ monitor = "{rng.choice(["+1", "-1", "current"])}" }})',
@@ -162,6 +177,16 @@ def step(rng, windows, size):
         "relative": f'hl.dsp.focus({{ workspace = "{rng.choice(["m+1", "m-1", "e+1", "e-1", "m~1", "previous", "r-1", "empty"])}" }})',
         "send": f"hl.dsp.window.move({{ workspace = {rng.randint(1, 3)}, follow = {rng.choice(['true', 'false'])} }})",
     }[kind]
+
+
+def is_odd(code, state):
+    """Whether a step is a swap of a floating window with a tiled one that covers the workspace. Hypoland 0.4.0 leaves the
+    workspace covered by a window that is not fullscreen after that, until it closes."""
+    windows, active, workspace = state[:3]
+    if not code or "window.swap" not in code or active not in windows:
+        return False
+    covers = lambda w: w[0] == workspace and any(str(x).startswith("fullscreen") and x[11] != "0" for x in w[5:])
+    return any(covers(w) and ("floating" in w) != ("floating" in windows[active]) for w in windows.values())
 
 
 def settle(ref, port, count=None):
@@ -184,6 +209,9 @@ def run(ref, port, seed, steps, size):
     for _ in range(steps):
         before = a
         kind, code = step(rng, a[0], size)
+        if is_odd(code, a):
+            skipped += 1
+            continue
         if code and "last = true" in code and closed:
             # Hypoland keeps the window that was closed last in its history, and then goes to that one
             recent = {c["focusHistoryID"] for c in ref.json("clients")}
@@ -236,6 +264,7 @@ def main():
     for seed in range(o.first, o.first + o.seeds):
         bools = ["true", "false"]
         config = CONFIG % ((2, 0, 1)[seed // 2 % 3], bools[seed % 2], bools[seed % 7 != 6])
+        config += FULLSCREEN % ((2, 2, 1, 0)[seed // 3 % 4], bools[seed % 5 != 4])
         files = pathlib.Path(os.environ["XDG_RUNTIME_DIR"]) / "hl-config"
         files.mkdir(exist_ok=True)
         (files / "ref.lua").write_text(config + REF_ONLY)
