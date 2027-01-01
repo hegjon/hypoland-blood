@@ -1,0 +1,1181 @@
+/// Windows of X11 programs: `src/xwayland/XWM.cpp`, `XSurface.cpp`, `Server.cpp` and what `X11Backend.cpp` makes of them.
+///
+/// Xwayland is a client like others, and its surfaces get their windows here. What is asked of the X server is put down in
+/// `todo` and goes out once per turn of the main loop (`x_turn`), so that only that has to have the connection.
+namespace hypoland.server
+
+pub extern service Xwm {
+    fn installed() -> i32 = "hl_x_installed"
+    fn open(abstract_one: i32, mut fds: [i32]) -> i32 fails { std.os.Errno } = "hl_x_open"
+    fn shut(display: i32) = "hl_x_close"
+    fn launch(display: i32, fds: [i32], mut out: [i32]) -> i32 fails { std.os.Errno } = "hl_x_launch"
+    fn ready(fd: i32) -> i32 = "hl_x_ready"
+
+    fn start(fd: i32) -> i32 fails { std.os.Errno } = "hl_xwm_start"
+    fn stop() = "hl_xwm_stop"
+    fn flush() = "hl_xwm_flush"
+    fn next(mut out: [i32]) -> i32 = "hl_xwm_next"
+    fn watch(window: u32) -> i32 = "hl_xwm_watch"
+    fn text(window: u32, atom: i32, mut kind: i32, mut out: [u8]) -> i32 = "hl_xwm_text"
+    fn numbers(window: u32, atom: i32, atoms: i32, mut kind: i32, mut out: [i32]) -> i32 = "hl_xwm_numbers"
+    fn input_hint(window: u32) -> i32 = "hl_xwm_input_hint"
+    fn size_hints(window: u32, mut out: [i32]) -> i32 = "hl_xwm_size_hints"
+    fn known(atom: u32) -> i32 = "hl_xwm_known"
+
+    fn map(window: u32) = "hl_xwm_map"
+    fn raise(window: u32) = "hl_xwm_raise"
+    fn configure(window: u32, x: i32, y: i32, w: i32, h: i32, resized: i32, unmanaged: i32) = "hl_xwm_configure"
+    fn wm_state(window: u32, state: u32) = "hl_xwm_wm_state"
+    fn net_state(window: u32, withdrawn: i32, states: [i32]) = "hl_xwm_net_state"
+    fn active(window: u32) = "hl_xwm_active"
+    fn focus(window: u32, takes: i32) -> u32 = "hl_xwm_focus"
+    fn close(window: u32) = "hl_xwm_close"
+    fn clients(by_age: [u32], by_height: [u32]) = "hl_xwm_clients"
+    fn work_area(x: i32, y: i32, w: i32, h: i32) = "hl_xwm_work_area"
+    fn cursor(w: i32, h: i32, hot_x: i32, hot_y: i32, px: [u32]) = "hl_xwm_cursor"
+}
+
+/// Atoms, by their place in the list of c/xwm.c.
+const CLASS: i32 = 1
+const NAME: i32 = 2
+const TRANSIENT_FOR: i32 = 3
+const HINTS: i32 = 4
+const NET_STATE: i32 = 5
+const NET_NAME: i32 = 6
+const WINDOW_TYPE: i32 = 7
+const NORMAL_HINTS: i32 = 8
+const MOTIF_HINTS: i32 = 10
+const ROLE: i32 = 11
+const STRING: i32 = 12
+const UTF8_STRING: i32 = 13
+const TEXT: i32 = 14
+const WINDOW: i32 = 15
+const SURFACE_ID: i32 = 17
+const SURFACE_SERIAL: i32 = 18
+const ACTIVE_WINDOW: i32 = 20
+const STATE_MODAL: i32 = 21
+const STATE_FULLSCREEN: i32 = 22
+const STATE_MAXIMIZED_VERT: i32 = 23
+const STATE_MAXIMIZED_HORZ: i32 = 24
+const STATE_FOCUSED: i32 = 26
+const STATE_ATTENTION: i32 = 27
+const TYPE_NORMAL: i32 = 28
+const TYPE_DIALOG: i32 = 29
+const TYPE_SPLASH: i32 = 30
+const TYPE_TOOLBAR: i32 = 31
+const TYPE_UTILITY: i32 = 32
+const TYPE_TOOLTIP: i32 = 33
+const TYPE_POPUP_MENU: i32 = 34
+const TYPE_DOCK: i32 = 35
+const TYPE_DROPDOWN_MENU: i32 = 36
+const TYPE_MENU: i32 = 37
+const TYPE_NOTIFICATION: i32 = 38
+const TYPE_COMBO: i32 = 39
+const TYPE_DND: i32 = 40
+const TYPE_DESKTOP: i32 = 41
+
+/// What `next` returns.
+const CREATE: i32 = 1
+const DESTROY: i32 = 2
+const CONFIGURE_REQUEST: i32 = 3
+const CONFIGURE: i32 = 4
+const MAP_REQUEST: i32 = 5
+const MAP: i32 = 6
+const UNMAP: i32 = 7
+const PROPERTY: i32 = 8
+const MESSAGE: i32 = 9
+const FOCUS_IN: i32 = 10
+
+/// `WM_NORMAL_HINTS`: which of the sizes are given.
+const HAS_MIN: i32 = 16
+const HAS_MAX: i32 = 32
+const HAS_BASE: i32 = 256
+/// For a window that is too small to be meant.
+const BIG_ENOUGH: hypoland.geom.Point = hypoland.geom.Point { x: 800.0, y: 800.0 }
+
+/// What the rest has to know of a surface that an X11 program draws: `SBackendTraits`. For others, `id` is 0.
+@derive(Copy, Eq, Show)
+pub struct XTraits {
+    pub id: u32 = 0
+    /// It places itself, as menus and tooltips do: "override redirect".
+    pub unmanaged: bool = false
+    pub floats: bool = false
+    /// It can have the focus, gets it when it opens, and may not get it although it is managed.
+    pub wants: bool = true
+    pub quiet: bool = false
+    pub prevents: bool = false
+    /// It has no border.
+    pub bare: bool = false
+    /// It has said which sizes it allows.
+    pub limited: bool = false
+}
+
+/// `WM_NORMAL_HINTS`, in pixels, with -1 for what is not given.
+@derive(Copy, Eq, Show)
+pub struct XSizes {
+    min: hypoland.geom.Point = hypoland.geom.Point {}
+    max: hypoland.geom.Point = hypoland.geom.Point {}
+    base: hypoland.geom.Point = hypoland.geom.Point {}
+}
+
+/// What stays of a window while it is closed.
+pub struct XOld {
+    pub hidden: bool = false
+    pub over: bool = true
+    pub marks: Vec<Mark> = Vec.new<Mark>()
+    pub flagged: bool = false
+    pub sync: bool = true
+    pub echo: bool = false
+}
+
+pub struct XWindow {
+    pub id: u32
+    /// Where it is for the X server, or will be once that has read what we sent.
+    pub rect: hypoland.geom.Rect
+    /// What it was told last, and where it was when that was looked at.
+    told: hypoland.geom.Rect
+    seen: hypoland.geom.Rect
+    pub unmanaged: bool
+    pub pid: i32 = 0
+    /// The window of ours that it is each time it opens, 0 before the first time. What follows is of that one while it is
+    /// closed: where it is among the others, where it was, and two of its states.
+    window: u64 = 0
+    pub rank: i64
+    last: hypoland.geom.Rect = hypoland.geom.Rect {}
+    old: XOld = XOld {}
+    /// Its program wanted it to have the focus, and it has not had that since.
+    urgent: bool = false
+    /// The surface it is drawn on, and the number that both sides know that by.
+    pub surface: Option<u64> = Option.None
+    serial: u64 = 0
+    mapped: bool = false
+    withdrawn: bool = false
+    fullscreen: bool = false
+    class: str = ""
+    name: Option<str> = Option.None
+    net_name: Option<str> = Option.None
+    title: str = ""
+    role: str = ""
+    types: Vec<i32> = Vec.new<i32>()
+    sizes: Option<XSizes> = Option.None
+    takes_focus: bool = true
+    modal: bool = false
+    transient: bool = false
+    undecorated: bool = false
+    /// The window it is a dialog of, 0 for none.
+    parent: u32 = 0
+    /// The mode it asked for before it was there.
+    wants_cover: Option<Cover> = Option.None
+    /// It does not get the focus when it opens; once that is so it stays.
+    quiet: bool = false
+    /// Its title and class when it opened for the first time.
+    initial: Option<(str, str)> = Option.None
+    /// As in `Surface`, from one surface to the next.
+    pinned: bool = false
+    pin_full: bool = false
+    floated: bool = false
+}
+
+/// What is to be sent to the X server.
+pub enum XCall {
+    Map { window: u32 }
+    Raise { window: u32 }
+    Configure { window: u32, to: hypoland.geom.Rect, resized: bool, unmanaged: bool }
+    WmState { window: u32, state: u32 }
+    NetState { window: u32, withdrawn: bool, states: Vec<i32> }
+    Active { window: u32 }
+    Focus { window: u32, takes: bool }
+    Close { window: u32 }
+    WorkArea { area: hypoland.geom.Rect }
+    Cursor
+}
+
+pub struct X {
+    /// The number of the display, -1 while there is none, and the sockets where the first program is waited for.
+    pub display: i32 = -1
+    pub listeners: Vec<i32> = Vec.new<i32>()
+    abstract_one: bool = false
+    /// Tells when Xwayland is ready, -1 if it is or was not started.
+    pub ready: i32 = -1
+    pub wm: i32 = -1
+    /// We are its window manager.
+    pub on: bool = false
+    pub client: Option<u64> = Option.None
+    pub windows: Vec<XWindow> = Vec.new<XWindow>()
+    /// Those that are there, by age and from the bottom to the top, and whether the server has these lists.
+    order: Vec<u32> = Vec.new<u32>()
+    stacking: Vec<u32> = Vec.new<u32>()
+    listed: bool = true
+    /// The window of ours that had the focus when X was told of it last.
+    holder: u64 = 0
+    /// The one that has the keyboard, which goes to the top in X when it gets that.
+    typing: u64 = 0
+    /// The one with the focus in X, and the number of the request that gave it that.
+    focused: u32 = 0
+    focus_request: u32 = 0
+    pub todo: Vec<XCall> = Vec.new<XCall>()
+    pub log: Vec<str> = Vec.new<str>()
+}
+
+// ---- the server ----
+
+priv fn set_display(name: Option<str>) needs { hypoland.Sys } {
+    provide { std.mem.Arena } {
+        let key = std.ffi.CStr.from_str("DISPLAY") catch { _ => return }
+        let .Some(text) = name else {
+            hypoland.Sys.unsetenv(key)
+            return
+        }
+        let value = std.ffi.CStr.from_str(text) catch { _ => return }
+        let _ = hypoland.Sys.setenv(key, value) catch { _ => 0i32 }
+    }
+}
+
+/// Listens for X11 programs. Xwayland starts with the first one: many sessions have none.
+pub fn Server.open_x(mut s: Server) needs { hypoland.Sys, Xwm } {
+    if s.x.display >= 0 { return }
+    if !s.config.xwayland {
+        set_display(.None)
+        return
+    }
+    if Xwm.installed() == 0 { return }
+    let fds: Vec<i32> = Vec.filled(2, -1i32)
+    s.x.abstract_one = s.config.x_abstract
+    s.x.display = Xwm.open(if s.x.abstract_one { 1 } else { 0 }, mut fds) catch {
+        std.os.Errno { code } => {
+            s.x.log.push("no X11 programs: no display is free (errno $code)")
+            return
+        }
+    }
+    s.x.listeners = fds
+    set_display(.Some(":${s.x.display}"))
+}
+
+/// Ends all that has to do with X11. The poller has to have let go of the descriptors.
+pub fn Server.close_x(mut s: Server) needs { hypoland.Sys, Xwm } {
+    for n in 0..s.x.windows.len() {
+        if s.x.windows[n].surface is .Some(i) {
+            s.unmap(i)
+            s.part(i)
+        }
+    }
+    for fd in s.x.listeners { hypoland.Sys.close(fd) }
+    if s.x.ready >= 0 { hypoland.Sys.close(s.x.ready) }
+    if s.x.on { Xwm.stop() } else if s.x.wm >= 0 { hypoland.Sys.close(s.x.wm) }
+    if s.x.display >= 0 { Xwm.shut(s.x.display) }
+    let log = std.mem.replace(mut s.x.log, Vec.new<str>())
+    s.x = X { log: log }
+}
+
+/// Whether the options want something else than there is.
+pub fn Server.is_x_outdated(s: Server) -> bool {
+    if s.x.display < 0 { return s.config.xwayland }
+    !s.config.xwayland || s.x.abstract_one != s.config.x_abstract
+}
+
+/// The first program is there. Returns Xwayland's place among the clients.
+pub fn Server.launch_x(mut s: Server) -> Option<u64> needs { Xwm } {
+    let out: Vec<i32> = Vec.filled(3, -1i32)
+    let pid = Xwm.launch(s.x.display, s.x.listeners, mut out) catch {
+        std.os.Errno { code } => {
+            s.x.log.push("cannot start Xwayland (errno $code)")
+            return .None
+        }
+    }
+    s.x.wm = out[1]
+    s.x.ready = out[2]
+    let c = s.connect(out[0], pid, .Wayland)
+    s.x.client = .Some(c)
+    s.x.client
+}
+
+/// Xwayland is ready: becomes its window manager.
+pub fn Server.start_x(mut s: Server) needs { hypoland.Sys, Xwm } {
+    hypoland.Sys.close(s.x.ready)
+    s.x.ready = -1
+    let fd = s.x.wm
+    let _ = Xwm.start(fd) catch {
+        std.os.Errno { code } => {
+            // it has closed the descriptor
+            s.x.wm = -1
+            s.x.log.push("Xwayland does not answer (errno $code)")
+            return
+        }
+    }
+    s.x.on = true
+    s.x.todo.push(XCall.Cursor)
+}
+
+// ---- once per turn ----
+
+/// Whether there is something to say to the X server before waiting for more.
+pub fn Server.has_x_todo(s: Server) -> bool { s.x.on && (!s.x.todo.is_empty() || !s.x.listed) }
+
+/// Sends what there is to say and handles what comes, until nothing is left. False once the server is gone.
+pub fn Server.x_turn(mut s: Server) -> bool needs { Xwm } {
+    if !s.x.on { return true }
+    let v: Vec<i32> = Vec.filled(8, 0i32)
+    loop {
+        s.meet_surfaces()
+        s.send_x()
+        let kind = Xwm.next(mut v)
+        if kind < 0 { return false }
+        if kind == 0 { break }
+        s.on_x_event(kind, v)
+    }
+    Xwm.flush()
+    true
+}
+
+priv fn Server.send_x(mut s: Server) needs { Xwm } {
+    for call in std.mem.replace(mut s.x.todo, Vec.new<XCall>()) {
+        match call {
+            .Map { window } => Xwm.map(window)
+            .Raise { window } => Xwm.raise(window)
+            .Configure { window, to, resized, unmanaged } =>
+                Xwm.configure(window, to.x.to_i32(), to.y.to_i32(), to.w.to_i32(), to.h.to_i32(), flag(resized), flag(unmanaged))
+            .WmState { window, state } => Xwm.wm_state(window, state)
+            .NetState { window, withdrawn, states } => Xwm.net_state(window, flag(withdrawn), states)
+            .Active { window } => Xwm.active(window)
+            .Focus { window, takes } => {
+                let n = Xwm.focus(window, flag(takes))
+                if n != 0 { s.x.focus_request = n }
+            }
+            .Close { window } => Xwm.close(window)
+            .WorkArea { area } => Xwm.work_area(area.x.to_i32(), area.y.to_i32(), area.w.to_i32(), area.h.to_i32())
+            .Cursor => if s.arrow() is .Some(c) {
+                Xwm.cursor(c.w.to_i32(), c.h.to_i32(), c.hot_x.to_i32(), c.hot_y.to_i32(), c.px)
+            }
+        }
+    }
+    if !s.x.listed {
+        s.x.listed = true
+        Xwm.clients(s.x.order, s.x.stacking)
+    }
+}
+
+priv fn Server.x_index(s: Server, id: u32) -> Option<u64> {
+    if id == 0 { return .None }
+    for n in 0..s.x.windows.len() { if s.x.windows[n].id == id { return .Some(n) } }
+    .None
+}
+
+/// The X11 window of one of ours.
+priv fn Server.x_of(s: Server, id: u64) -> Option<u64> {
+    let .Some(k) = s.window_index(id) else { return .None }
+    s.x_index(s.surfaces[s.windows[k].surface].x11.id)
+}
+
+/// The window of ours that an X11 window has now.
+priv fn Server.window_of_x(s: Server, n: u64) -> Option<u64> {
+    let .Some(i) = s.x.windows[n].surface else { return .None }
+    s.window_index(s.surfaces[i].window)
+}
+
+/// The process that a window is from.
+pub fn Server.pid_of(s: Server, k: u64) -> i32 {
+    let i = s.windows[k].surface
+    if s.x_index(s.surfaces[i].x11.id) is .Some(n) { s.x.windows[n].pid } else { s.clients[s.surfaces[i].client].pid }
+}
+
+priv fn Server.on_x_event(mut s: Server, kind: i32, v: Vec<i32>) needs { Xwm } {
+    let id = v[0].cast_unsigned()
+    if kind == CREATE {
+        let r = hypoland.geom.rect(v[1].to_f64(), v[2].to_f64(), v[3].to_f64(), v[4].to_f64())
+        let pid = Xwm.watch(id)
+        let rank = s.next_rank()
+        s.x.windows.push(XWindow { id: id, rect: r, told: r, seen: r, unmanaged: v[5] != 0, pid: pid, rank: rank })
+        return
+    }
+    let .Some(n) = s.x_index(id) else { return }
+    match kind {
+        DESTROY => {
+            s.dissociate(n)
+            if s.x.focused == id { s.x.focused = 0 }
+            for k in 0..s.x.windows.len() { if s.x.windows[k].parent == id { s.x.windows[k].parent = 0 } }
+            let gone = s.x.windows[n].window
+            s.history.retain { h => h != gone }
+            let _ = s.x.windows.try_remove(n)
+            for k in 0..s.x.windows.len() { s.sync_x(k) }
+        }
+        CONFIGURE_REQUEST => {
+            // which of them it is about
+            if v[5] & 15 == 0 { return }
+            let r = s.x.windows[n].rect
+            if v[5] & 1 != 0 { r.x = v[1].to_f64() }
+            if v[5] & 2 != 0 { r.y = v[2].to_f64() }
+            if v[5] & 4 != 0 { r.w = v[3].to_f64() }
+            if v[5] & 8 != 0 { r.h = v[4].to_f64() }
+            s.x_asks(n, r)
+        }
+        CONFIGURE => {
+            let r = hypoland.geom.rect(v[1].to_f64(), v[2].to_f64(), v[3].to_f64(), v[4].to_f64())
+            if s.x.windows[n].rect == r { return }
+            s.x.windows[n].rect = r
+            s.x.windows[n].unmanaged = v[5] != 0
+            s.sync_x(n)
+            s.look_at_x(n)
+        }
+        MAP_REQUEST => s.on_map_request(n)
+        MAP => {
+            if s.x.windows[n].unmanaged != (v[1] != 0) {
+                s.x.windows[n].unmanaged = v[1] != 0
+                s.sync_x(n)
+            }
+            if s.x.windows[n].unmanaged { return }
+            s.withdraw(n, false)
+            s.tell_state(n)
+            s.consider_map(n)
+        }
+        UNMAP => {
+            s.dissociate(n)
+            if s.x.windows[n].unmanaged { return }
+            s.withdraw(n, true)
+            s.tell_state(n)
+        }
+        PROPERTY => {
+            s.read_property(n, v[1])
+            s.sync_x(n)
+        }
+        MESSAGE => s.on_x_message(n, v)
+        FOCUS_IN => {
+            // a program gives the focus to another window of its own just after it got it
+            let .Some(f) = s.x_index(s.x.focused) else { return }
+            let since = (v[1].cast_unsigned() + 0x10000 - (s.x.focus_request & 0xffff)) & 0xffff
+            if s.x.windows[f].pid == s.x.windows[n].pid && since <= 255 { s.focus_x(id) }
+        }
+        _ => {}
+    }
+}
+
+priv fn Server.on_map_request(mut s: Server, n: u64) needs { Xwm } {
+    let id = s.x.windows[n].id
+    s.x.todo.push(XCall.Map { window: id })
+    s.restack_x(n)
+    let r = s.x.windows[n].rect
+    let small = r.w < 2.0 && r.h < 2.0
+    let want = BIG_ENOUGH
+    if s.x.windows[n].sizes is .Some(h) {
+        small = small || (r.w < h.min.x && r.h < h.min.y)
+        if h.base.x > 5.0 && h.base.y > 5.0 { want = h.base }
+    }
+    if small && !s.x.windows[n].unmanaged { s.configure_x(n, hypoland.geom.Rect { x: r.x, y: r.y, w: want.x, h: want.y }) }
+    s.send_x()
+    s.read_window(n)
+    s.consider_map(n)
+}
+
+priv fn Server.on_x_message(mut s: Server, n: u64, v: Vec<i32>) needs { Xwm } {
+    match v[1] {
+        SURFACE_ID => {
+            // from before xwayland-shell
+            s.dissociate(n)
+            let .Some(c) = s.x.client else { return }
+            let .Some(o) = s.object(c, v[3].cast_unsigned()) else { return }
+            if o.kind is .Surface { at } { s.associate(n, at) }
+        }
+        SURFACE_SERIAL => {
+            s.dissociate(n)
+            s.x.windows[n].serial = (v[4].cast_unsigned().to_u64() << 32) | v[3].cast_unsigned().to_u64()
+            s.meet_surfaces()
+        }
+        NET_STATE => {
+            if v[2] != 32 { return }
+            let full: Option<bool> = .None
+            let wide: Option<bool> = .None
+            let calls = false
+            for i in 4..6u64 {
+                match Xwm.known(v[i].cast_unsigned()) {
+                    STATE_FULLSCREEN => full = .Some(changed(v[3], s.x.windows[n].fullscreen))
+                    STATE_MAXIMIZED_VERT | STATE_MAXIMIZED_HORZ => wide = .Some(changed(v[3], false))
+                    STATE_ATTENTION => calls = calls || changed(v[3], false)
+                    _ => {}
+                }
+            }
+            if calls { s.activate_asked(n) }
+            s.cover_asked(n, full, wide)
+        }
+        ACTIVE_WINDOW => s.activate_asked(n)
+        // nothing is minimized: WM_CHANGE_STATE
+        _ => {}
+    }
+}
+
+/// `_NET_WM_STATE`: 0 takes a state away, 1 adds it, 2 makes it the opposite.
+priv fn changed(action: i32, now: bool) -> bool { action == 1 || (action == 2 && !now) }
+
+// ---- what programs say of their windows ----
+
+priv fn read_text(id: u32, atom: i32) -> Option<(i32, Vec<u8>)> needs { Xwm } {
+    let kind = 0i32
+    let buf: Vec<u8> = Vec.filled(8192, 0u8)
+    let n = Xwm.text(id, atom, mut kind, mut buf)
+    if n < 0 { return .None }
+    .Some((kind, buf[0..n.to_u64()].to_vec()))
+}
+
+/// Up to the first NUL.
+priv fn first_text(bytes: [u8]) -> str {
+    let n = 0u64
+    while n < bytes.len() && bytes[n] != 0 { n += 1 }
+    std.text.from_utf8_lossy(bytes[0..n])
+}
+
+/// `WM_CLASS` has two names, each with a NUL at its end, and the second one counts.
+priv fn class_in(bytes: [u8]) -> str {
+    let ends: Vec<u64> = []
+    for i in 0..bytes.len() { if bytes[i] == 0 { ends.push(i) } }
+    if ends.len() == 2 { return first_text(bytes[ends[0] + 1..]) }
+    if bytes.is_empty() { "" } else { first_text(bytes[0..bytes.len() - 1]) }
+}
+
+/// `readWindowData`
+priv fn Server.read_window(mut s: Server, n: u64) needs { Xwm } {
+    for atom in [CLASS, NAME, TRANSIENT_FOR, HINTS, NET_STATE, NET_NAME, WINDOW_TYPE, NORMAL_HINTS, MOTIF_HINTS] { s.read_property(n, atom) }
+    s.sync_x(n)
+}
+
+/// `readProp`
+priv fn Server.read_property(mut s: Server, n: u64, atom: i32) needs { Xwm } {
+    let id = s.x.windows[n].id
+    let kind = 0i32
+    let v: Vec<i32> = Vec.filled(64, 0i32)
+    match atom {
+        CLASS => if read_text(id, atom) is .Some((_, text)) { s.x.windows[n].class = class_in(text) }
+        NAME | NET_NAME => {
+            let .Some((t, text)) = read_text(id, atom) else { return }
+            if t != 0 && t != UTF8_STRING && t != TEXT && t != STRING { return }
+            let name: Option<str> = if t == 0 { .None } else { .Some(first_text(text)) }
+            if atom == NAME { s.x.windows[n].name = name } else { s.x.windows[n].net_name = name }
+            let both = s.x.windows[n].net_name.clone()
+            if both.is_none() { both = s.x.windows[n].name.clone() }
+            s.x.windows[n].title = both ?? ""
+        }
+        ROLE => if read_text(id, atom) is .Some((_, text)) { s.x.windows[n].role = first_text(text) }
+        WINDOW_TYPE => {
+            let count = Xwm.numbers(id, atom, 1, mut kind, mut v)
+            if count >= 0 { s.x.windows[n].types = v[0..count.to_u64()].to_vec() }
+        }
+        NET_STATE => {
+            let count = std.num.max(Xwm.numbers(id, atom, 1, mut kind, mut v), 0)
+            for i in 0..count.to_u64() { if v[i] == STATE_MODAL { s.x.windows[n].modal = true } }
+        }
+        HINTS => {
+            let takes = Xwm.input_hint(id)
+            if takes != -2 { s.x.windows[n].takes_focus = takes != 0 }
+        }
+        NORMAL_HINTS => match Xwm.size_hints(id, mut v) {
+            0 => s.x.windows[n].sizes = .None
+            1 => s.x.windows[n].sizes = .Some(sizes_in(v))
+            _ => {}
+        }
+        MOTIF_HINTS => {
+            let count = Xwm.numbers(id, atom, 0, mut kind, mut v)
+            if count >= 0 { s.x.windows[n].undecorated = count >= 3 && v[0] & 2 != 0 && v[2] == 0 }
+        }
+        TRANSIENT_FOR => {
+            let count = Xwm.numbers(id, atom, 0, mut kind, mut v)
+            if count < 0 || kind != WINDOW { return }
+            s.x.windows[n].transient = true
+            let to = if count > 0 { v[0].cast_unsigned() } else { 0u32 }
+            if s.x_index(to).is_some() && !s.is_above_x(to, n) { s.x.windows[n].parent = to }
+        }
+        _ => {}
+    }
+}
+
+/// Whether a window is already one of those that window `n` belongs to, directly or not.
+priv fn Server.is_above_x(s: Server, id: u32, n: u64) -> bool {
+    let at = n
+    for _ in 0..s.x.windows.len() {
+        let up = s.x.windows[at].parent
+        if up == id { return true }
+        let .Some(next) = s.x_index(up) else { return false }
+        at = next
+    }
+    false
+}
+
+priv fn point(x: i32, y: i32) -> hypoland.geom.Point { hypoland.geom.Point { x: x.to_f64(), y: y.to_f64() } }
+
+priv fn sizes_in(v: Vec<i32>) -> XSizes {
+    let none = hypoland.geom.Point { x: -1.0, y: -1.0 }
+    let h = XSizes { min: point(v[1], v[2]), max: point(v[3], v[4]), base: point(v[5], v[6]) }
+    let (has_min, has_base) = (v[0] & HAS_MIN != 0, v[0] & HAS_BASE != 0)
+    if !has_min && !has_base {
+        h.min = none
+        h.base = none
+    } else if !has_base {
+        h.base = h.min
+    } else if !has_min {
+        h.min = h.base
+    }
+    if v[0] & HAS_MAX == 0 { h.max = none }
+    h
+}
+
+/// `traitsFrom`
+priv fn traits_of(w: XWindow) -> XTraits {
+    let t = XTraits { id: w.id, unmanaged: w.unmanaged, limited: w.sizes.is_some() }
+    for kind in w.types {
+        if kind < TYPE_DIALOG || kind > TYPE_MENU { continue }
+        t.floats = true
+        t.quiet = kind != TYPE_DIALOG
+        t.prevents = kind == TYPE_DROPDOWN_MENU || kind == TYPE_MENU
+        break
+    }
+    for kind in w.types {
+        match kind {
+            TYPE_POPUP_MENU | TYPE_NOTIFICATION | TYPE_DROPDOWN_MENU | TYPE_COMBO | TYPE_MENU | TYPE_SPLASH | TYPE_TOOLTIP => {
+                t.bare = true
+                t.wants = false
+            }
+            TYPE_DND | TYPE_DESKTOP | TYPE_UTILITY => t.wants = false
+            _ => {}
+        }
+    }
+    if w.unmanaged { t.bare = true }
+    let fixed = if w.sizes is .Some(h) {
+        h.min.x > 0.0 && h.min.y > 0.0 && h.max.x > 0.0 && h.max.y > 0.0 && h.min.x == h.max.x && h.min.y == h.max.y
+    } else { false }
+    let by_role = std.text.contains(w.role, "task_dialog") || std.text.contains(w.role, "pop-up")
+    t.floats = t.floats || w.modal || w.transient || by_role || w.unmanaged || w.parent != 0 || fixed
+    t
+}
+
+/// Writes down at the surface of a window what is known of it.
+priv fn Server.sync_x(mut s: Server, n: u64) {
+    let .Some(i) = s.x.windows[n].surface else { return }
+    let traits = traits_of(s.x.windows[n])
+    let bare = s.surfaces[i].x11.bare
+    s.surfaces[i].x11 = traits
+    s.surfaces[i].title = s.x.windows[n].title.clone()
+    s.surfaces[i].app_id = s.x.windows[n].class.clone()
+    let l = if s.x.windows[n].sizes is .Some(h) { Limits { min: h.min, max: h.max } } else { Limits {} }
+    s.surfaces[i].limits = l
+    s.surfaces[i].next_limits = l
+    if bare != traits.bare && s.surfaces[i].window != 0 { s.arrange() }
+}
+
+/// A game that makes itself fullscreen without asking for it: a normal window without decorations that has the size of the
+/// screen (`isLegacyFullscreen`).
+priv fn Server.covers_itself(s: Server, n: u64) -> bool {
+    if !s.config.x_legacy_full || !s.x.windows[n].undecorated || s.x.windows[n].transient || s.x.windows[n].parent != 0 || s.x.windows[n].modal {
+        return false
+    }
+    for kind in s.x.windows[n].types { if kind != TYPE_NORMAL { return false } }
+    s.x.windows[n].rect == s.screen()
+}
+
+// ---- windows and their surfaces ----
+
+/// Surfaces and windows come over two connections, so either can be first.
+priv fn Server.meet_surfaces(mut s: Server) needs { Xwm } {
+    let .Some(c) = s.x.client else { return }
+    for n in 0..s.x.windows.len() {
+        let serial = s.x.windows[n].serial
+        if serial == 0 || s.x.windows[n].surface.is_some() { continue }
+        for i in 0..s.surfaces.len() {
+            if !s.surfaces[i].alive || s.surfaces[i].client != c || s.surfaces[i].serial != serial { continue }
+            s.associate(n, i)
+            break
+        }
+    }
+}
+
+priv fn Server.associate(mut s: Server, n: u64, i: u64) needs { Xwm } {
+    if s.x.windows[n].surface.is_some() || s.surfaces[i].x11.id != 0 || !(s.surfaces[i].role is .Nothing) { return }
+    s.x.windows[n].surface = .Some(i)
+    s.surfaces[i].role = Role.X11
+    s.surfaces[i].serial = 0
+    s.surfaces[i].pinned = s.x.windows[n].pinned
+    s.surfaces[i].pin_full = s.x.windows[n].pin_full
+    s.surfaces[i].floated = s.x.windows[n].floated
+    s.surfaces[i].x11 = XTraits { id: s.x.windows[n].id }
+    s.send_x()
+    s.read_window(n)
+    s.consider_map(n)
+}
+
+priv fn Server.dissociate(mut s: Server, n: u64) {
+    let .Some(i) = s.x.windows[n].surface else { return }
+    s.unmap(i)
+    s.part(i)
+}
+
+/// A surface does not belong to its X11 window any more.
+pub fn Server.part(mut s: Server, i: u64) {
+    let .Some(n) = s.x_index(s.surfaces[i].x11.id) else { return }
+    s.x.windows[n].surface = .None
+    s.x.windows[n].pinned = s.surfaces[i].pinned
+    s.x.windows[n].pin_full = s.surfaces[i].pin_full
+    s.x.windows[n].floated = s.surfaces[i].floated
+    s.surfaces[i].x11 = XTraits {}
+    s.surfaces[i].serial = 0
+    s.surfaces[i].role = Role.Nothing
+}
+
+/// `considerMap`, and after a commit: a window is there while its surface has something to show.
+priv fn Server.consider_map(mut s: Server, n: u64) {
+    if s.x.windows[n].surface is .Some(i) { s.commit_x11(i) }
+}
+
+pub fn Server.commit_x11(mut s: Server, i: u64) {
+    let .Some(n) = s.x_index(s.surfaces[i].x11.id) else { return }
+    let empty = s.surfaces[i].now.is_empty()
+    if empty && s.x.windows[n].mapped { s.unmap(i) } else if s.x.windows[n].mapped { s.look_at_x(n) }
+    if empty || s.x.windows[n].mapped { return }
+
+    let id = s.x.windows[n].id
+    s.x.order.push(id)
+    s.x.stacking.push(id)
+    s.x.listed = false
+    s.x.windows[n].mapped = true
+    s.x.windows[n].seen = s.x.windows[n].rect
+    s.sync_x(n)
+    if s.surfaces[i].x11.quiet { s.x.windows[n].quiet = true }
+    let wants = std.mem.replace(mut s.x.windows[n].wants_cover, .None)
+    if wants.is_none() && (s.x.windows[n].fullscreen || s.covers_itself(n)) { wants = .Some(Cover.Full) }
+    s.surfaces[i].wants_cover = wants
+    if s.x.windows[n].initial.is_none() {
+        s.x.windows[n].initial = .Some((s.x.windows[n].title.clone(), s.x.windows[n].class.clone()))
+    }
+    s.map(i, s.seat.now)
+}
+
+/// The title and the class that a window had when it opened first.
+pub fn Server.initial_names(s: Server, i: u64) -> (str, str) {
+    if s.x_index(s.surfaces[i].x11.id) is .Some(n) {
+        if s.x.windows[n].initial is .Some((title, class)) { return (title.clone(), class.clone()) }
+    }
+    (s.surfaces[i].title.clone(), s.surfaces[i].app_id.clone())
+}
+
+/// Where a window was when it closed, which one that gets no place now is said to be.
+pub fn Server.last_place(s: Server, i: u64) -> hypoland.geom.Rect {
+    if s.x_index(s.surfaces[i].x11.id) is .Some(n) { s.x.windows[n].last } else { hypoland.geom.Rect {} }
+}
+
+/// Gives a window that opens the id that it had before, or a new one.
+pub fn Server.window_id(mut s: Server, i: u64) -> u64 {
+    let before = s.x_index(s.surfaces[i].x11.id)
+    if before is .Some(n) { if s.x.windows[n].window != 0 { return s.x.windows[n].window } }
+    let id = s.next_window
+    s.next_window += 1
+    if before is .Some(n) { s.x.windows[n].window = id }
+    id
+}
+
+/// What a window that opens still has from before.
+pub fn Server.old_states(s: Server, i: u64) -> XOld {
+    if s.x_index(s.surfaces[i].x11.id) is .Some(n) { s.x.windows[n].old.clone() } else { XOld {} }
+}
+
+/// What programs were told on a workspace is forgotten with that.
+pub fn Server.drop_x_marks(mut s: Server) {
+    for n in 0..s.x.windows.len() {
+        if s.x.windows[n].old.marks.is_empty() { continue }
+        let kept: Vec<Mark> = []
+        for m in s.x.windows[n].old.marks { if s.workspace_index(m.workspace).is_some() { kept.push(m) } }
+        s.x.windows[n].old.marks = kept
+    }
+}
+
+/// Whether there is a closed window above that rank, or below it.
+pub fn Server.has_closed_x(s: Server, rank: i64, above: bool) -> bool {
+    for w in s.x.windows { if !w.mapped && ((above && w.rank > rank) || (!above && w.rank < rank)) { return true } }
+    false
+}
+
+/// Whether a window places itself, as menus do.
+pub fn Server.is_menu(s: Server, id: u64) -> bool {
+    if s.window_index(id) is .Some(k) { s.surfaces[s.windows[k].surface].x11.unmanaged } else { false }
+}
+
+/// Whether that is one which can not have the focus.
+pub fn Server.refuses(s: Server, id: u64) -> bool {
+    if s.window_index(id) is .Some(k) {
+        let x = s.surfaces[s.windows[k].surface].x11
+        x.unmanaged && !x.wants
+    } else { false }
+}
+
+/// The lowest window that wants to have the focus.
+pub fn Server.urgent(s: Server) -> Option<u64> {
+    for w in s.windows { if s.x_of(w.id) is .Some(n) { if s.x.windows[n].urgent { return .Some(w.id) } } }
+    .None
+}
+
+/// Where a window that opens goes among the others.
+pub fn Server.rank_of(mut s: Server, i: u64) -> i64 {
+    if s.x_index(s.surfaces[i].x11.id) is .Some(n) { s.x.windows[n].rank } else { s.next_rank() }
+}
+
+/// A window closes.
+pub fn Server.unlist_x(mut s: Server, i: u64) {
+    let id = s.surfaces[i].x11.id
+    let .Some(n) = s.x_index(id) else { return }
+    if !s.x.windows[n].mapped { return }
+    s.x.windows[n].mapped = false
+    if s.window_index(s.surfaces[i].window) is .Some(k) {
+        s.x.windows[n].rank = s.windows[k].rank
+        s.x.windows[n].last = s.windows[k].rect
+        s.keep_told(k)
+        s.x.windows[n].old = XOld {
+            hidden: s.windows[k].hidden, over: s.windows[k].over, marks: s.windows[k].marks.clone(), flagged: s.windows[k].flagged
+            sync: s.windows[k].sync, echo: s.windows[k].echo
+        }
+    }
+    s.x.order.retain { w => w != id }
+    s.x.stacking.retain { w => w != id }
+    s.x.listed = false
+}
+
+/// Whether a window that opens does not get the focus. `quiet` says so for a reason of ours, which is remembered.
+pub fn Server.opens_quietly(mut s: Server, i: u64, quiet: bool) -> bool {
+    let .Some(n) = s.x_index(s.surfaces[i].x11.id) else { return quiet }
+    if quiet { s.x.windows[n].quiet = true }
+    s.x.windows[n].quiet
+}
+
+/// Whether the focus passes by a window that opens: one that places itself may not want it, and does not take it while a
+/// button is down.
+pub fn Server.is_passed_by(s: Server, i: u64) -> bool {
+    let x = s.surfaces[i].x11
+    x.unmanaged && (!x.wants || !s.seat.buttons.is_empty())
+}
+
+/// `shouldntFocus`
+pub fn Server.is_unfocusable(s: Server, k: u64) -> bool {
+    let x = s.surfaces[s.windows[k].surface].x11
+    x.prevents || (x.unmanaged && !x.wants)
+}
+
+/// What an X11 window would like: `desiredGeometry`. Nothing for one that places itself means that it is not shown.
+pub fn Server.desired_x(s: Server, i: u64) -> Option<Desired> {
+    let .Some(n) = s.x_index(s.surfaces[i].x11.id) else { return .None }
+    let r = s.x.windows[n].rect
+    let unmanaged = s.x.windows[n].unmanaged
+    let at = hypoland.geom.Point { x: r.x, y: r.y }
+    if r.w <= 2.0 || r.h <= 2.0 {
+        let (w, h) = s.surfaces[i].now.size()
+        if w > 5 && h > 5 {
+            return .Some(Desired { at: .None, size: s.allowed(i, hypoland.geom.Point { x: w.to_f64(), y: h.to_f64() }) })
+        }
+        if !unmanaged || r.x == 0.0 || r.y == 0.0 { return .None }
+        let least = hypoland.geom.Point { x: std.num.max(r.w, 1.0), y: std.num.max(r.h, 1.0) }
+        return .Some(Desired { at: .Some(at), size: s.allowed(i, least) })
+    }
+    let size = s.allowed(i, hypoland.geom.Point { x: r.w, y: r.h })
+    if r.x != 0.0 || r.y != 0.0 { return .Some(Desired { at: .Some(at), size: size }) }
+    // most windows are there because nobody said where
+    if !unmanaged { return .Some(Desired { at: .None, size: size }) }
+    .Some(Desired { at: .Some(hypoland.geom.Point { x: (r.w - size.x) / 2.0, y: (r.h - size.y) / 2.0 }), size: size })
+}
+
+/// How wide the border of a window is.
+pub fn Server.border_of(s: Server, k: u64) -> f64 {
+    if s.surfaces[s.windows[k].surface].x11.bare { 0.0 } else { s.config.border_size.to_f64() }
+}
+
+/// A window with its dialogs and menus, in the order in which they go to the top: `collectX11Stack`.
+pub fn Server.family(s: Server, id: u64) -> Vec<u64> {
+    let all: Vec<u64> = [id]
+    if s.x_of(id).is_some() { s.add_children(id, mut all) }
+    all
+}
+
+priv fn Server.add_children(s: Server, id: u64, mut all: Vec<u64>) {
+    let .Some(n) = s.x_of(id) else { return }
+    let parent = s.x.windows[n].id
+    for w in s.windows {
+        if w.hidden || all.contains(w.id) { continue }
+        let .Some(m) = s.x_of(w.id) else { continue }
+        if s.x.windows[m].parent != parent { continue }
+        all.push(w.id)
+        s.add_children(w.id, mut all)
+    }
+}
+
+/// A window too small to be seen is not there for most purposes, but has not closed: `setHidden`. It keeps the focus, as
+/// the C++ only takes that from a copy.
+pub fn Server.hide(mut s: Server, k: u64, on: bool) {
+    if s.windows[k].hidden != on { s.dirty = true }
+    s.windows[k].hidden = on
+}
+
+// ---- where they are ----
+
+/// `CXWaylandSurface::configure`
+priv fn Server.configure_x(mut s: Server, n: u64, to: hypoland.geom.Rect) {
+    let was = s.x.windows[n].rect
+    s.x.windows[n].rect = to
+    s.x.todo.push(XCall.Configure {
+        window: s.x.windows[n].id, to: to, resized: was.w != to.w || was.h != to.h, unmanaged: s.x.windows[n].unmanaged
+    })
+    s.x.listed = false
+}
+
+/// Tells an X11 window its place, if it is another one than before or with `force`: `CX11Backend::configure`.
+priv fn Server.place_x(mut s: Server, n: u64, r: hypoland.geom.Rect, force: bool) {
+    let to = hypoland.geom.Rect { x: r.x, y: r.y, w: std.f64.round(std.num.max(r.w, 1.0)), h: std.f64.round(std.num.max(r.h, 1.0)) }
+    if !force && s.x.windows[n].told == to { return }
+    s.x.windows[n].told = to
+    s.configure_x(n, to)
+}
+
+/// Tells the program of window `k` what has changed for it.
+pub fn Server.update_x(mut s: Server, k: u64) {
+    let .Some(n) = s.x_index(s.surfaces[s.windows[k].surface].x11.id) else { return }
+    if s.x.windows[n].fullscreen != s.windows[k].flagged {
+        s.x.windows[n].fullscreen = s.windows[k].flagged
+        s.tell_state(n)
+    }
+    if !s.windows[k].unplaced { s.place_x(n, s.windows[k].rect, false) }
+}
+
+/// A window closes that covered the workspace until now. X gets its next size, without the border that is gone already, and
+/// the place from before: the C++ has its animation in between.
+pub fn Server.leave_cover(mut s: Server, k: u64, was: hypoland.geom.Rect) {
+    let .Some(n) = s.x_index(s.surfaces[s.windows[k].surface].x11.id) else { return }
+    if s.surfaces[s.windows[k].surface].x11.bare { return }
+    let r = s.windows[k].rect
+    if !s.windows[k].floating { r = r.grown(s.border_of(k)) }
+    if r.w == was.w && r.h == was.h { return }
+    s.place_x(n, hypoland.geom.Rect { x: was.x, y: was.y, w: r.w, h: r.h }, false)
+}
+
+/// Tells all of a workspace where they are, also if that is the same: `forceReportSizesToWindows`.
+pub fn Server.report_x(mut s: Server, workspace: i64) {
+    if !s.x.on { return }
+    for k in 0..s.windows.len() {
+        if s.windows[k].workspace != workspace || s.windows[k].hidden { continue }
+        if s.x_index(s.surfaces[s.windows[k].surface].x11.id) is .Some(n) { s.place_x(n, s.windows[k].rect, true) }
+    }
+}
+
+/// A program wants another place for a window: `onConfigureRequest`. Only those that float get it.
+priv fn Server.x_asks(mut s: Server, n: u64, to: hypoland.geom.Rect) {
+    let .Some(k) = s.window_of_x(n) else {
+        s.place_x(n, to, true)
+        return
+    }
+    let id = s.windows[k].id
+    if !s.windows[k].floating || s.windows[k].cover != Cover.No || s.drag.window == id {
+        s.place_x(n, s.windows[k].rect, true)
+        s.refocus(s.seat.now)
+        return
+    }
+    s.hide(k, !(to.w > 1.0 && to.h > 1.0))
+    s.windows[k].unplaced = false
+    s.windows[k].box = to.rounded()
+    s.arrange()
+    if s.windows[k].workspace != s.active { return }
+    s.raise(id, true)
+    if s.window_index(id) is .Some(now) { s.windows[now].over = true }
+}
+
+priv fn is_far(a: f64, b: f64) -> bool { std.f64.abs(std.f64.floor(a) - b) > 2.0 }
+
+/// Notices that a window is elsewhere, be it that we have put it there: `updateGeometry`.
+priv fn Server.look_at_x(mut s: Server, n: u64) {
+    if s.x.windows[n].seen == s.x.windows[n].rect { return }
+    s.x.windows[n].seen = s.x.windows[n].rect
+    if s.x.windows[n].unmanaged { s.x_moved(n) }
+}
+
+/// One that places itself has done so: `unmanagedSetGeometry`.
+priv fn Server.x_moved(mut s: Server, n: u64) {
+    let .Some(k) = s.window_of_x(n) else { return }
+    let to = s.x.windows[n].rect
+    s.hide(k, !(to.w > 1.0 && to.h > 1.0))
+    if s.windows[k].cover != Cover.No || !s.windows[k].floating {
+        s.place_x(n, s.windows[k].rect, true)
+        return
+    }
+    let was = s.windows[k].rect
+    if !is_far(was.x, to.x) && !is_far(was.y, to.y) && !is_far(was.w, to.w) && !is_far(was.h, to.h) { return }
+    let id = s.windows[k].id
+    s.x.windows[n].told = to
+    s.windows[k].unplaced = false
+    s.windows[k].box = to
+    let from = s.windows[k].workspace
+    if from != s.active {
+        if s.workspace_index(from) is .Some(w) { s.workspaces[w].floats.retain { f => f != id } }
+        let w = s.workspace(s.active)
+        s.workspaces[w].floats.push(id)
+        s.windows[k].workspace = s.active
+        s.drop_empty()
+    }
+    s.raise(id, true)
+    s.arrange()
+}
+
+// ---- the focus and the states ----
+
+/// `setWithdrawn`
+priv fn Server.withdraw(mut s: Server, n: u64, on: bool) {
+    s.x.windows[n].withdrawn = on
+    s.x.todo.push(XCall.WmState { window: s.x.windows[n].id, state: if on { 0 } else { 1 } })
+}
+
+/// `sendState`
+priv fn Server.tell_state(mut s: Server, n: u64) {
+    let id = s.x.windows[n].id
+    let focused = s.x.focused == id
+    if s.x.windows[n].fullscreen && s.x.windows[n].mapped && focused { s.withdraw(n, false) }
+    let states: Vec<i32> = []
+    if s.x.windows[n].modal { states.push(STATE_MODAL) }
+    if s.x.windows[n].fullscreen { states.push(STATE_FULLSCREEN) }
+    if focused { states.push(STATE_FOCUSED) }
+    s.x.todo.push(XCall.NetState { window: id, withdrawn: s.x.windows[n].withdrawn, states: states })
+}
+
+/// `restackToTop`
+priv fn Server.restack_x(mut s: Server, n: u64) {
+    let id = s.x.windows[n].id
+    s.x.todo.push(XCall.Raise { window: id })
+    if s.x.stacking.contains(id) {
+        s.x.stacking.retain { w => w != id }
+        s.x.stacking.push(id)
+    }
+    s.x.listed = false
+}
+
+/// Gives the focus in X to a window, 0 for none: `focusWindow`.
+priv fn Server.focus_x(mut s: Server, id: u32) {
+    if s.x.focused == id { return }
+    s.x.focused = id
+    for w in s.x.order.clone() {
+        if s.x_index(w) is .Some(n) { if !s.x.windows[n].unmanaged { s.tell_state(n) } }
+    }
+    let takes = true
+    if s.x_index(id) is .Some(n) {
+        if s.x.windows[n].unmanaged { return }
+        takes = s.x.windows[n].takes_focus
+    }
+    s.x.todo.push(XCall.Focus { window: id, takes: takes })
+}
+
+/// `CXWaylandSurface::activate`
+priv fn Server.activate_x(mut s: Server, n: u64, on: bool) {
+    let (id, unmanaged) = (s.x.windows[n].id, s.x.windows[n].unmanaged)
+    if unmanaged && !on { return }
+    s.withdraw(n, false)
+    if (on && s.x.focused == id) || unmanaged { return }
+    // without a window of ours that has the focus, it stays where it is in X
+    let to = if !on && s.current != 0 && s.x_of(s.current).is_none() { 0u32 } else { id }
+    s.x.todo.push(XCall.Active { window: to })
+    s.focus_x(to)
+}
+
+/// Tells X which window has the focus now: `activateWindow`. Also if that is the same as before, which then goes to the top.
+pub fn Server.pass_focus(mut s: Server) {
+    let (from, to) = (std.mem.replace(mut s.x.holder, s.current), s.current)
+    let layer = if s.seat.typing is .Some(i) { s.layer_of(i).is_some() } else { false }
+    let typed = std.mem.replace(mut s.x.typing, to) == to && !layer
+    if !s.x.on || (from == 0 && to == 0) { return }
+    let next = s.x_of(to)
+    let menu = if next is .Some(m) { s.x.windows[m].unmanaged } else { false }
+    // a menu does not take it from its window
+    if s.x_of(from) is .Some(n) { if !menu { s.activate_x(n, false) } }
+    let .Some(m) = next else { return }
+    s.x.windows[m].urgent = false
+    s.tell_state(m)
+    if !menu || !typed { s.restack_x(m) }
+    s.activate_x(m, true)
+    if s.window_index(to) is .Some(k) { s.place_x(m, s.windows[k].rect, true) }
+}
+
+/// A program wants one of its windows to have the focus: `onActivationRequest`.
+priv fn Server.activate_asked(mut s: Server, n: u64) {
+    let .Some(k) = s.window_of_x(n) else { return }
+    let id = s.windows[k].id
+    if s.x.windows[n].unmanaged {
+        // also if it has the focus: what covers it makes way
+        if s.window_index(s.current) is .Some(now) { if s.pid_of(now) != s.x.windows[n].pid { return } }
+        if s.surfaces[s.windows[k].surface].x11.wants { s.focus(id) }
+        return
+    }
+    if s.current == id { return }
+    s.x.windows[n].urgent = true
+    if !s.config.focus_on_activate { return }
+    if s.windows[k].floating { s.raise(id, true) }
+    s.focus(id)
+    s.warp(id)
+}
+
+/// A program wants a window to be fullscreen or maximized, or not any more: `requestClientFullscreen`.
+priv fn Server.cover_asked(mut s: Server, n: u64, full: Option<bool>, wide: Option<bool>) {
+    if s.window_of_x(n).is_none() {
+        s.x.windows[n].wants_cover = waiting(waiting(s.x.windows[n].wants_cover, Cover.Full, full), Cover.Maximized, wide)
+        return
+    }
+    let .Some(i) = s.x.windows[n].surface else { return }
+    if full is .Some(on) { s.ask_cover(i, on) }
+    if wide is .Some(on) { s.ask_wide(s.surfaces[i].window, on) }
+}
+
+/// The mode that waits for the window to open, after one more wish.
+priv fn waiting(was: Option<Cover>, mode: Cover, on: Option<bool>) -> Option<Cover> {
+    let .Some(yes) = on else { return was }
+    if yes { .Some(mode) } else if was == .Some(mode) { .None } else { was }
+}
+
+/// Asks the program of a window to close it. False if that is not one of X11.
+pub fn Server.close_x11(mut s: Server, k: u64) -> bool {
+    let id = s.surfaces[s.windows[k].surface].x11.id
+    if id == 0 { return false }
+    s.x.todo.push(XCall.Close { window: id })
+    true
+}
+
+/// The screen has another size.
+pub fn Server.tell_work_area(mut s: Server) { if s.x.on { s.x.todo.push(XCall.WorkArea { area: s.usable }) } }
+
+test "the class of an X11 window" {
+    assert class_in(std.text.into_bytes("xterm\0XTerm\0")) == "XTerm"
+    assert class_in(std.text.into_bytes("one\0")) == "one"
+    // without the last NUL a letter is lost, as in the C++
+    assert class_in(std.text.into_bytes("a\0bc")) == "a"
+    assert class_in([]) == ""
+}
+
+test "what X11 windows are like" {
+    let r = hypoland.geom.rect(0.0, 0.0, 100.0, 100.0)
+    let w = XWindow { id: 7, rect: r, told: r, seen: r, unmanaged: false, rank: 0 }
+    let plain = traits_of(w)
+    assert !plain.floats && plain.wants && !plain.bare && !plain.limited && plain.id == 7
+    w.types = [TYPE_DIALOG]
+    assert traits_of(w) == XTraits { id: 7, floats: true }
+    w.types = [-1, TYPE_MENU]
+    assert traits_of(w) == XTraits { id: 7, floats: true, quiet: true, prevents: true, bare: true, wants: false }
+    w.types = [TYPE_UTILITY]
+    assert traits_of(w) == XTraits { id: 7, floats: true, quiet: true, wants: false }
+    w.types = []
+    w.unmanaged = true
+    assert traits_of(w) == XTraits { id: 7, unmanaged: true, floats: true, bare: true }
+    w.unmanaged = false
+    w.sizes = .Some(sizes_in([HAS_MIN | HAS_MAX, 300, 200, 300, 200, 0, 0]))
+    assert traits_of(w) == XTraits { id: 7, floats: true, limited: true }
+    w.sizes = .Some(sizes_in([HAS_MIN | HAS_MAX, 300, 200, 300, 201, 0, 0]))
+    assert !traits_of(w).floats
+}
+
+test "sizes that X11 windows allow" {
+    let min = sizes_in([HAS_MIN, 30, 20, 9, 9, 8, 8])
+    assert min.min == point(30, 20) && min.base == point(30, 20) && min.max == point(-1, -1)
+    let base = sizes_in([HAS_BASE | HAS_MAX, 1, 1, 90, 80, 7, 6])
+    assert base.min == point(7, 6) && base.base == point(7, 6) && base.max == point(90, 80)
+    let none = sizes_in([0, 1, 1, 2, 2, 3, 3])
+    assert none.min == point(-1, -1) && none.base == point(-1, -1)
+}
+
+test "modes that wait for the window" {
+    let none: Option<Cover> = .None
+    assert waiting(none, Cover.Full, .Some(true)) == .Some(Cover.Full)
+    assert waiting(.Some(Cover.Full), Cover.Maximized, .Some(false)) == .Some(Cover.Full)
+    assert waiting(.Some(Cover.Full), Cover.Full, .Some(false)) == none
+    assert waiting(none, Cover.Full, .None) == none
+    assert changed(2, false) && !changed(2, true) && changed(1, true) && !changed(0, true)
+}

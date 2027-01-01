@@ -40,6 +40,8 @@ hl.config({
 })
 """
 MAX_WINDOWS = 7
+KEYMAP = 'xkb_keymap { xkb_keycodes { include "evdev" }; xkb_types { include "complete" }; xkb_compat { include "complete" }; ' \
+    'xkb_symbols { include "pc+us" }; };\0'
 
 
 class Side:
@@ -121,6 +123,15 @@ def headless(ref, seed):
     sys.exit(f"{ref.name}: no output of its own: {there}")
 
 
+def give_keyboard(side):
+    """In apart.sh there is none outside. Without one nothing has the focus of it, and the C++ one goes on looking for something."""
+    c, keymap = side.mouse, os.memfd_create("keymap")
+    os.write(keymap, KEYMAP.encode())
+    keys = c.call(c.bind("zwp_virtual_keyboard_manager_v1"), "create_virtual_keyboard", c.bind("wl_seat"))
+    c.call(keys, "keymap", 1, keymap, len(KEYMAP))
+    c.sync()
+
+
 def begin(sides, size):
     """The same start for all: the output of the C++ one came with workspace 2 if the first was still elsewhere.
     Both have a mouse, as the C++ one also takes that of the session around it, and nothing has the pointer without one."""
@@ -128,6 +139,8 @@ def begin(sides, size):
         side.mouse = Client(side.dir / side.env["WAYLAND_DISPLAY"])
         side.mouse.call(side.mouse.bind("zwlr_virtual_pointer_manager_v1"), "create_virtual_pointer", 0)
         side.mouse.sync()
+        if "APART" in os.environ and "zwp_virtual_keyboard_manager_v1" in side.mouse.globals:
+            give_keyboard(side)
         side.ctl("dispatch", "hl.dsp.focus({ workspace = 2 })")
         side.ctl("dispatch", "hl.dsp.focus({ workspace = 1 })")
         side.ctl("dispatch", f"hl.dsp.cursor.move({{ x = {size[0] // 2}, y = {size[1] // 2} }})")

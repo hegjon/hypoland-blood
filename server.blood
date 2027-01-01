@@ -19,9 +19,10 @@ pub enum Kind {
     Decoration { at: u64 }
     Viewport { at: u64 }
     Frame { at: u64 }
-    Dmabuf, Feedback, LayerShell
+    Dmabuf, Feedback, LayerShell, XwaylandShell
     Layer { at: u64 }
     Params { at: u64 }
+    XwaylandSurface { at: u64 }
 }
 
 @derive(Copy)
@@ -150,7 +151,7 @@ pub fn Content.takes_input(c: Content, x: f64, y: f64) -> bool {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Role { Nothing, Subsurface, Toplevel, Popup, Cursor, Layer }
+pub enum Role { Nothing, Subsurface, Toplevel, Popup, Cursor, Layer, X11 }
 
 pub struct Surface {
     pub alive: bool = true
@@ -201,6 +202,9 @@ pub struct Surface {
     pub configured: bool = false
     pub title: str = ""
     pub app_id: str = ""
+    /// What is known of its X11 window, and the number that it is found by until it has one.
+    pub x11: XTraits = XTraits {}
+    pub serial: u64 = 0
     pub sent_w: i64 = -1
     pub sent_h: i64 = -1
     /// The states of a toplevel, by their bits.
@@ -267,6 +271,11 @@ pub struct Window {
     /// The next wish to be maximized does not count, and the client is told again that it is, after fullscreen.
     pub echo: bool = false
     pub restore: bool = false
+    /// Of an X11 window: too small to be there, and one that has never got a place.
+    pub hidden: bool = false
+    pub unplaced: bool = false
+    /// The windows are sorted by this, from the bottom to the top.
+    pub rank: i64 = 0
 }
 
 pub struct Workspace {
@@ -322,6 +331,12 @@ pub struct Config {
     /// The corner that moves when a floating window is resized, clockwise from 1 at the top left, 0 for the nearest.
     pub resize_corner: i64 = 0
     pub snap: Snap = Snap {}
+    /// `misc:focus_on_activate`
+    pub focus_on_activate: bool = false
+    /// `xwayland:enabled`, `xwayland:create_abstract_socket` and `xwayland:legacy_fullscreen`
+    pub xwayland: bool = true
+    pub x_abstract: bool = false
+    pub x_legacy_full: bool = true
 }
 
 pub const MIN_SIZE: i64 = 64
@@ -366,6 +381,7 @@ pub struct Server {
     pub cursors: Cursors = Cursors {}
     pub drag: Drag = Drag {}
     pub virtual: Virtual = Virtual {}
+    pub x: X = X {}
     pub output: str = "HEADLESS-1"
     /// Its size in millimetres, and how often it shows a frame in thousandths of a hertz.
     pub names: Names = Names {}
@@ -381,6 +397,9 @@ pub struct Server {
     pub unseen: bool = true
     pub serial: u32 = 0
     pub next_window: u64 = 1
+    /// The ranks of the next window to go to the top and to the bottom.
+    pub top_rank: i64 = 1
+    pub bottom_rank: i64 = 0
     pub quit: bool = false
 }
 
@@ -505,6 +524,7 @@ priv fn Server.release_pool(mut s: Server, i: u64) needs { hypoland.Sys } {
 pub fn Server.destroy_surface(mut s: Server, i: u64) {
     s.destroy_layer(i)
     s.unmap(i)
+    s.part(i)
     s.detach(i)
     for child in s.surfaces[i].stack.clone() {
         if child != i { s.surfaces[child].parent = .None }
@@ -629,8 +649,7 @@ priv fn side_gap(edge: f64, own: f64, other: f64, gap: f64) -> f64 {
 }
 
 /// A window's place in its layout node: gaps towards other windows, then room for the border.
-pub fn inset(node: hypoland.geom.Rect, area: hypoland.geom.Rect, c: Config) -> hypoland.geom.Rect {
-    let b = c.border_size.to_f64()
+pub fn inset(node: hypoland.geom.Rect, area: hypoland.geom.Rect, c: Config, b: f64) -> hypoland.geom.Rect {
     let left = b + side_gap(node.x, area.x, area.x + area.w, c.gaps_in)
     let top = b + if hypoland.geom.sticks(node.y, area.y) { 0.0 } else { c.gaps_in }
     let right = b + side_gap(node.x + node.w, area.x + area.w, area.x, c.gaps_in)
@@ -678,24 +697,35 @@ pub fn Server.predict(s: Server) -> hypoland.geom.Point {
 
 /// Opens a window for a toplevel that got its first content.
 pub fn Server.map(mut s: Server, i: u64, ms: u32) {
+    // also if it is not going to be seen
+    s.answer_frame(i, ms)
     if s.seat.over is .Some(under) {
         if s.layer_of(under).is_some() { s.release_buttons(ms) }
     }
-    let id = s.next_window
-    s.next_window += 1
+    let id = s.window_id(i)
+    let old = s.old_states(i)
     let floating = s.surfaces[i].wants_to_float() || s.surfaces[i].floated
     if !floating { s.surfaces[i].pinned = false }
     let w = s.workspace(s.active)
     let size = if s.desired(i) is .Some(d) { d.size } else { hypoland.geom.Point {} }
-    s.windows.push(Window {
+    let (title, class) = s.initial_names(i)
+    let rank = s.rank_of(i)
+    s.put_in(Window {
         id: id
         surface: i
         workspace: s.active
         rect: hypoland.geom.Rect {}
-        initial_title: s.surfaces[i].title.clone()
-        initial_class: s.surfaces[i].app_id.clone()
+        initial_title: title
+        initial_class: class
         floating: floating
         float_size: size
+        rank: rank
+        hidden: old.hidden
+        over: old.over
+        marks: old.marks.clone()
+        flagged: old.flagged
+        sync: old.sync
+        echo: old.echo
     })
     if floating {
         s.workspaces[w].floats.push(id)
@@ -703,6 +733,7 @@ pub fn Server.map(mut s: Server, i: u64, ms: u32) {
     } else {
         s.tile(id, true)
     }
+    s.load_told(id)
     s.surfaces[i].window = id
     // it can be found by direction even if it does not get the focus now
     let older: Vec<u64> = [id]
@@ -711,18 +742,18 @@ pub fn Server.map(mut s: Server, i: u64, ms: u32) {
     s.enter_output(i)
     let wants = std.mem.replace(mut s.surfaces[i].wants_cover, .None)
     let mode: Option<Cover> = .None
-    let quiet = s.is_focus_on_layer()
+    let quiet = s.opens_quietly(i, s.is_focus_on_layer())
     let home = s.active
     if wants.is_none() && !(s.window_index(id) is .Some(k) && s.windows[k].floating) {
         if s.covering(home) is .Some(top) {
             match s.config.focus_under {
-                0 => quiet = true
+                0 => quiet = s.opens_quietly(i, true)
                 1 => mode = .Some(s.cover_on(home))
                 _ => s.set_cover(top, .Some(Cover.No), .None, false)
             }
         }
     }
-    if quiet { s.arrange() } else { s.focus(id) }
+    if quiet || s.is_passed_by(i) { s.arrange() } else { s.focus(id) }
     if !quiet && (mode.is_some() || wants.is_some()) {
         if s.covering(home) is .Some(top) { s.set_cover(top, .Some(Cover.No), .None, false) }
         s.set_cover(id, mode, wants, false)
@@ -733,11 +764,41 @@ pub fn Server.map(mut s: Server, i: u64, ms: u32) {
     s.point_at_focused()
 }
 
+pub fn Server.next_rank(mut s: Server) -> i64 {
+    s.top_rank += 1
+    s.top_rank - 1
+}
+
+/// Puts a window between the others: the C++ has those of X11 in its list before they open and after they close.
+priv fn Server.put_in(mut s: Server, move w: Window) {
+    let rank = w.rank
+    let above: Vec<Window> = []
+    while s.windows.len() > 0 && s.windows[s.windows.len() - 1].rank > rank {
+        let .Some(last) = s.windows.try_remove(s.windows.len() - 1) else { break }
+        above.push(last)
+    }
+    s.windows.push(w)
+    while !above.is_empty() {
+        let .Some(last) = above.try_remove(above.len() - 1) else { break }
+        s.windows.push(last)
+    }
+}
+
 /// Closes a window. The focus goes to the one nearest to where it was.
 pub fn Server.unmap(mut s: Server, i: u64) {
-    if s.current != 0 && s.current == s.surfaces[i].window { s.release_buttons(s.seat.now) }
+    // also if it loses that on the way to another one that covers the workspace
+    let had = s.current != 0 && s.current == s.surfaces[i].window
+    if had { s.release_buttons(s.seat.now) }
     if s.window_index(s.surfaces[i].window) is .Some(k) {
-        if s.windows[k].cover != Cover.No { s.set_cover(s.surfaces[i].window, .Some(Cover.No), .Some(Cover.No), false) }
+        if s.windows[k].cover != Cover.No {
+            let was = s.windows[k].rect
+            s.set_cover(s.surfaces[i].window, .Some(Cover.No), .Some(Cover.No), false)
+            if s.window_index(s.surfaces[i].window) is .Some(n) {
+                // one that was maximized before it was fullscreen is that again, until it leaves the layout
+                if s.windows[n].cover != Cover.No { s.set_cover(s.surfaces[i].window, .Some(Cover.No), .None, false) }
+            }
+            if s.window_index(s.surfaces[i].window) is .Some(n) { s.leave_cover(n, was) }
+        }
     }
     // it goes back to where it was dragged from first, and that decides which one is next
     if s.drag.window != 0 && s.drag.window == s.surfaces[i].window { let _ = s.end_drag() }
@@ -747,6 +808,7 @@ pub fn Server.unmap(mut s: Server, i: u64) {
     if s.surfaces[i].role is .Subsurface && !s.surfaces[i].now.is_empty() { s.simulate_later() }
     let id = s.surfaces[i].window
     if id == 0 { return }
+    s.unlist_x(i)
     if s.window_index(id) is .Some(k) { s.surfaces[i].floated = s.windows[k].floating }
     s.leave_output(i)
     s.surfaces[i].window = 0
@@ -772,8 +834,9 @@ pub fn Server.unmap(mut s: Server, i: u64) {
         if next.is_none() && n > 0 { next = .Some(s.workspaces[w].floats[n - 1]) }
     }
     s.windows.retain { w => w.id != id }
-    s.history.retain { h => h != id }
-    if s.current == id {
+    // one of X11 can come back
+    if s.surfaces[i].x11.id == 0 { s.history.retain { h => h != id } }
+    if had {
         s.current = 0
         if next is .Some(n) {
             s.focus(n)
@@ -785,6 +848,7 @@ pub fn Server.unmap(mut s: Server, i: u64) {
     }
     s.drop_empty()
     s.arrange()
+    s.report_x(home)
 }
 
 /// The slot of a workspace, which is created if needed.
@@ -804,11 +868,11 @@ pub fn Server.drop_empty(mut s: Server) {
         for m in s.windows[k].marks { if s.workspace_index(m.workspace).is_some() { kept.push(m) } }
         s.windows[k].marks = kept
     }
+    s.drop_x_marks()
 }
 
 /// Changes the workspace as a dispatcher does: `Actions::changeWorkspace`.
 pub fn Server.go_to(mut s: Server, id: i64) {
-    if id == s.active { return }
     s.show_workspace(id)
     if s.seat.on_layer { return }
     if s.current != 0 || s.seat.layer.is_some() { s.point_at_focused() } else { s.simulate_motion() }
@@ -828,12 +892,14 @@ priv fn Server.show_workspace(mut s: Server, id: i64) {
         let next = s.covering(id)
         if next.is_none() { next = s.candidate(id) }
         // a layer keeps the keyboard only if no window had the focus: `rawWindowFocus`
-        if s.current != 0 && !s.is_keyboard_taken() {
-            s.note_last(s.current)
+        // one that does not take the focus leaves it where it was
+        if s.current != 0 && !s.is_keyboard_taken() && !s.refuses(next ?? 0) {
+            if !s.is_menu(next ?? 0) { s.note_last(s.current) }
             s.current = 0
             s.seat.layer = .None
         }
-        if next is .Some(w) { s.focus(w) }
+        s.focus(next ?? 0)
+        if s.current == 0 { s.pass_focus() }
     }
     // what opened over a fullscreen window is not above it any more
     for n in 0..s.layers.len() { s.layers[n].above = false }
@@ -850,6 +916,8 @@ pub fn Server.focus(mut s: Server, id: u64) {
 /// The same without a look at what covers it: `rawWindowFocus`.
 pub fn Server.focus_raw(mut s: Server, id: u64) {
     let .Some(i) = s.window_index(id) else { return }
+    let x = s.surfaces[s.windows[i].surface].x11
+    if x.unmanaged && !x.wants { return }
     if s.is_keyboard_taken() {
         s.arrange()
         return
@@ -870,13 +938,14 @@ pub fn Server.focus_raw(mut s: Server, id: u64) {
         return
     }
     if was != id {
-        s.note_last(was)
+        if !x.unmanaged { s.note_last(was) }
         s.note_last(id)
     }
     s.current = id
     s.history.retain { h => h != id }
     s.history.push(id)
     s.arrange()
+    s.pass_focus()
     // the pointer does not decide then, and goes along at once
     if s.config.follow_mouse == 0 { s.point_at_focused() }
 }
@@ -896,6 +965,7 @@ pub fn Server.unfocus(mut s: Server) {
     s.current = 0
     s.seat.layer = .None
     s.arrange()
+    s.pass_focus()
 }
 
 /// Focuses a window and puts the pointer in it, unless it has the focus already: `switchToWindow`.
@@ -958,9 +1028,14 @@ pub fn Server.send_to(mut s: Server, id: u64, to: i64, follow: bool) {
         s.focus(id)
         s.warp(id)
     } else if s.current == id {
-        s.current = 0
-        s.note_last(id)
-        s.focus(s.window_at(was, id, true) ?? s.first_on(from) ?? 0)
+        // below a menu that is itself, and it is followed
+        let next = s.window_at(was, id, true) ?? s.first_on(from) ?? 0
+        if !s.refuses(next) {
+            s.current = 0
+            if !s.is_menu(next) { s.note_last(id) }
+        }
+        s.focus(next)
+        if s.current == 0 { s.pass_focus() }
     }
     s.drop_empty()
     s.arrange()
@@ -968,6 +1043,11 @@ pub fn Server.send_to(mut s: Server, id: u64, to: i64, follow: bool) {
 
 /// Moves a border of a window, by `to` or until it has that size.
 pub fn Server.resize_window(mut s: Server, id: u64, to: hypoland.geom.Point, relative: bool) {
+    s.resize_tile(id, to, relative)
+    if s.window_index(id) is .Some(k) { if s.windows[k].rect.w > 1.0 && s.windows[k].rect.h > 1.0 { s.hide(k, false) } }
+}
+
+priv fn Server.resize_tile(mut s: Server, id: u64, to: hypoland.geom.Point, relative: bool) {
     let .Some(i) = s.window_index(id) else { return }
     let .Some(w) = s.workspace_index(s.windows[i].workspace) else { return }
     let r = s.windows[i].rect
@@ -993,7 +1073,7 @@ pub fn Server.after(s: Server, id: Option<u64>, forward: bool, floating: Option<
     let n = s.windows.len()
     for k in 1..n {
         let i = (at + if forward { k } else { n - k }) % n
-        if s.windows[i].workspace != s.windows[at].workspace { continue }
+        if s.windows[i].workspace != s.windows[at].workspace || s.windows[i].hidden { continue }
         if floating.is_none() || floating == .Some(s.windows[i].floating) { return .Some(s.windows[i].id) }
     }
     .None
@@ -1009,13 +1089,35 @@ pub fn Server.alter_order(mut s: Server, id: u64, top: bool) {
 pub fn Server.raise(mut s: Server, id: u64, top: bool) {
     let .Some(i) = s.window_index(id) else { return }
     s.windows[i].over = top
+    let all = s.family(id)
+    s.drop_blocked()
+    if s.is_at_end(id, top) { return }
+    for n in 0..all.len() { s.move_to_end(all[if top { n } else { all.len() - 1 - n }], top) }
+    s.dirty = true
+}
+
+/// Whether a window is the first or the last of all, also of those of X11 that are closed. Its dialogs stay where they are then.
+priv fn Server.is_at_end(s: Server, id: u64, top: bool) -> bool {
+    let .Some(i) = s.window_index(id) else { return true }
+    let rank = s.windows[i].rank
+    for w in s.windows { if (top && w.rank > rank) || (!top && w.rank < rank) { return false } }
+    !s.has_closed_x(rank, top)
+}
+
+priv fn Server.move_to_end(mut s: Server, id: u64, top: bool) {
+    let .Some(i) = s.window_index(id) else { return }
     let .Some(w) = s.windows.try_remove(i) else { return }
+    if top {
+        w.rank = s.next_rank()
+    } else {
+        w.rank = s.bottom_rank
+        s.bottom_rank -= 1
+    }
     let all: Vec<Window> = []
     if !top { all.push(w.clone()) }
     all.append_move(std.mem.replace(mut s.windows, Vec.new<Window>()))
     if top { all.push(w) }
     s.windows = all
-    s.dirty = true
 }
 
 /// The neighbour of a window in a direction that had the focus last (`focus_preferred_method = 0`).
@@ -1168,6 +1270,7 @@ pub fn Server.swap(mut s: Server, a: u64, b: u64) {
 /// Asks a window's client to close it.
 pub fn Server.close_window(mut s: Server, id: u64) {
     let .Some(i) = s.window_index(id) else { return }
+    if s.close_x11(i) { return }
     let f = s.windows[i].surface
     let c = s.surfaces[f].client
     hypoland.proto.XdgToplevel.send_close(mut s.clients[c].out, s.surfaces[f].role_object)
@@ -1187,11 +1290,15 @@ pub fn Server.arrange(mut s: Server) {
         let r = s.windows[i].box
         if !s.windows[i].floating {
             let .Some(node) = s.workspaces[w].tree.rect_of(id) else { continue }
-            r = inset(node, area, s.config)
+            r = inset(node, area, s.config, s.border_of(i))
         }
         if s.windows[i].cover != Cover.No { r = s.covered_place(i) }
         s.windows[i].rect = r
         let surface = s.windows[i].surface
+        if s.surfaces[surface].x11.id != 0 {
+            s.update_x(i)
+            continue
+        }
         let active = focused == .Some(id) && s.seat.layer.is_none()
         s.configure(surface, std.num.max(r.w.to_i64(), 1), std.num.max(r.h.to_i64(), 1), active)
     }
@@ -1340,9 +1447,10 @@ pub fn Server.is_layer_hidden(s: Server, k: u64) -> bool {
 }
 
 priv fn Server.draw_window(s: Server, mut ops: Vec<hypoland.render.Op>, i: u64) {
+    if s.windows[i].hidden { return }
     let clip = hypoland.render.clip_of(s.windows[i].rect)
     let color = if s.focused() == .Some(s.windows[i].id) { s.config.active_border } else { s.config.inactive_border }
-    if s.windows[i].cover != Cover.Full { hypoland.render.border(mut ops, clip, s.config.border_size, color) }
+    if s.windows[i].cover != Cover.Full { hypoland.render.border(mut ops, clip, s.border_of(i).to_i64(), color) }
     let (x, y) = s.origin(s.windows[i].surface)
     draw_tree(mut ops, s.surfaces, s.windows[i].surface, x, y, clip)
 }
@@ -1452,13 +1560,17 @@ pub fn Server.send_frames(mut s: Server, ms: u32) {
         if !s.surfaces[i].alive || s.surfaces[i].now.callbacks.is_empty() { continue }
         let root = s.root_of(i)
         if s.surfaces[root].window != 0 && !s.is_shown(i) { continue }
-        let c = s.surfaces[i].client
-        for id in s.surfaces[i].now.callbacks {
-            hypoland.proto.WlCallback.send_done(mut s.clients[c].out, id, ms)
-            hypoland.proto.WlDisplay.send_delete_id(mut s.clients[c].out, 1, id)
-        }
-        s.surfaces[i].now.callbacks.clear()
+        s.answer_frame(i, ms)
     }
+}
+
+priv fn Server.answer_frame(mut s: Server, i: u64, ms: u32) {
+    let c = s.surfaces[i].client
+    for id in s.surfaces[i].now.callbacks {
+        hypoland.proto.WlCallback.send_done(mut s.clients[c].out, id, ms)
+        hypoland.proto.WlDisplay.send_delete_id(mut s.clients[c].out, 1, id)
+    }
+    s.surfaces[i].now.callbacks.clear()
 }
 
 /// Whether a client waits for the next frame.
@@ -1472,9 +1584,9 @@ pub fn Server.wants_frame(s: Server) -> bool {
 
 test "gaps at the edges of the work area" {
     let area = hypoland.geom.Rect { x: 20.0, y: 20.0, w: 581.0, h: 630.0 }
-    let c = Config { gaps_in: 5.0, border_size: 1 }
-    let all = inset(area, area, c)
+    let c = Config { gaps_in: 5.0 }
+    let all = inset(area, area, c, 1.0)
     assert all.x == 21.0 && all.w == 579.0 && all.y == 21.0 && all.h == 628.0
-    let last = inset(hypoland.geom.Rect { x: 600.0, y: 511.0, w: 1.0, h: 27.0 }, area, c)
+    let last = inset(hypoland.geom.Rect { x: 600.0, y: 511.0, w: 1.0, h: 27.0 }, area, c, 1.0)
     assert last.x == 611.0 && last.w == -11.0 && last.y == 517.0 && last.h == 15.0
 }

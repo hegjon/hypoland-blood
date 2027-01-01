@@ -298,7 +298,7 @@ priv fn side(at: f64, inner: f64, outer: f64, reserved: bool, gap: f64) -> Optio
 /// `performSnap`: puts edges that are near those of another window or of the screen exactly there.
 priv fn Server.snapped(s: Server, id: u64, r: hypoland.geom.Rect, e: hypoland.dwindle.Edges, mode: DragMode) -> hypoland.geom.Rect {
     let o = s.config.snap
-    let b = s.config.border_size.to_f64()
+    let b = if s.window_index(id) is .Some(k) { s.border_of(k) } else { 0.0 }
     let moves = mode == .Move
     let x = Span { a: r.x - b, b: r.x + r.w + b }
     let y = Span { a: r.y - b, b: r.y + r.h + b }
@@ -306,10 +306,11 @@ priv fn Server.snapped(s: Server, id: u64, r: hypoland.geom.Rect, e: hypoland.dw
     let home = if s.window_index(id) is .Some(k) { s.windows[k].workspace } else { s.active }
     if o.window_gap > 0.0 {
         let g = if o.respect_gaps { 2.0 * s.config.gaps_in } else { 0.0 }
-        for w in s.windows {
-            if w.id == id || w.workspace != home { continue }
+        for n in 0..s.windows.len() {
+            let w = s.windows[n].clone()
+            if w.id == id || w.workspace != home || s.surfaces[w.surface].x11.unmanaged { continue }
             if !w.over && !s.surfaces[w.surface].pinned && s.covering(home).is_some() { continue }
-            let box = w.rect.grown(b)
+            let box = w.rect.grown(s.border_of(n))
             // the first edge goes to the last one of the other window, and the other way round
             let ox = Span { a: box.x + box.w + g, b: box.x - g }
             let oy = Span { a: box.y + box.h + g, b: box.y - g }

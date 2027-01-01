@@ -613,17 +613,18 @@ priv fn text_value(s: str) -> lua.Value { lua.Value.from_str(s) }
 
 priv fn windows(s: hypoland.server.Server) -> lua.Value {
     let all: Vec<lua.Value> = []
-    for w in s.windows {
+    for k in 0..s.windows.len() {
+        let w = s.windows[k].clone()
         let r = w.rect
         let on = w.workspace
         all.push(table([
-            ("address", text_value("0x${std.text.fmt_hex_u64(w.id, 1)}")), ("mapped", .Bool(true)), ("hidden", .Bool(false))
+            ("address", text_value("0x${std.text.fmt_hex_u64(w.id, 1)}")), ("mapped", .Bool(true)), ("hidden", .Bool(w.hidden))
             ("class", text_value(s.surfaces[w.surface].app_id)), ("title", text_value(s.surfaces[w.surface].title))
             ("at", table([("x", number(r.x)), ("y", number(r.y))])), ("size", table([("x", number(r.w)), ("y", number(r.h))]))
             ("workspace", table([("id", lua.Value.from_i64(on)), ("name", text_value("$on"))]))
-            ("pid", lua.Value.from_i64(s.clients[s.surfaces[w.surface].client].pid.to_i64())), ("floating", .Bool(w.floating))
+            ("pid", lua.Value.from_i64(s.pid_of(k).to_i64())), ("floating", .Bool(w.floating))
             ("pinned", .Bool(s.surfaces[w.surface].pinned)), ("pin_fullscreened", .Bool(s.surfaces[w.surface].pin_full))
-            ("xwayland", .Bool(false)), ("fullscreen", number(w.cover.number().to_f64()))
+            ("xwayland", .Bool(s.surfaces[w.surface].x11.id != 0)), ("fullscreen", number(w.cover.number().to_f64()))
             ("monitor", monitor(s)), ("active", .Bool(s.focused() == .Some(w.id))), ("visible", .Bool(on == s.active))
         ]))
     }

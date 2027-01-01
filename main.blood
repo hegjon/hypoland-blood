@@ -8,6 +8,11 @@ const SIGNALS: u64 = 2
 const SEAT: u64 = 3
 const SCREEN: u64 = 4
 const DEVICES: u64 = 5
+/// Xwayland: it is ready, something has happened to its windows, and a program wants it to start.
+const X_READY: u64 = 6
+const X_WINDOWS: u64 = 7
+const X_FIRST: u64 = 8
+const X_SECOND: u64 = 9
 /// Tokens from here on are clients.
 const CLIENTS: u64 = 16
 const FRAME_NS: u64 = 16666667
@@ -31,7 +36,7 @@ priv struct Options {
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Process } {
-    provide { Sys, hypoland.server.Gl, hypoland.server.Kms, hypoland.server.Input } {
+    provide { Sys, hypoland.server.Gl, hypoland.server.Kms, hypoland.server.Input, hypoland.server.Xwm } {
         try {
             run(options(std.os.args())?)?
             0
@@ -110,8 +115,8 @@ priv fn spawn(command: str) needs { Sys } fails { Fatal } {
 
 priv fn run(o: Options)
     needs {
-        Sys, hypoland.server.Gl, hypoland.server.Kms, hypoland.server.Input, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll,
-        std.sys.Process
+        Sys, hypoland.server.Gl, hypoland.server.Kms, hypoland.server.Input, hypoland.server.Xwm, std.sys.Env, std.sys.Stdio, std.sys.Fs
+        std.sys.Clock, std.sys.Poll, std.sys.Process
     }
     fails { Fatal } {
     let .Some(runtime) = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") else {
@@ -173,12 +178,15 @@ priv fn run(o: Options)
     setenv("XDG_CURRENT_DESKTOP", "Hyprland")?
     std.sys.Stdio.eprintln("WAYLAND_DISPLAY=$display HYPRLAND_INSTANCE_SIGNATURE=$instance")
     script.load(mut s)
+    s.open_x()
     script.fire(mut s, "hyprland.start")
     for e in script.errors { std.sys.Stdio.eprintln(e) }
     if !script.unported.is_empty() { std.sys.Stdio.eprintln("not ported: ${std.text.join(script.unported, ", ")}") }
     if !o.exec.is_empty() { spawn(o.exec)? }
 
-    serve(mut s, mut script, wayland, ipc, signals) catch { _ => fail Fatal { message: "the event loop failed" } }
+    let served = try serve(mut s, mut script, wayland, ipc, signals)
+    s.close_x()
+    if served is .Err(_) { fail Fatal { message: "the event loop failed" } }
     for c in 0..s.clients.len() { drop_client(mut s, c) }
     hypoland.server.Gl.shut()
     if !s.host.error.is_empty() { fail Fatal { message: "the compositor outside: ${s.host.error}" } }
@@ -193,7 +201,8 @@ priv fn readable() -> std.sys.Interest { std.sys.Interest.of(.Readable) }
 
 priv fn serve(mut s: hypoland.server.Server, mut script: hypoland.script.Script, wayland: i32, ipc: i32, signals: i32)
     needs {
-        Sys, hypoland.server.Gl, hypoland.server.Kms, hypoland.server.Input, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Poll
+        Sys, hypoland.server.Gl, hypoland.server.Kms, hypoland.server.Input, hypoland.server.Xwm, std.sys.Stdio, std.sys.Fs, std.sys.Env
+        std.sys.Clock, std.sys.Poll
     }
     fails { std.sys.IoError } {
     let p = std.sys.Poll.open()?
@@ -211,6 +220,7 @@ priv fn serve(mut s: hypoland.server.Server, mut script: hypoland.script.Script,
         // nothing comes from the compositor outside until it is asked
         flush(mut s, c)
     }
+    wait_for_x(s, mut p)?
     let events: Vec<std.sys.PollEvent> = []
     let buf: Vec<u8> = Vec.filled(65536, 0u8)
     let start = std.sys.Clock.now()
@@ -237,7 +247,7 @@ priv fn serve(mut s: hypoland.server.Server, mut script: hypoland.script.Script,
             let now = std.sys.Clock.now()
             timeout = .Some(if at > now { at - now } else { 0 })
         }
-        if again { timeout = .Some(0) }
+        if again || s.has_x_todo() { timeout = .Some(0) }
         again = false
         let _ = std.sys.Poll.wait(mut p, mut events, timeout)?
         // as in the events that are passed on from outside
@@ -247,6 +257,8 @@ priv fn serve(mut s: hypoland.server.Server, mut script: hypoland.script.Script,
         // new clients last: they may get the slot, and so the token, of one that these events close
         let accept_wayland = false
         let accept_ipc = false
+        let start_x = false
+        let x_ended = false
         for e in events {
             match e.token.raw {
                 WAYLAND => accept_wayland = true
@@ -259,6 +271,17 @@ priv fn serve(mut s: hypoland.server.Server, mut script: hypoland.script.Script,
                 }
                 DEVICES => s.on_input(mut script, ms)
                 SCREEN => s.on_flip()
+                X_FIRST | X_SECOND => start_x = true
+                X_READY => match hypoland.server.Xwm.ready(s.x.ready) {
+                    0 => {}
+                    1 => {
+                        std.sys.Poll.deregister(mut p, s.x.ready)?
+                        s.start_x()
+                        if s.x.on { std.sys.Poll.register(mut p, s.x.wm, std.sys.Token { raw: X_WINDOWS }, readable())? } else { x_ended = true }
+                    }
+                    _ => x_ended = true
+                }
+                X_WINDOWS => {}
                 token => {
                     let c = token - CLIENTS
                     if e.writable { s.clients[c].blocked = false }
@@ -271,7 +294,24 @@ priv fn serve(mut s: hypoland.server.Server, mut script: hypoland.script.Script,
         if s.reload {
             s.reload = false
             script.load(mut s)
+            if s.is_x_outdated() {
+                leave_x(mut s, mut p)?
+                s.open_x()
+                wait_for_x(s, mut p)?
+            }
         }
+        if s.x.client is .Some(c) { x_ended = x_ended || !s.clients[c].alive || s.clients[c].closing }
+        if !s.x_turn() || x_ended {
+            // the next program starts another one, unless this one did not get that far
+            let worked = s.x.on
+            s.x.log.push("Xwayland has ended")
+            leave_x(mut s, mut p)?
+            if worked {
+                s.open_x()
+                wait_for_x(s, mut p)?
+            }
+        }
+        for line in std.mem.replace(mut s.x.log, Vec.new<str>()) { std.sys.Stdio.eprintln(line) }
         for line in std.mem.replace(mut script.log, Vec.new<str>()) { std.sys.Stdio.eprintln(line) }
         s.sync_keyboard()
         if s.seat.stale { s.refresh_pointer(ms) }
@@ -308,8 +348,35 @@ priv fn serve(mut s: hypoland.server.Server, mut script: hypoland.script.Script,
         }
         if accept_wayland { accept(mut s, mut p, wayland, .Wayland)? }
         if accept_ipc { accept(mut s, mut p, ipc, .Ipc)? }
+        if start_x && s.x.client.is_none() && s.x.display >= 0 {
+            for fd in s.x.listeners { std.sys.Poll.deregister(mut p, fd)? }
+            if s.launch_x() is .Some(c) {
+                std.sys.Poll.register(mut p, s.clients[c].fd, std.sys.Token { raw: CLIENTS + c }, readable())?
+                std.sys.Poll.register(mut p, s.x.ready, std.sys.Token { raw: X_READY }, readable())?
+            }
+        }
     }
     std.sys.Poll.close(mut p)?
+}
+
+/// Xwayland only starts once a program connects to one of its sockets.
+priv fn wait_for_x(s: hypoland.server.Server, mut p: std.sys.Poller) needs { std.sys.Poll } fails { std.sys.IoError } {
+    for n in 0..s.x.listeners.len() {
+        std.sys.Poll.register(mut p, s.x.listeners[n], std.sys.Token { raw: X_FIRST + n }, readable())?
+    }
+}
+
+/// Lets go of Xwayland, which ends with its connections.
+priv fn leave_x(mut s: hypoland.server.Server, mut p: std.sys.Poller)
+    needs { Sys, hypoland.server.Xwm, std.sys.Poll } fails { std.sys.IoError } {
+    if s.x.client is .Some(c) {
+        if s.clients[c].alive { hang_up(mut s, c) }
+        if s.x.ready >= 0 { std.sys.Poll.deregister(mut p, s.x.ready)? }
+        if s.x.on { std.sys.Poll.deregister(mut p, s.x.wm)? }
+    } else {
+        for fd in s.x.listeners { std.sys.Poll.deregister(mut p, fd)? }
+    }
+    s.close_x()
 }
 
 priv fn accept(mut s: hypoland.server.Server, mut p: std.sys.Poller, listener: i32, peer: hypoland.server.Peer)

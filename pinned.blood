@@ -15,6 +15,11 @@ pub fn Server.assign(mut s: Server, id: u64, to: i64) {
         s.lift(id)
         let w = s.workspace(to)
         s.windows[k].workspace = to
+        let b = s.windows[k].box
+        if b.w < 5.0 || b.h < 5.0 {
+            let size = if s.desired(s.windows[k].surface) is .Some(d) { d.size } else { DEFAULT_SIZE }
+            s.windows[k].box = hypoland.geom.Rect { x: b.x, y: b.y, w: size.x, h: size.y }
+        }
         s.windows[k].last_box = .Some(s.windows[k].box)
         s.workspaces[w].floats.push(id)
     } else {
@@ -37,9 +42,7 @@ pub fn Server.pin(mut s: Server, id: u64, want: Option<bool>) -> bool {
     s.surfaces[s.windows[k].surface].pinned = on
     s.assign(id, s.active)
     // one that is below a fullscreen window now can not have the focus: `onInputBlockStateUpdated`
-    if s.current == id {
-        if s.window_index(id) is .Some(n) { if s.is_blocked(n) { s.unfocus() } }
-    }
+    if s.current == id { s.drop_blocked() }
     let under = s.window_at(s.pointer, 0, false) ?? 0
     let w = s.workspace(s.active)
     s.workspaces[w].last = under

@@ -22,6 +22,9 @@ the start. Without one, or with `--software`, it draws on the CPU, and clients c
 
 `BLOOD_CPU=generic` builds for CPUs older than the build machine's.
 
+Programs for X11 run if `Xwayland` is installed. It starts with the first of them, on the first display that is free, which is
+in the `DISPLAY` of what is started from here. `xwayland.enabled = false` turns that off.
+
 ## What is ported
 
 | Here | C++ |
@@ -39,6 +42,7 @@ the start. Without one, or with `--software`, it draws on the CPU, and clients c
 | `pinned.blood` | `pinWindow` in `src/config/shared/actions/ConfigActions.cpp`, and `ITarget::assignToSpace` |
 | `drag.blood` | `src/layout/supplementary/DragController.cpp`, and snapping to edges from `src/layout/LayoutManager.cpp` |
 | `virtual.blood` | `src/protocols/VirtualPointer.cpp` |
+| `x11.blood`, `c/xwm.c` | `src/xwayland`, `src/protocols/XWaylandShell.cpp`, `src/desktop/view/window/X11Backend.cpp`, and what is for X11 in `Window.cpp`, `WindowTarget.cpp`, `FocusState.cpp` and `ViewHitTester.cpp` |
 | `layers.blood` | `src/protocols/LayerShell.cpp`, `src/desktop/view/LayerSurface.cpp`, and from `src/render/Renderer.cpp` where layers go |
 | `popup.blood` | the positioner of `src/protocols/XDGShell.cpp` |
 | `keys.blood` | `src/keybinds`, with the parts of `tests/keybinds` that apply |
@@ -84,8 +88,8 @@ the clipboard, dragging, pointer locks and themes of hyprcursor; focus going to 
 when the layout changes;
 resizing windows at their borders; grouped and special-workspace windows; the master, scrolling and
 monocle layouts; more than one output, scaling and
-transforms; layer rules; animations, blur, shadows and rounding; window and workspace rules; XWayland; session
-lock; the event socket (`.socket2.sock`); plugins.
+transforms; layer rules; animations, blur, shadows and rounding; window and workspace rules; session
+lock; of X11, the clipboard and dragging between it and Wayland, pings, and its options for scaling; the event socket (`.socket2.sock`); plugins.
 
 ## Tests
 
@@ -111,6 +115,8 @@ lock; the event socket (`.socket2.sock`); plugins.
 - `scripts/fullscreen.py`: fullscreen and maximized windows, by dispatchers and as clients ask for it: what is above them, what
   has the focus, and where everything is afterwards.
 - `scripts/pinned.py`: pinned windows: that they stay on the screen and above all others, the focus, fullscreen, and dialogs.
+- `scripts/x11.py`: X11 windows, made by hand with `scripts/x.py`: Xwayland starting, ending and coming back, sizes, dialogs,
+  menus, the focus, what programs ask for, and closing them.
 - `scripts/drag.py`: moving and resizing windows with the pointer, by binds and as clients ask for it, with a virtual pointer.
 - `scripts/lua.py`: configs with modules, errors and commands, and Lua from hyprctl.
 - `scripts/fuzz.py`: many clients sending well-formed messages with random contents. The server must
@@ -118,7 +124,8 @@ lock; the event socket (`.socket2.sock`); plugins.
 - `scripts/clients.py "firefox" "mpv ..."`: which clients get a window with something in it, with
   screenshots, and whether they send it in GPU memory. Alacritty, mpv with OpenGL and Vulkan, vkcube and
   Chromium do. With `--software`, these got a window on 2026-12-31: foot, Alacritty, kitty, imv, mpv (`--vo=wlshm`), Chromium,
-  Firefox, Ladybird, Folio, Flea, a GTK 4 window and twelve of weston's demos.
+  Firefox, Ladybird, Folio, Flea, a GTK 4 window and twelve of weston's demos. With `--x11` they run on Xwayland: xeyes, glxgears,
+  eglgears, vkcube, Alacritty, a GTK dialog, mpv, Chromium, VS Code and LibreOffice did on 2027-01-01.
 - `scripts/compare.py`: runs a C++ Hypoland nested beside the port, sends both the same random
   dispatches, and compares every window's position and size, the focus, the workspace and the
   pointer after each one. Needs a Wayland session with Hypoland installed. It leaves out going to the last
@@ -139,6 +146,15 @@ lock; the event socket (`.socket2.sock`); plugins.
   between random dispatches and in the middle of them, with random options, and compares as `compare.py` does. It leaves
   out carrying a fullscreen window to another workspace: 0.4.0 shows it where it was until the next movement. It also
   does not send pinned windows to a hidden workspace, as 0.4.0 can not drag them after that.
+- `scripts/compare_x11.py`: gives both the same random X11 windows, requests of their programs, dispatches, movements and
+  clicks, and compares after each step what hyprctl says and what the X server does: places, states, the focus and the lists of
+  windows. What it leaves out, each with its reason, are places where 0.4.0 loses track of a window: a menu that moves itself while
+  its workspace is hidden is in the layout of one workspace and on the other; one that closes below a fullscreen window does
+  not take input when it is shown again; and when a program ends the fullscreen state of a window that is maximized too or is
+  below another one, others stay covered by nothing or a tile keeps the size of the screen.
+- `scripts/apart.sh COMMAND`: a sandbox for the scripts that compare, with a headless one of these as the session outside. In there the
+  C++ one can not get to the seat or the session of the machine, and many can run at once. It needs bubblewrap. Only
+  `compare_binds.py` does not work in there.
 
 On 2026-12-31 the port and Hypoland 0.4.0 were the same through 200 runs of 100 random dispatches,
 with `force_split` 0, 1 and 2, `preserve_split` on and off and `smart_split` on and off, on four

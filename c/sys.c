@@ -130,6 +130,10 @@ int32_t hl_setenv(const char *name, const char *value) {
     return setenv(name, value, 1);
 }
 
+void hl_unsetenv(const char *name) {
+    unsetenv(name);
+}
+
 /* Runs a shell command in its own session. */
 int32_t hl_spawn(const char *command) {
     pid_t pid = fork();

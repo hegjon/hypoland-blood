@@ -16,6 +16,7 @@ pub extern service Sys {
     fn memory(size: i64) -> i32 fails { std.os.Errno } = "hl_memory"
     fn signals() -> i32 fails { std.os.Errno } = "hl_signals"
     fn setenv(name: std.ffi.CStr, value: std.ffi.CStr) -> i32 fails { std.os.Errno } = "hl_setenv"
+    fn unsetenv(name: std.ffi.CStr) = "hl_unsetenv"
     fn spawn(command: std.ffi.CStr) -> i32 fails { std.os.Errno } = "hl_spawn"
     fn recv(fd: i32, mut buf: [u8], mut fds: [i32], mut n_fds: u32) -> i64 fails { std.os.Errno } = "hl_sock_recv"
     fn send(fd: i32, buf: [u8], fds: [i32]) -> i64 fails { std.os.Errno } = "hl_sock_send"

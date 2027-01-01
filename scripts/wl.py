@@ -9,7 +9,10 @@ import time
 import xml.etree.ElementTree as ET
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-SEARCH = [pathlib.Path("/usr/share/wayland"), pathlib.Path("/usr/share/wayland-protocols"), ROOT / "build/protocols"]
+SEARCH = [
+    pathlib.Path("/usr/share/wayland"), pathlib.Path("/usr/share/wayland-protocols"), ROOT / "build/protocols",
+    pathlib.Path.home() / "Work/hypoland/protocols",
+]
 
 
 @functools.cache

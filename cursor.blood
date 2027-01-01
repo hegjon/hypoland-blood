@@ -243,10 +243,23 @@ priv fn Server.shape_named(mut s: Server, name: str, older: str) -> u64 needs { 
     at
 }
 
+/// The arrow of the theme, for X11 programs that set no cursor: `setXWaylandCursor`.
+pub fn Server.arrow(s: Server) -> Option<CursorImage> {
+    if s.cursors.shapes.is_empty() { return .None }
+    let at = 0u64
+    for n in s.cursors.names { if n.name == "left_ptr" || n.name == "default" { at = n.at } }
+    if s.cursors.shapes[at].images.is_empty() { .None } else { .Some(s.cursors.shapes[at].images[0].clone()) }
+}
+
 /// Loads what is to be shown, and goes on to the next image of it when that is due: `setCursorFromName` and
 /// `tickAnimatedCursor`.
 pub fn Server.pick_cursor(mut s: Server, now: u64) needs { std.sys.Fs, std.sys.Env } {
-    if s.cursors.shapes.is_empty() { s.load_theme() }
+    if s.cursors.shapes.is_empty() {
+        s.load_theme()
+        let (name, older) = names_of(0)
+        let _ = s.shape_named(name, older)
+        if s.x.on { s.x.todo.push(XCall.Cursor) }
+    }
     if s.cursors.started == 0 { s.cursors.started = s.seat.now }
     let limit = s.config.cursor_timeout
     let last = if s.seat.moved_at == 0 { s.cursors.started } else { s.seat.moved_at }

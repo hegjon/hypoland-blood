@@ -9,7 +9,7 @@ pub struct Global {
 }
 
 /// A global's name is its place here plus one.
-pub fn Server.globals(s: Server) -> Vec<Global> {
+pub fn Server.globals(s: Server, c: u64) -> Vec<Global> {
     let all = [
         Global { kind: Kind.Compositor, version: 6 }
         Global { kind: Kind.Subcompositor, version: 1 }
@@ -27,6 +27,8 @@ pub fn Server.globals(s: Server) -> Vec<Global> {
         Global { kind: Kind.VirtualPointers, version: 2 }
     ].to_vec()
     if s.gpu.on && !s.gpu.formats.is_empty() { all.push(Global { kind: Kind.Dmabuf, version: 5 }) }
+    // nobody else is to have it, which the C++ does not check
+    if s.x.client == .Some(c) { all.push(Global { kind: Kind.XwaylandShell, version: 1 }) }
     all
 }
 
@@ -47,6 +49,7 @@ pub fn interface_of(k: Kind) -> str {
         .LayerShell => hypoland.proto.ZWLR_LAYER_SHELL_V1
         .CursorShapes => hypoland.proto.WP_CURSOR_SHAPE_MANAGER_V1
         .VirtualPointers => hypoland.proto.ZWLR_VIRTUAL_POINTER_MANAGER_V1
+        .XwaylandShell => hypoland.proto.XWAYLAND_SHELL_V1
         _ => ""
     }
 }
@@ -93,6 +96,31 @@ priv fn Server.dispatch(mut s: Server, c: u64, h: hypoland.wire.Header, body: [u
         }
         .LayerShell => s.on_layer_shell(c, id, o.version, hypoland.proto.ZwlrLayerShellV1.decode(op, mut r, mut fds)?)?
         .Layer { at } => s.on_layer(c, id, at, hypoland.proto.ZwlrLayerSurfaceV1.decode(op, mut r, mut fds)?)?
+        .XwaylandShell => match hypoland.proto.XwaylandShellV1.decode(op, mut r, mut fds)? {
+            .Destroy => s.forget(c, id)
+            .GetXwaylandSurface { id_, surface } => {
+                let at = s.surface_of(c, id, surface)?
+                if !(s.surfaces[at].role is .Nothing) || s.surfaces[at].xdg != 0 {
+                    fail ProtoError { object: id, code: hypoland.proto.XWAYLAND_SHELL_V1_ERROR_ROLE, message: "the surface has a role" }
+                }
+                s.add(c, id_, Kind.XwaylandSurface { at: at }, o.version)?
+                s.surfaces[at].role_object = id_
+            }
+        }
+        .XwaylandSurface { at } => {
+            let ours = s.surfaces[at].alive && s.surfaces[at].client == c && s.surfaces[at].role_object == id
+            match hypoland.proto.XwaylandSurfaceV1.decode(op, mut r, mut fds)? {
+                .SetSerial { serial_lo, serial_hi } => if ours { s.surfaces[at].serial = (serial_hi.to_u64() << 32) | serial_lo.to_u64() }
+                .Destroy => {
+                    if ours {
+                        s.unmap(at)
+                        s.part(at)
+                        s.surfaces[at].role_object = 0
+                    }
+                    s.forget(c, id)
+                }
+            }
+        }
         .Region => s.on_region(c, id, hypoland.proto.WlRegion.decode(op, mut r, mut fds)?)
         .Shm => s.on_shm(c, id, hypoland.proto.WlShm.decode(op, mut r, mut fds)?)?
         .Pool { at } => s.on_pool(c, id, at, hypoland.proto.WlShmPool.decode(op, mut r, mut fds)?)?
@@ -257,7 +285,7 @@ priv fn Server.on_display(mut s: Server, c: u64, q: hypoland.proto.WlDisplay, ms
         .GetRegistry { registry } => {
             s.add(c, registry, Kind.Registry, 1)?
             let name = 1u32
-            for g in s.globals() {
+            for g in s.globals(c) {
                 hypoland.proto.WlRegistry.send_global(mut s.clients[c].out, registry, name, interface_of(g.kind), g.version)
                 name += 1
             }
@@ -267,7 +295,7 @@ priv fn Server.on_display(mut s: Server, c: u64, q: hypoland.proto.WlDisplay, ms
 
 priv fn Server.on_registry(mut s: Server, c: u64, q: hypoland.proto.WlRegistry) fails { ProtoError } {
     let .Bind { name, interface, version, id_ } = q
-    let all = s.globals()
+    let all = s.globals(c)
     if name == 0 || name.to_u64() > all.len() {
         fail ProtoError { object: 1, code: 0, message: "no global $name" }
     }
@@ -554,6 +582,7 @@ priv fn Server.commit(mut s: Server, c: u64, i: u64, ms: u32) needs { hypoland.S
         .Popup => s.commit_popup(i)
         .Layer => s.commit_layer(i, ms)?
         .Cursor => s.redraw_cursor(i)
+        .X11 => s.commit_x11(i)
         _ => {}
     }
 }

@@ -331,7 +331,9 @@ priv fn client(s: hypoland.server.Server, i: u64) -> Client {
         title: s.surfaces[surface].title.clone()
         initial_class: s.windows[i].initial_class.clone()
         initial_title: s.windows[i].initial_title.clone()
-        pid: s.clients[s.surfaces[surface].client].pid
+        pid: s.pid_of(i)
+        hidden: s.windows[i].hidden
+        xwayland: s.surfaces[surface].x11.id != 0
         recent: recent
         stable_id: id
     }
@@ -341,10 +343,10 @@ priv fn bit(x: bool) -> u32 { if x { 1 } else { 0 } }
 
 priv fn client_text(c: Client) -> str {
     std.text.join([
-        "Window ${c.stable_id} -> ${c.title}:", "mapped: 1", "hidden: 0", "visible: ${bit(c.visible)}", "acceptsInput: ${bit(c.accepts_input)}"
+        "Window ${c.stable_id} -> ${c.title}:", "mapped: 1", "hidden: ${bit(c.hidden)}", "visible: ${bit(c.visible)}", "acceptsInput: ${bit(c.accepts_input)}"
         "at: ${c.at[0]},${c.at[1]}", "size: ${c.size[0]},${c.size[1]}", "workspace: ${c.workspace.id} (${c.workspace.name})"
         "floating: ${bit(c.floating)}", "monitor: 0", "class: ${c.class}", "title: ${c.title}", "initialClass: ${c.initial_class}"
-        "initialTitle: ${c.initial_title}", "pid: ${c.pid}", "xwayland: 0", "pinned: ${bit(c.pinned)}"
+        "initialTitle: ${c.initial_title}", "pid: ${c.pid}", "xwayland: ${bit(c.xwayland)}", "pinned: ${bit(c.pinned)}"
         "pinFullscreened: ${bit(c.pin_fullscreened)}", "fullscreen: ${c.fullscreen}"
         "fullscreenClient: ${c.fullscreen_client}", "fullscreenHandler: ${c.fullscreen_handler}"
         "allowedOverFullscreen: ${bit(c.allowed_over_fullscreen)}", "grouped: 0", "tags: ", "swallowing: 0"
@@ -709,7 +711,7 @@ priv fn workspace_id(s: hypoland.server.Server, text: str) -> Option<i64> {
     if text == "next" { return .Some(s.active + 1) }
     if std.text.starts_with(text, "empty") {
         let id = if std.text.contains("${text[5..]}", "n") { s.active + 1 } else { 1i64 }
-        while s.first_on(id).is_some() { id += 1 }
+        while s.windows.any({ w => w.workspace == id }) { id += 1 }
         return .Some(id)
     }
     let kind = if text.is_empty() { 0u8 } else { text.byte(0) }
@@ -785,7 +787,11 @@ priv fn focus(mut s: hypoland.server.Server, c: hypoland.call.Call) -> str {
     }
     let n = s.history.len()
     if c.get("urgent_or_last") == .Some("true") {
-        // nothing is urgent. The history starts with the oldest, and the C++ takes the second of it
+        if s.urgent() is .Some(id) {
+            s.switch_to(id)
+            return OK
+        }
+        // the history starts with the oldest, and the C++ takes the second of it
         if n == 0 || (n == 1 && s.focused().is_some()) { return "info: Window not found" }
         let id = s.history[if s.focused().is_some() { 1 } else { 0 }]
         s.switch_to(id)

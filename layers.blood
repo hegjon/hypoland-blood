@@ -309,6 +309,7 @@ pub fn Server.arrange_layers(mut s: Server) {
     }
     s.usable = if all.can_hold(free) { free } else { all }
     s.arrange()
+    s.tell_work_area()
 }
 
 priv fn Server.configure_layer(mut s: Server, k: u64) {

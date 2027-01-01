@@ -31,6 +31,7 @@ PROTOCOLS = [
     "wlr-layer-shell-unstable-v1",
     "wlr-virtual-pointer-unstable-v1",
     "wlr-screencopy-unstable-v1",
+    "xwayland-shell-v1",
 ]
 CLIENT = {
     "wayland": ["wl_display", "wl_registry", "wl_callback", "wl_compositor", "wl_shm", "wl_shm_pool", "wl_buffer",

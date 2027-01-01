@@ -354,14 +354,19 @@ priv fn Server.under(s: Server) -> Option<Hit> {
 priv fn Server.window_under(s: Server) -> Option<Hit> {
     // in the gaps around a maximized one the pointer is on that
     let at = s.window_at(s.pointer, 0, true)
-    if at.is_none() { at = s.covering(s.active) }
+    let floats = false
+    if at is .Some(id) { if s.window_index(id) is .Some(k) { floats = s.windows[k].floating && s.windows[k].over } }
+    if at.is_none() || (!floats && s.cover_on(s.active) == Cover.Maximized) { at = s.covering(s.active) }
     let .Some(id) = at else { return .None }
-    let popup = s.popup_at(id, s.pointer)
-    if popup.is_some() { return popup }
     let .Some(w) = s.window_index(id) else { return .None }
     let i = s.windows[w].surface
-    let h = s.hit_at(i)
-    if h.is_some() { return h }
+    // one of X11 has only that surface, and gets all that is over it
+    if s.surfaces[i].x11.id == 0 {
+        let popup = s.popup_at(id, s.pointer)
+        if popup.is_some() { return popup }
+        let h = s.hit_at(i)
+        if h.is_some() { return h }
+    }
     let (x, y) = s.local(i)
     .Some(Hit { surface: i, x: x, y: y })
 }
@@ -381,7 +386,6 @@ priv fn Server.popup_at(s: Server, id: u64, p: hypoland.geom.Point) -> Option<Hi
 
 /// The window at a point, with its border and popups: `windowAt`. One can be left out, and those that float.
 pub fn Server.window_at(s: Server, p: hypoland.geom.Point, skip: u64, floats: bool) -> Option<u64> {
-    let border = s.config.border_size.to_f64()
     let covered = s.covering(s.active).is_some()
     for pinned in [true, false] {
         // without `floats` the pinned ones do not count, and others only if nothing covers the workspace
@@ -392,13 +396,21 @@ pub fn Server.window_at(s: Server, p: hypoland.geom.Point, skip: u64, floats: bo
             let id = s.windows[n].id
             if !s.windows[n].floating || s.is_pinned(n) != pinned || id == skip || s.is_blocked(n) { continue }
             if !pinned && s.windows[n].workspace != s.active { continue }
-            if s.windows[n].rect.grown(border).holds(p) || s.popup_at(id, p).is_some() { return .Some(id) }
+            let passive = s.is_unfocusable(n)
+            let menu = s.surfaces[s.windows[n].surface].x11.unmanaged
+            if passive && (pinned || !menu) { continue }
+            if s.windows[n].rect.grown(s.border_of(n)).holds(p) || s.popup_at(id, p).is_some() {
+                if !passive { return .Some(id) }
+                // on a menu, the one with the focus is meant
+                if s.current != 0 { return .Some(s.current) }
+                break
+            }
         }
     }
     if s.covering(s.active) is .Some(top) {
         // not in the gaps around a maximized one
         let .Some(k) = s.window_index(top) else { return .None }
-        return if s.windows[k].cover == Cover.Full || s.windows[k].rect.grown(border).holds(p) { .Some(top) } else { .None }
+        return if s.windows[k].cover == Cover.Full || s.windows[k].rect.grown(s.border_of(k)).holds(p) { .Some(top) } else { .None }
     }
     for i in 0..s.windows.len() {
         let id = s.windows[i].id
@@ -407,7 +419,11 @@ pub fn Server.window_at(s: Server, p: hypoland.geom.Point, skip: u64, floats: bo
     }
     let .Some(w) = s.workspace_index(s.active) else { return .None }
     let found = s.workspaces[w].tree.at(p)
-    if found == .Some(skip) { .None } else { found }
+    if found == .Some(skip) { return .None }
+    if found is .Some(id) {
+        if s.window_index(id) is .Some(k) { if s.is_unfocusable(k) || s.windows[k].hidden { return .None } }
+    }
+    found
 }
 
 @derive(Copy)

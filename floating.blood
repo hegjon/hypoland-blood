@@ -17,7 +17,7 @@ pub struct Limits {
 /// What a client would like for its window; without a place it goes to the middle.
 @derive(Copy)
 pub struct Desired {
-    at: Option<hypoland.geom.Point> = Option.None
+    pub at: Option<hypoland.geom.Point> = Option.None
     pub size: hypoland.geom.Point
 }
 
@@ -45,6 +45,10 @@ pub fn between(p: hypoland.geom.Point, lo: hypoland.geom.Point, hi: hypoland.geo
 
 /// The smallest and the biggest window that a client allows.
 pub fn Server.size_limits(s: Server, i: u64) -> (hypoland.geom.Point, hypoland.geom.Point) {
+    let x = s.surfaces[i].x11
+    if x.id != 0 && !x.limited {
+        return (hypoland.geom.Point { x: SMALLEST, y: SMALLEST }, hypoland.geom.Point { x: std.f64.MAX, y: std.f64.MAX })
+    }
     let g = s.surfaces[i].geometry ?? hypoland.geom.Rect {}
     (smallest(s.surfaces[i].limits, g), largest(s.surfaces[i].limits, g))
 }
@@ -54,14 +58,24 @@ pub fn Surface.max_size(f: Surface) -> hypoland.geom.Point { largest(f.limits, f
 
 /// A dialog, or one that has only one width or height, does not get tiled: `suggestsFloat`.
 pub fn Surface.wants_to_float(f: Surface) -> bool {
+    if f.x11.id != 0 { return f.x11.floats }
     let l = f.limits
     f.above.is_some() || (l.min.x != 0.0 && l.min.y != 0.0 && (l.min.x == l.max.x || l.min.y == l.max.y))
 }
 
-/// `desiredGeometry`.
-pub fn Server.desired(s: Server, i: u64) -> Option<Desired> {
+/// The size nearest to that one which a client allows: `clampSizeForDesired`.
+pub fn Server.allowed(s: Server, i: u64, size: hypoland.geom.Point) -> hypoland.geom.Point {
+    if s.surfaces[i].x11.id != 0 && !s.surfaces[i].x11.limited { return size }
     let g = s.surfaces[i].geometry ?? hypoland.geom.Rect {}
     let l = s.surfaces[i].limits
+    between(between(size, smallest(l, g), hypoland.geom.Point { x: std.f64.MAX, y: std.f64.MAX })
+        hypoland.geom.Point { x: SMALLEST, y: SMALLEST }, largest(l, g))
+}
+
+/// `desiredGeometry`.
+pub fn Server.desired(s: Server, i: u64) -> Option<Desired> {
+    if s.surfaces[i].x11.id != 0 { return s.desired_x(i) }
+    let g = s.surfaces[i].geometry ?? hypoland.geom.Rect {}
     let size = hypoland.geom.Point { x: g.w, y: g.h }
     let known = g.w > 2.0 && g.h > 2.0
     if !known {
@@ -69,8 +83,7 @@ pub fn Server.desired(s: Server, i: u64) -> Option<Desired> {
         if w <= 5 || h <= 5 { return .None }
         size = hypoland.geom.Point { x: w.to_f64(), y: h.to_f64() }
     }
-    size = between(between(size, smallest(l, g), hypoland.geom.Point { x: std.f64.MAX, y: std.f64.MAX })
-        hypoland.geom.Point { x: SMALLEST, y: SMALLEST }, largest(l, g))
+    size = s.allowed(i, size)
     let at: Option<hypoland.geom.Point> = .None
     if known && s.surfaces[i].above is .Some(p) {
         // in the middle of the window it belongs to
@@ -118,7 +131,8 @@ priv fn fit(r: hypoland.geom.Rect, area: hypoland.geom.Rect, border: f64, force:
 /// Gives a floating window a place, in whole pixels: `setPositionGlobal`.
 pub fn Server.place_at(mut s: Server, id: u64, to: hypoland.geom.Rect) {
     let .Some(k) = s.window_index(id) else { return }
-    s.windows[k].box = fit(to, s.float_area(), s.config.border_size.to_f64(), s.config.float_onscreen).rounded()
+    s.windows[k].box = fit(to, s.float_area(), s.border_of(k), s.config.float_onscreen).rounded()
+    s.windows[k].unplaced = false
     s.windows[k].last_box = .Some(s.windows[k].box)
 }
 
@@ -127,6 +141,14 @@ pub fn Server.float_new(mut s: Server, id: u64, opens: bool) {
     let .Some(k) = s.window_index(id) else { return }
     let area = s.float_area()
     let want = s.desired(s.windows[k].surface)
+    let unmanaged = s.surfaces[s.windows[k].surface].x11.unmanaged
+    if want.is_none() && unmanaged {
+        s.windows[k].unplaced = true
+        s.windows[k].box = s.last_place(s.windows[k].surface)
+        s.hide(k, true)
+        if opens { s.raise(id, true) }
+        return
+    }
     let size = if want is .Some(d) { d.size } else { DEFAULT_SIZE }
     let before = s.windows[k].float_size
     if !opens && before.x > 5.0 && before.y > 5.0 { size = before }
@@ -134,9 +156,11 @@ pub fn Server.float_new(mut s: Server, id: u64, opens: bool) {
     if want is .Some(d) {
         if d.at is .Some(p) { to = hypoland.geom.Rect { x: p.x, y: p.y, w: size.x, h: size.y } }
     }
-    s.windows[k].box = fit(to, area, s.config.border_size.to_f64(), s.config.new_float_onscreen).rounded()
+    // its border does not count before it is there
+    let border = if opens { 0.0 } else { s.border_of(k) }
+    s.windows[k].box = fit(to, area, border, s.config.new_float_onscreen).rounded()
     s.windows[k].last_box = .Some(s.windows[k].box)
-    s.raise(id, true)
+    if opens || !unmanaged { s.raise(id, true) }
 }
 
 /// Puts a window into the tiled layout of its workspace. If its place there is too large for it, it floats.
@@ -148,6 +172,7 @@ pub fn Server.tile(mut s: Server, id: u64, opens: bool) {
     target.dragged = s.drag.dropping
     target.max = .Some(s.surfaces[s.windows[k].surface].max_size())
     s.windows[k].floating = !s.workspaces[w].tree.add(target, s.work_area(), s.config.dwindle)
+    s.windows[k].unplaced = false
     if s.windows[k].floating {
         s.workspaces[w].floats.push(id)
         s.float_new(id, opens)
@@ -194,14 +219,18 @@ pub fn Server.set_floating(mut s: Server, id: u64, floating: bool) {
         if s.windows[now].floating && s.drag.window != id { s.raise(id, true) }
     }
     s.load_told(id)
-    if mode != Cover.No { s.set_cover(id, .Some(mode), .None, false) }
+    if mode != Cover.No {
+        // X is told where it is in between, and a menu that was hidden is there again by that
+        if s.is_menu(id) { s.arrange() }
+        s.set_cover(id, .Some(mode), .None, false)
+    }
     s.arrange()
 }
 
 /// Moves a floating window to an edge of the work area: `moveTargetInDirection`.
 pub fn Server.to_edge(mut s: Server, id: u64, dir: hypoland.dwindle.Dir) {
     let .Some(k) = s.window_index(id) else { return }
-    let (r, a, b) = (s.windows[k].box, s.float_area(), s.config.border_size.to_f64())
+    let (r, a, b) = (s.windows[k].box, s.float_area(), s.border_of(k))
     match dir {
         .Left => r.x = a.x + b
         .Right => r.x = a.x + a.w - r.w - b
