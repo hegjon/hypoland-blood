@@ -520,10 +520,17 @@ priv fn Server.changes_style(s: Server, window: u64) -> bool {
     (floats && s.config.float_switch == 2) || (floats != s.windows[from].floating && s.config.float_switch != 0)
 }
 
+/// The far edge of a surface is not in it, but the pointer can be right there: `fixPosWithWlFixed`.
+priv fn before(at: f64, size: i64) -> f64 {
+    let end = size.to_f64()
+    if std.f64.abs(at - end) < 1.0 / 256.0 { end - 2.0 / 256.0 } else { at }
+}
+
 priv fn Server.motion(mut s: Server, ms: u32, h: Hit) {
     let c = s.surfaces[h.surface].client
+    let (w, height) = s.surfaces[h.surface].now.size()
     for id in s.clients[c].pointers.clone() {
-        hypoland.proto.WlPointer.send_motion(mut s.clients[c].out, id, ms, h.x, h.y)
+        hypoland.proto.WlPointer.send_motion(mut s.clients[c].out, id, ms, before(h.x, w), before(h.y, height))
         s.send_frame(c, id)
     }
 }
@@ -535,7 +542,8 @@ priv fn Server.send_frame(mut s: Server, c: u64, id: u32) {
 priv fn Server.enter_pointer(mut s: Server, id: u32, i: u64, x: f64, y: f64) {
     let c = s.surfaces[i].client
     let serial = s.next_serial()
-    hypoland.proto.WlPointer.send_enter(mut s.clients[c].out, id, serial, s.surfaces[i].id, x, y)
+    let (w, h) = s.surfaces[i].now.size()
+    hypoland.proto.WlPointer.send_enter(mut s.clients[c].out, id, serial, s.surfaces[i].id, before(x, w), before(y, h))
 }
 
 /// Moves the pointer from one surface to another.

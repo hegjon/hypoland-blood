@@ -105,7 +105,7 @@ pub fn finish(mut out: Vec<u8>, at: u64, opcode: u32) {
 
 pub fn put_i32(mut out: Vec<u8>, v: i32) { out.push_u32_le(unsigned(v)) }
 
-pub fn put_fixed(mut out: Vec<u8>, v: f64) { put_i32(mut out, (v * 256.0).to_i32()) }
+pub fn put_fixed(mut out: Vec<u8>, v: f64) { put_i32(mut out, std.f64.round(v * 256.0).to_i32()) }
 
 pub fn put_str(mut out: Vec<u8>, s: str) {
     let n = s.len() + 1
