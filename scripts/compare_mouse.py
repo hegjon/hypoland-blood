@@ -30,7 +30,7 @@ def config(rng):
         smart_resizing = {pick("true", "false")}, precise_mouse_move = {pick("false", "true")} }},
     input = {{ follow_mouse = {pick(1, 0, 2, 3)}, float_switch_override_focus = {pick(1, 0, 2)} }},
     misc = {{ float_force_onscreen = {pick(0, 1, 2)}, on_focus_under_fullscreen = {pick(2, 0, 1)} }},
-    binds = {{ movefocus_cycles_fullscreen = {pick("false", "true")}, drag_threshold = {pick(0, 30)}, drag_center_window = {pick("true", "false")} }},
+    binds = {{ movefocus_cycles_fullscreen = {pick("false", "true")}, allow_pin_fullscreen = {pick("false", "true")}, drag_threshold = {pick(0, 30)}, drag_center_window = {pick("true", "false")} }},
 }})
 hl.bind("mouse:{MOVE}", hl.dsp.window.drag())
 hl.bind("mouse:{RESIZE}", hl.dsp.window.resize({ratio}))
@@ -113,7 +113,7 @@ def run(ref, port, seed, steps, size):
     sides = ref, port
     compare.begin(sides, size)
     mice = [Pointer(s, size) for s in sides]
-    history, held, count, moved = [], [], 0, 0
+    history, held, count, moved, pinned = [], [], 0, 0, 0
     a, b = compare.settle(ref, port, 0)
     for _ in range(steps):
         if rng.random() < 0.5:
@@ -134,6 +134,9 @@ def run(ref, port, seed, steps, size):
         if code and ("last = true" in code or compare.is_odd(code, a)):
             continue
         if code and is_glitch(code, a, held):
+            continue
+        if code and "follow = false" in code and "pinned" in a[0].get(a[1], ()):
+            # it can not be dragged when it is back: see compare.adrift
             continue
         # for half a second after a movement some dispatchers count as another one: not near the end of that
         if 0.2 < time.time() - moved < 0.6:
@@ -157,7 +160,8 @@ def run(ref, port, seed, steps, size):
         if a != b:
             show(seed, history, before, a, b)
             return False
-    print(f"seed {seed}: the same through {len(history)} steps, {count} windows opened")
+        pinned += compare.pins(a)[1]
+    print(f"seed {seed}: the same through {len(history)} steps, {count} windows opened, {pinned} with a pinned window among others")
     return True
 
 

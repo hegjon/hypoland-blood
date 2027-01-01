@@ -28,7 +28,7 @@ CONFIG = """hl.config({
 """
 # what happens to a window that covers the others when one of those gets the focus
 FULLSCREEN = """hl.config({
-    misc = { on_focus_under_fullscreen = %d }, binds = { movefocus_cycles_fullscreen = %s },
+    misc = { on_focus_under_fullscreen = %d }, binds = { movefocus_cycles_fullscreen = %s, allow_pin_fullscreen = %s },
 })
 """
 REF_ONLY = """hl.monitor({ output = "", mode = "preferred", position = "0x0", scale = "1" })
@@ -85,7 +85,8 @@ class Side:
             modes = c["fullscreen"], c["fullscreenClient"]
             windows[c["title"]] = (
                 c["workspace"]["id"], *c["at"], *c["size"], *["floating"] * c["floating"], *["fullscreen %d %d" % modes] * any(modes),
-                *["covered"] * (not c["acceptsInput"]), *["under"] * (not c["allowedOverFullscreen"]))
+                *["covered"] * (not c["acceptsInput"]), *["under"] * (not c["allowedOverFullscreen"]),
+                *["pinned"] * c["pinned"], *["pinned again later"] * c["pinFullscreened"], *["unseen"] * (not c["visible"]))
         order = [c["title"] for c in clients]
         return windows, self.json("activewindow").get("title"), self.json("activeworkspace")["id"], self.ctl("cursorpos"), order
 
@@ -135,16 +136,20 @@ def begin(sides, size):
 def step(rng, windows, size):
     """One random action: ("open", None) or ("dispatch", code)."""
     direction = rng.choice(["left", "right", "up", "down"])
+    floats = sorted(title for title, w in windows.items() if "floating" in w)
+    none_pinned = not any("pinned" in w for w in windows.values())
     kinds = {
         "open": 6 if len(windows) < MAX_WINDOWS else 0,
         "close": 2 if windows else 0,
         "point": 3, "focus": 5, "swap": 3, "move": 3, "layout": 8, "show": 1, "send": 1,
         "resize": 3, "cycle": 2, "order": 1, "relative": 2, "last": 2, "monitor": 1,
-        "float": 5, "place": 3, "nudge": 2, "center": 1, "size": 1, "full": 5, "modes": 1,
+        "float": 5, "place": 3, "nudge": 2, "center": 1, "size": 1, "full": 5, "modes": 1, "pin": 12 if floats and none_pinned else 2,
     }
     kind = rng.choices(list(kinds), kinds.values())[0]
     if kind == "open":
         return "open", None
+    if kind == "pin" and floats and none_pinned:
+        return "dispatch", f'hl.dsp.window.pin({{ window = "title:{rng.choice(floats)}" }})'
     if kind == "layout":
         message = rng.choice([
             "togglesplit", "swapsplit", "rotatesplit", f"rotatesplit {rng.choice([90, 180, 270, -90])}", "movetoroot",
@@ -165,6 +170,7 @@ def step(rng, windows, size):
         "place": f"hl.dsp.window.move({{ x = {rng.randrange(-100, size[0])}, y = {rng.randrange(-100, size[1])} }})",
         "nudge": f"hl.dsp.window.move({{ x = {rng.randrange(-90, 91, 45)}, y = {rng.randrange(-90, 91, 45)}, relative = true }})",
         "center": "hl.dsp.window.center()",
+        "pin": f"hl.dsp.window.pin({{ {rng.choice(['', '', '', 'action = \"enable\"', 'action = \"disable\"'])} }})",
         "full": "hl.dsp.window.fullscreen({ %s })" % ", ".join(
             [f'mode = "{rng.choice(["fullscreen", "maximized"])}"'] + rng.choice([[], [], ['action = "set"'], ['action = "unset"']])
             + rng.choice([[], [], ["layout_aware = false"]])),
@@ -181,12 +187,39 @@ def step(rng, windows, size):
 
 def is_odd(code, state):
     """Whether a step is a swap of a floating window with a tiled one that covers the workspace. Hypoland 0.4.0 leaves the
-    workspace covered by a window that is not fullscreen after that, until it closes."""
+    workspace covered by a window that is not fullscreen after that, until it closes. Or whether it tiles a pinned window
+    below a fullscreen one, which 0.4.0 then still says is visible and takes input."""
     windows, active, workspace = state[:3]
-    if not code or "window.swap" not in code or active not in windows:
+    if not code or not ("window.swap" in code or "window.float(" in code) or active not in windows:
         return False
     covers = lambda w: w[0] == workspace and any(str(x).startswith("fullscreen") and x[11] != "0" for x in w[5:])
+    if "pinned" in windows[active] or ("window.swap" in code and any("pinned" in w for w in windows.values())):
+        return any(covers(w) for w in windows.values())
+    if "window.swap" not in code:
+        return False
     return any(covers(w) and ("floating" in w) != ("floating" in windows[active]) for w in windows.values())
+
+
+def adrift(before, after, known):
+    """Pinned windows that came here from a hidden workspace by getting the focus. Hypoland 0.4.0 leaves them in the layout
+    of the workspace they were on, which may be gone, until the workspace changes: they can not be dragged, fullscreen
+    or placed then, and it crashes when one is tiled."""
+    if before[2] != after[2]:
+        return set()
+    came = {t for t, w in before[0].items() if "pinned" in w and w[0] != before[2]}
+    return {t for t, w in after[0].items() if t in known | came and "pinned" in w and w[0] == after[2]}
+
+
+def needs_layout(code, active, lost):
+    """Whether a step asks for what does not work with those: for any window, or only for one that is such itself."""
+    places = ("window.center(", "window.resize(", "window.move({ x") if active in lost else ()
+    return any(x in code for x in ("window.float(", "window.fullscreen", "window.swap(", "window.move({ direction", *places))
+
+
+def pins(state):
+    """Whether something is pinned, and whether it is so next to others, to see what the steps get to."""
+    there = ["pinned" in w for w in state[0].values()]
+    return any(there), any(there) and not all(there)
 
 
 def settle(ref, port, count=None):
@@ -203,13 +236,13 @@ def settle(ref, port, count=None):
 
 def run(ref, port, seed, steps, size):
     rng = random.Random(seed)
-    history, count, skipped, closed, differs = [], 0, 0, False, False
+    history, count, skipped, closed, differs, pinned, lost = [], 0, 0, False, False, 0, set()
     begin((ref, port), size)
     a, b = settle(ref, port, 0)
     for _ in range(steps):
         before = a
         kind, code = step(rng, a[0], size)
-        if is_odd(code, a):
+        if is_odd(code, a) or (lost and code and needs_layout(code, a[1], lost)):
             skipped += 1
             continue
         if code and "last = true" in code and closed:
@@ -244,7 +277,10 @@ def run(ref, port, seed, steps, size):
             print(f"  focus: ref {a[1]} port {b[1]}; workspace: ref {a[2]} port {b[2]}; pointer: ref {a[3]} port {b[3]}")
             print(f"  from the bottom to the top: ref {a[4]} port {b[4]}")
             return False
-    print(f"seed {seed}: the same through {len(history)} steps, {count} windows opened, {skipped} steps left out")
+        pinned += pins(a)[1]
+        lost = adrift(before, a, lost)
+    print(f"seed {seed}: the same through {len(history)} steps, {count} windows opened, {skipped} steps left out, "
+          f"{pinned} with a pinned window among others")
     return True
 
 
@@ -264,7 +300,7 @@ def main():
     for seed in range(o.first, o.first + o.seeds):
         bools = ["true", "false"]
         config = CONFIG % ((2, 0, 1)[seed // 2 % 3], bools[seed % 2], bools[seed % 7 != 6])
-        config += FULLSCREEN % ((2, 2, 1, 0)[seed // 3 % 4], bools[seed % 5 != 4])
+        config += FULLSCREEN % ((2, 2, 1, 0)[seed // 3 % 4], bools[seed % 5 != 4], bools[seed % 2])
         files = pathlib.Path(os.environ["XDG_RUNTIME_DIR"]) / "hl-config"
         files.mkdir(exist_ok=True)
         (files / "ref.lua").write_text(config + REF_ONLY)

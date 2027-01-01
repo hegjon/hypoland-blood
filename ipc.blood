@@ -319,7 +319,10 @@ priv fn client(s: hypoland.server.Server, i: u64) -> Client {
         size: [r.w.to_i64(), r.h.to_i64()]
         workspace: Ref { id: ws, name: "$ws" }
         floating: s.windows[i].floating
+        visible: !s.is_blocked(i)
         accepts_input: !s.is_blocked(i)
+        pinned: s.surfaces[surface].pinned
+        pin_fullscreened: s.surfaces[surface].pin_full
         fullscreen: s.windows[i].cover.number()
         fullscreen_client: s.windows[i].told.number()
         fullscreen_handler: "default"
@@ -334,14 +337,17 @@ priv fn client(s: hypoland.server.Server, i: u64) -> Client {
     }
 }
 
+priv fn bit(x: bool) -> u32 { if x { 1 } else { 0 } }
+
 priv fn client_text(c: Client) -> str {
     std.text.join([
-        "Window ${c.stable_id} -> ${c.title}:", "mapped: 1", "hidden: 0", "visible: 1", "acceptsInput: ${if c.accepts_input { 1u32 } else { 0u32 }}"
+        "Window ${c.stable_id} -> ${c.title}:", "mapped: 1", "hidden: 0", "visible: ${bit(c.visible)}", "acceptsInput: ${bit(c.accepts_input)}"
         "at: ${c.at[0]},${c.at[1]}", "size: ${c.size[0]},${c.size[1]}", "workspace: ${c.workspace.id} (${c.workspace.name})"
-        "floating: ${if c.floating { 1u32 } else { 0u32 }}", "monitor: 0", "class: ${c.class}", "title: ${c.title}", "initialClass: ${c.initial_class}"
-        "initialTitle: ${c.initial_title}", "pid: ${c.pid}", "xwayland: 0", "pinned: 0", "pinFullscreened: 0", "fullscreen: ${c.fullscreen}"
+        "floating: ${bit(c.floating)}", "monitor: 0", "class: ${c.class}", "title: ${c.title}", "initialClass: ${c.initial_class}"
+        "initialTitle: ${c.initial_title}", "pid: ${c.pid}", "xwayland: 0", "pinned: ${bit(c.pinned)}"
+        "pinFullscreened: ${bit(c.pin_fullscreened)}", "fullscreen: ${c.fullscreen}"
         "fullscreenClient: ${c.fullscreen_client}", "fullscreenHandler: ${c.fullscreen_handler}"
-        "allowedOverFullscreen: ${if c.allowed_over_fullscreen { 1u32 } else { 0u32 }}", "grouped: 0", "tags: ", "swallowing: 0"
+        "allowedOverFullscreen: ${bit(c.allowed_over_fullscreen)}", "grouped: 0", "tags: ", "swallowing: 0"
         "focusHistoryID: ${c.recent}", "inhibitingIdle: 0", "xdgTag: ", "xdgDescription: ", "contentType: none"
         "tearingHint: 0", "stableID: ${c.stable_id}\n\n"
     ], "\n\t")
@@ -560,16 +566,16 @@ pub fn dispatch(mut s: hypoland.server.Server, c: hypoland.call.Call) -> str nee
         "hl.dsp.window.float" => {
             let .Some(id) = window else { return OK }
             let .Some(i) = s.window_index(id) else { return OK }
-            let want = match c.get("action") ?? "" {
-                "enable" | "on" => true
-                "disable" | "off" => false
-                _ => !s.windows[i].floating
-            }
+            let want = wanted(c) ?? !s.windows[i].floating
             if want == s.windows[i].floating { return OK }
             let _ = s.end_drag()
             // the end of that may have tiled it, and C++ takes the opposite of what it is by now
             if s.window_index(id) is .Some(now) { s.set_floating(id, !s.windows[now].floating) }
             OK
+        }
+        "hl.dsp.window.pin" => {
+            let .Some(id) = window else { return OK }
+            if s.pin(id, wanted(c)) { OK } else { "warning: Window does not qualify to be pinned" }
         }
         "hl.dsp.window.center" => {
             let .Some(id) = window else { return "info: No floating window found" }
@@ -620,6 +626,15 @@ priv fn action_of(c: hypoland.call.Call, usual: Action) -> Option<Action> {
         "toggle" => .Some(Action.Toggle)
         "set" => .Some(Action.Set)
         "unset" => .Some(Action.Unset)
+        _ => .None
+    }
+}
+
+/// Whether something is to be on or off, or the opposite of what it is: `parseToggleStr`.
+priv fn wanted(c: hypoland.call.Call) -> Option<bool> {
+    match c.get("action") ?? "" {
+        "enable" | "on" => .Some(true)
+        "disable" | "off" => .Some(false)
         _ => .None
     }
 }

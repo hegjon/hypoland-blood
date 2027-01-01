@@ -39,7 +39,7 @@ pub fn Server.cover_on(s: Server, workspace: i64) -> Cover {
 
 /// Whether a window is hidden by the one that covers its workspace, and then does not get input: `isBlockedByFullscreen`.
 pub fn Server.is_blocked(s: Server, k: u64) -> bool {
-    if s.windows[k].over { return false }
+    if s.windows[k].over || s.is_pinned(k) { return false }
     let .Some(id) = s.covering(s.windows[k].workspace) else { return false }
     id != s.windows[k].id
 }
@@ -70,6 +70,19 @@ pub fn Server.set_cover(mut s: Server, id: u64, internal: Option<Cover>, client:
     if sync {
         if to != tell { changed = true }
         if internal.is_some() && client.is_none() { tell = to } else { to = tell }
+    }
+    let i = s.windows[k].surface
+    if s.surfaces[i].pinned || s.surfaces[i].pin_full {
+        if !s.config.pin_fullscreen {
+            // it stays as it is
+            if sync { changed = false } else { to = Cover.No }
+        } else if s.surfaces[i].pinned && !s.surfaces[i].pin_full && was == Cover.No {
+            s.surfaces[i].pinned = false
+            s.surfaces[i].pin_full = true
+        } else if !s.surfaces[i].pinned && was != Cover.No && to == Cover.No {
+            s.surfaces[i].pinned = true
+            s.surfaces[i].pin_full = false
+        }
     }
     if changed {
         if s.window_index(id) is .Some(n) {
@@ -120,6 +133,7 @@ priv fn Server.cover(mut s: Server, id: u64, to: Cover, aware: bool) {
     }
     for n in 0..s.windows.len() {
         if s.windows[n].workspace != home || (s.windows[n].cover != Cover.No && s.windows[n].floating == floating) { continue }
+        if s.is_pinned(n) { continue }
         s.windows[n].over = !any
     }
     for n in 0..s.layers.len() { s.layers[n].above = false }

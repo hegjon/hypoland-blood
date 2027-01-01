@@ -1,0 +1,56 @@
+/// Pinned windows: they float, are above all others, and stay on the screen when the workspace changes. Whether a window is
+/// pinned belongs to its toplevel, as in the C++, so it is still so if that closes its window and opens it again.
+namespace hypoland.server
+
+pub fn Server.is_pinned(s: Server, k: u64) -> bool { s.surfaces[s.windows[k].surface].pinned }
+
+/// Takes a window to another workspace, where a floating one keeps its place: `assignToSpace`. Its mode stays behind.
+pub fn Server.assign(mut s: Server, id: u64, to: i64) {
+    let .Some(k) = s.window_index(id) else { return }
+    let from = s.windows[k].workspace
+    if from == to { return }
+    s.keep_told(k)
+    s.windows[k].cover = Cover.No
+    if s.windows[k].floating {
+        s.lift(id)
+        let w = s.workspace(to)
+        s.windows[k].workspace = to
+        s.windows[k].last_box = .Some(s.windows[k].box)
+        s.workspaces[w].floats.push(id)
+    } else {
+        let area = s.work_area()
+        if s.workspace_index(from) is .Some(w) { let _ = s.workspaces[w].tree.remove(id, area, s.config.dwindle) }
+        let _ = s.workspace(to)
+        s.windows[k].workspace = to
+        s.tile(id, false)
+    }
+    s.load_told(id)
+}
+
+/// Pins a window or lets it go, or the opposite of what it is. Only one that floats and does not cover its workspace can be.
+pub fn Server.pin(mut s: Server, id: u64, want: Option<bool>) -> bool {
+    let .Some(k) = s.window_index(id) else { return false }
+    if !s.windows[k].floating || s.windows[k].cover != Cover.No { return false }
+    let was = s.is_pinned(k)
+    let on = want ?? !was
+    if on == was { return true }
+    s.surfaces[s.windows[k].surface].pinned = on
+    s.assign(id, s.active)
+    // one that is below a fullscreen window now can not have the focus: `onInputBlockStateUpdated`
+    if s.current == id {
+        if s.window_index(id) is .Some(n) { if s.is_blocked(n) { s.unfocus() } }
+    }
+    let under = s.window_at(s.pointer, 0, false) ?? 0
+    let w = s.workspace(s.active)
+    s.workspaces[w].last = under
+    s.drop_empty()
+    s.arrange()
+    true
+}
+
+/// Those that are pinned come along when the workspace changes.
+pub fn Server.take_pinned(mut s: Server, from: i64, to: i64) {
+    let along: Vec<u64> = []
+    for k in 0..s.windows.len() { if s.windows[k].workspace == from && s.is_pinned(k) { along.push(s.windows[k].id) } }
+    for id in along { s.assign(id, to) }
+}

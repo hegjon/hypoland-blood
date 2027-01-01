@@ -192,6 +192,11 @@ pub struct Surface {
     pub above: Option<u64> = Option.None
     /// It asked to be fullscreen before it had a window.
     pub wants_cover: Option<Cover> = Option.None
+    /// Of a toplevel, also while it has no window: pinned, pinned again when it is not fullscreen any more, and whether its
+    /// window floated when it closed.
+    pub pinned: bool = false
+    pub pin_full: bool = false
+    pub floated: bool = false
     pub version: u32 = 0
     pub configured: bool = false
     pub title: str = ""
@@ -310,6 +315,8 @@ pub struct Config {
     /// `binds:movefocus_cycles_fullscreen` and `layers:allow_new_top_layers_over_existing_fullscreen`
     pub full_cycle: bool = false
     pub new_top_over: bool = true
+    /// `binds:allow_pin_fullscreen`
+    pub pin_fullscreen: bool = false
     /// `binds:drag_center_window`
     pub drag_center: bool = true
     /// The corner that moves when a floating window is resized, clockwise from 1 at the top left, 0 for the nearest.
@@ -676,7 +683,8 @@ pub fn Server.map(mut s: Server, i: u64, ms: u32) {
     }
     let id = s.next_window
     s.next_window += 1
-    let floating = s.surfaces[i].wants_to_float()
+    let floating = s.surfaces[i].wants_to_float() || s.surfaces[i].floated
+    if !floating { s.surfaces[i].pinned = false }
     let w = s.workspace(s.active)
     let size = if s.desired(i) is .Some(d) { d.size } else { hypoland.geom.Point {} }
     s.windows.push(Window {
@@ -728,7 +736,9 @@ pub fn Server.map(mut s: Server, i: u64, ms: u32) {
 /// Closes a window. The focus goes to the one nearest to where it was.
 pub fn Server.unmap(mut s: Server, i: u64) {
     if s.current != 0 && s.current == s.surfaces[i].window { s.release_buttons(s.seat.now) }
-    if s.surfaces[i].window != 0 { s.set_cover(s.surfaces[i].window, .Some(Cover.No), .Some(Cover.No), false) }
+    if s.window_index(s.surfaces[i].window) is .Some(k) {
+        if s.windows[k].cover != Cover.No { s.set_cover(s.surfaces[i].window, .Some(Cover.No), .Some(Cover.No), false) }
+    }
     // it goes back to where it was dragged from first, and that decides which one is next
     if s.drag.window != 0 && s.drag.window == s.surfaces[i].window { let _ = s.end_drag() }
     s.popups.retain { k => k != i }
@@ -737,9 +747,11 @@ pub fn Server.unmap(mut s: Server, i: u64) {
     if s.surfaces[i].role is .Subsurface && !s.surfaces[i].now.is_empty() { s.simulate_later() }
     let id = s.surfaces[i].window
     if id == 0 { return }
+    if s.window_index(id) is .Some(k) { s.surfaces[i].floated = s.windows[k].floating }
     s.leave_output(i)
     s.surfaces[i].window = 0
     let area = s.work_area()
+    let home = if s.window_index(id) is .Some(k) { s.windows[k].workspace } else { s.active }
     let next: Option<u64> = .None
     for w in 0..s.workspaces.len() {
         if s.workspaces[w].floats.contains(id) {
@@ -763,7 +775,12 @@ pub fn Server.unmap(mut s: Server, i: u64) {
     s.history.retain { h => h != id }
     if s.current == id {
         s.current = 0
-        if next is .Some(n) { s.focus(n) }
+        if next is .Some(n) {
+            s.focus(n)
+        } else if !s.windows.any({ w => w.workspace == home }) {
+            // a pinned one can be under the pointer, from another workspace
+            s.refocus(s.seat.now)
+        }
         s.point_at_focused()
     }
     s.drop_empty()
@@ -778,7 +795,7 @@ pub fn Server.workspace(mut s: Server, id: i64) -> u64 {
 }
 
 /// Workspaces exist while they are shown or have windows.
-priv fn Server.drop_empty(mut s: Server) {
+pub fn Server.drop_empty(mut s: Server) {
     let active = s.active
     s.workspaces.retain { w => w.id == active || !w.tree.order.is_empty() || !w.floats.is_empty() }
     for k in 0..s.windows.len() {
@@ -804,14 +821,22 @@ priv fn Server.show_workspace(mut s: Server, id: i64) {
     s.release_buttons(s.seat.now)
     s.former = s.active
     s.active = id
-    // a layer keeps the keyboard only if no window had the focus: `rawWindowFocus`
-    if s.current != 0 && !s.is_keyboard_taken() {
-        s.current = 0
-        s.seat.layer = .None
+    s.take_pinned(s.former, id)
+    // a pinned window keeps the focus
+    let stays = if s.window_index(s.current) is .Some(k) { s.is_pinned(k) } else { false }
+    if !stays {
+        let next = s.covering(id)
+        if next.is_none() { next = s.candidate(id) }
+        // a layer keeps the keyboard only if no window had the focus: `rawWindowFocus`
+        if s.current != 0 && !s.is_keyboard_taken() {
+            s.note_last(s.current)
+            s.current = 0
+            s.seat.layer = .None
+        }
+        if next is .Some(w) { s.focus(w) }
     }
-    let next = s.covering(id)
-    if next.is_none() { next = s.candidate(id) }
-    if next is .Some(w) { s.focus(w) }
+    // what opened over a fullscreen window is not above it any more
+    for n in 0..s.layers.len() { s.layers[n].above = false }
     s.drop_empty()
     s.arrange()
 }
@@ -829,14 +854,24 @@ pub fn Server.focus_raw(mut s: Server, id: u64) {
         s.arrange()
         return
     }
+    let was = s.current
     s.seat.layer = .None
     s.seat.mute = false
-    let to = s.windows[i].workspace
+    if s.is_pinned(i) && s.windows[i].workspace != s.active {
+        s.assign(id, s.active)
+        // the one it was on can have been its last
+        s.drop_empty()
+    }
+    let to = if s.window_index(id) is .Some(k) { s.windows[k].workspace } else { s.active }
     let w = s.workspace(to)
     s.workspaces[w].last = id
     if to != s.active {
         s.show_workspace(to)
         return
+    }
+    if was != id {
+        s.note_last(was)
+        s.note_last(id)
     }
     s.current = id
     s.history.retain { h => h != id }
@@ -846,9 +881,18 @@ pub fn Server.focus_raw(mut s: Server, id: u64) {
     if s.config.follow_mouse == 0 { s.point_at_focused() }
 }
 
+/// What gets or loses the focus is the last one that had it on its workspace, but not a pinned one: `activateWindow`.
+priv fn Server.note_last(mut s: Server, id: u64) {
+    let .Some(k) = s.window_index(id) else { return }
+    if s.is_pinned(k) { return }
+    let w = s.workspace(s.windows[k].workspace)
+    s.workspaces[w].last = id
+}
+
 /// Takes the focus from the window that has it, if layers let it go.
 pub fn Server.unfocus(mut s: Server) {
     if s.current == 0 || s.is_keyboard_taken() { return }
+    s.note_last(s.current)
     s.current = 0
     s.seat.layer = .None
     s.arrange()
@@ -897,30 +941,16 @@ pub fn Server.send_to(mut s: Server, id: u64, to: i64, follow: bool) {
     let .Some(i) = s.window_index(id) else { return }
     let from = s.windows[i].workspace
     if from == to { return }
-    let area = s.work_area()
     let was = s.windows[i].rect.middle()
     let mode = s.windows[i].cover
     if mode != Cover.No { s.set_cover(id, .Some(Cover.No), .None, false) }
-    s.keep_told(i)
     if s.desired(s.windows[i].surface) is .Some(d) { s.windows[i].float_size = d.size }
-    let w = 0u64
-    if s.windows[i].floating {
-        // it keeps its place
-        s.lift(id)
-        w = s.workspace(to)
-        s.windows[i].workspace = to
-        s.windows[i].last_box = .Some(s.windows[i].box)
-        s.workspaces[w].floats.push(id)
-    } else {
-        if s.workspace_index(from) is .Some(k) { let _ = s.workspaces[k].tree.remove(id, area, s.config.dwindle) }
-        w = s.workspace(to)
-        s.windows[i].workspace = to
-        s.tile(id, false)
-    }
-    s.load_told(id)
+    s.assign(id, to)
     if mode != Cover.No { s.set_cover(id, .Some(mode), .None, false) }
 
     if follow {
+        // the mode is set again, which a pinned window takes for the start of fullscreen
+        s.set_cover(id, .Some(mode), .None, false)
         let first = s.first_on(from) ?? 0
         if s.workspace_index(from) is .Some(k) { s.workspaces[k].last = first }
         s.show_workspace(to)
@@ -929,7 +959,7 @@ pub fn Server.send_to(mut s: Server, id: u64, to: i64, follow: bool) {
         s.warp(id)
     } else if s.current == id {
         s.current = 0
-        s.workspaces[w].last = id
+        s.note_last(id)
         s.focus(s.window_at(was, id, true) ?? s.first_on(from) ?? 0)
     }
     s.drop_empty()
@@ -1098,6 +1128,8 @@ priv fn Server.trade(mut s: Server, a: u64, b: u64) {
     let (up, down) = if s.windows[i].floating { (i, k) } else { (k, i) }
     let (floats, tiled) = (s.windows[up].id, s.windows[down].id)
     let .Some(w) = s.workspace_index(s.windows[up].workspace) else { return }
+    s.surfaces[s.windows[up].surface].pinned = false
+    s.surfaces[s.windows[down].surface].pinned = false
     s.keep_told(up)
     s.keep_told(down)
     s.workspaces[w].tree.swap_windows(floats, tiled)
@@ -1256,11 +1288,22 @@ pub fn Server.scene(s: Server) -> Vec<hypoland.render.Op> {
     }
     for i in 0..s.windows.len() {
         if s.windows[i].workspace != s.active || !s.windows[i].floating { continue }
+        if s.is_pinned(i) { continue }
         s.draw_window(mut ops, i)
         s.draw_popups(mut ops, i)
     }
+    s.draw_pinned(mut ops)
     s.draw_top(mut ops)
     ops
+}
+
+/// Pinned windows are above all others, on whatever workspace they are.
+priv fn Server.draw_pinned(s: Server, mut ops: Vec<hypoland.render.Op>) {
+    for i in 0..s.windows.len() {
+        if !s.windows[i].floating || !s.is_pinned(i) { continue }
+        s.draw_window(mut ops, i)
+        s.draw_popups(mut ops, i)
+    }
 }
 
 /// The rest of a workspace that a window covers: that one, what floats above it, and layers, of which those that were at
@@ -1275,6 +1318,8 @@ priv fn Server.draw_covered(s: Server, mut ops: Vec<hypoland.render.Op>, top: u6
         s.draw_window(mut ops, i)
         s.draw_popups(mut ops, i)
     }
+    // the C++ draws those of this workspace twice, which shows if one can be seen through
+    s.draw_pinned(mut ops)
     s.draw_top(mut ops)
 }
 
@@ -1362,7 +1407,7 @@ pub fn Server.is_shown(s: Server, i: u64) -> bool {
     let root = s.root_of(i)
     if s.layer_index(root) is .Some(k) { return s.layers[k].mapped }
     let .Some(w) = s.window_index(s.surfaces[root].window) else { return false }
-    s.windows[w].workspace == s.active
+    s.windows[w].workspace == s.active || (s.windows[w].floating && s.is_pinned(w))
 }
 
 priv fn draw_tree(mut ops: Vec<hypoland.render.Op>, surfaces: Vec<Surface>, i: u64, x: i64, y: i64, clip: hypoland.render.Clip) {

@@ -20,6 +20,8 @@ Quickshell code is not ported, only used as a client. README.md lists which file
 - `scripts/cursor.py` after a change to `cursor.blood` or to how frames are drawn.
 - `scripts/edid.py` after a change to `edid.blood`.
 - `scripts/floating.py` after a change to `floating.blood`.
+- `scripts/pinned.py` after a change to `pinned.blood` or the focus, and `scripts/compare_pinned.py` on a lab machine. A dialog stays
+  pinned when its parent is not any more: that is what Hypoland does.
 - `scripts/binds.py` after a change to `keys.blood` or `seat.blood`, and `scripts/compare_binds.py` on a lab machine.
 - `scripts/lua.py` after a change to `script.blood`, `prelude.blood` or `config.blood`. Never load a real config
   in a live session: it starts programs. A container without network will do.

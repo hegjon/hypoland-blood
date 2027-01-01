@@ -168,6 +168,7 @@ pub fn Server.set_floating(mut s: Server, id: u64, floating: bool) {
     if s.windows[k].floating == floating { return }
     let mode = s.windows[k].cover
     if mode != Cover.No { s.set_cover(id, .Some(Cover.No), .None, false) }
+    s.surfaces[s.windows[k].surface].pinned = false
     s.keep_told(k)
     if !floating {
         s.lift(id)

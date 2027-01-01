@@ -165,7 +165,7 @@ def main():
     assert s.windows() == {"three": (21, 21, 1238, 678)}, s.windows()
     print("ok close and kill")
 
-    assert "is not ported" in s.ctl("dispatch", "hl.dsp.window.pin()")
+    assert "is not ported" in s.ctl("dispatch", "hl.dsp.window.pseudo()")
     assert s.ctl("dispatch", "workspace 2").startswith("error:")
     assert s.ctl("--batch", "version ; splash").count("\n\n\n") == 1
     print("ok errors and batches")

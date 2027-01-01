@@ -222,15 +222,9 @@ pub fn Server.drag_on(mut s: Server) {
 
     // it is on the workspace that is shown
     if s.windows[k].floating && s.windows[k].workspace != s.active {
-        if s.workspace_index(s.windows[k].workspace) is .Some(w) { s.workspaces[w].floats.retain { f => f != id } }
         // it comes along without its mode, which stays with the layout there, and keeps its place
-        s.keep_told(k)
-        s.windows[k].cover = Cover.No
-        s.windows[k].last_box = .None
-        s.windows[k].workspace = s.active
-        s.load_told(id)
-        let w = s.workspace(s.active)
-        s.workspaces[w].floats.push(id)
+        s.assign(id, s.active)
+        if !s.is_pinned(k) { s.windows[k].last_box = .None }
     }
     s.arrange()
 }
@@ -313,7 +307,8 @@ priv fn Server.snapped(s: Server, id: u64, r: hypoland.geom.Rect, e: hypoland.dw
     if o.window_gap > 0.0 {
         let g = if o.respect_gaps { 2.0 * s.config.gaps_in } else { 0.0 }
         for w in s.windows {
-            if w.id == id || w.workspace != home || (!w.over && s.covering(home).is_some()) { continue }
+            if w.id == id || w.workspace != home { continue }
+            if !w.over && !s.surfaces[w.surface].pinned && s.covering(home).is_some() { continue }
             let box = w.rect.grown(b)
             // the first edge goes to the last one of the other window, and the other way round
             let ox = Span { a: box.x + box.w + g, b: box.x - g }

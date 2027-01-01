@@ -911,6 +911,9 @@ priv fn Server.reset_role(mut s: Server, i: u64) {
     s.surfaces[i].limits = Limits {}
     s.surfaces[i].next_limits = Limits {}
     s.surfaces[i].above = .None
+    s.surfaces[i].pinned = false
+    s.surfaces[i].pin_full = false
+    s.surfaces[i].floated = false
     for k in 0..s.surfaces.len() {
         if s.surfaces[k].above == .Some(i) { s.surfaces[k].above = .None }
     }
@@ -956,6 +959,8 @@ priv fn Server.set_above(mut s: Server, c: u64, id: u32, i: u64, parent: u32) fa
         up = s.surfaces[k].above
     }
     s.surfaces[i].above = above
+    // only now: what becomes of its parent later does not change whether it is pinned
+    if above is .Some(p) { if s.surfaces[p].pinned { s.surfaces[i].pinned = true } }
 }
 
 priv fn Server.on_toplevel(mut s: Server, c: u64, id: u32, i: u64, q: hypoland.proto.XdgToplevel) fails { ProtoError } {
@@ -1002,7 +1007,7 @@ priv fn Server.commit_toplevel(mut s: Server, i: u64, ms: u32) {
         if s.surfaces[i].version >= 5 {
             hypoland.proto.XdgToplevel.send_wm_capabilities(mut s.clients[c].out, s.surfaces[i].role_object, [])
         }
-        let size = if s.surfaces[i].wants_to_float() { hypoland.geom.Point {} } else { s.predict() }
+        let size = if s.surfaces[i].wants_to_float() || s.surfaces[i].floated { hypoland.geom.Point {} } else { s.predict() }
         s.configure(i, size.x.to_i64(), size.y.to_i64(), false)
     } else if s.surfaces[i].window == 0 && !empty {
         s.map(i, ms)

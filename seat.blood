@@ -382,12 +382,18 @@ priv fn Server.popup_at(s: Server, id: u64, p: hypoland.geom.Point) -> Option<Hi
 /// The window at a point, with its border and popups: `windowAt`. One can be left out, and those that float.
 pub fn Server.window_at(s: Server, p: hypoland.geom.Point, skip: u64, floats: bool) -> Option<u64> {
     let border = s.config.border_size.to_f64()
-    let n = if floats { s.windows.len() } else { 0u64 }
-    while n > 0 {
-        n -= 1
-        let id = s.windows[n].id
-        if !s.windows[n].floating || s.windows[n].workspace != s.active || id == skip || s.is_blocked(n) { continue }
-        if s.windows[n].rect.grown(border).holds(p) || s.popup_at(id, p).is_some() { return .Some(id) }
+    let covered = s.covering(s.active).is_some()
+    for pinned in [true, false] {
+        // without `floats` the pinned ones do not count, and others only if nothing covers the workspace
+        if !floats && (pinned || covered) { continue }
+        let n = s.windows.len()
+        while n > 0 {
+            n -= 1
+            let id = s.windows[n].id
+            if !s.windows[n].floating || s.is_pinned(n) != pinned || id == skip || s.is_blocked(n) { continue }
+            if !pinned && s.windows[n].workspace != s.active { continue }
+            if s.windows[n].rect.grown(border).holds(p) || s.popup_at(id, p).is_some() { return .Some(id) }
+        }
     }
     if s.covering(s.active) is .Some(top) {
         // not in the gaps around a maximized one
@@ -434,10 +440,12 @@ priv fn Server.hover(mut s: Server, ms: u32, why: Why) {
         let (x, y) = s.local(i)
         found = .Some(Hit { surface: i, x: x, y: y })
     }
-    // while a button is down, everything goes to where it was pressed
+    // while a button is down, everything goes to where it was pressed, but not the focus if that is covered by now
+    let covered = false
     if !s.seat.buttons.is_empty() && (s.current != 0 || s.seat.layer.is_some()) && s.seat.over is .Some(i) {
         let (x, y) = s.local(i)
         found = .Some(Hit { surface: i, x: x, y: y })
+        if s.window_index(s.surfaces[s.root_of(i)].window) is .Some(k) { covered = s.is_blocked(k) }
     }
     if found is .Some(h) {
         if !s.accepts(h.surface) {
@@ -471,7 +479,7 @@ priv fn Server.hover(mut s: Server, ms: u32, why: Why) {
     if !(why is .Changed) { s.seat.on_layer = window == 0 }
     let (w, height) = s.surfaces[h.surface].now.size()
     s.seat.inside = h.x >= 0.0 && h.y >= 0.0 && h.x < w.to_f64() && h.y < height.to_f64()
-    if s.drag.window != 0 && window != s.drag.window {
+    if s.drag.window != 0 && (covered || window != s.drag.window) {
         // another window does not get the focus meanwhile
         s.point_at(.Some(h.surface))
         return
@@ -483,6 +491,8 @@ priv fn Server.hover(mut s: Server, ms: u32, why: Why) {
     let follows = (why is .Moved && s.seat.moved > 0.0) || (why is .Simulated && !still)
     if window == 0 {
         s.hover_layer(h.surface, allow)
+    } else if covered {
+        // it only gets the movement
     } else if window == s.current {
         if allow && !(why is .Changed) && (follow == 1 || why is .Clicked) { s.focus_layer(.None) }
     } else {
