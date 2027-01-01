@@ -769,6 +769,7 @@ pub fn Server.focus(mut s: Server, id: u64) {
         return
     }
     s.seat.layer = .None
+    s.seat.mute = false
     let to = s.windows[i].workspace
     let w = s.workspace(to)
     s.workspaces[w].last = id

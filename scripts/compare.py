@@ -18,6 +18,8 @@ import subprocess
 import sys
 import time
 
+from wl import Client
+
 CONFIG = """hl.config({
     general = { gaps_in = 5, gaps_out = 20, border_size = 1, layout = "dwindle" },
     dwindle = { force_split = %d, preserve_split = %s, smart_split = %s },
@@ -109,8 +111,12 @@ def headless(ref, seed):
 
 
 def begin(sides, size):
-    """The same start for all: the output of the C++ one came with workspace 2 if the first was still elsewhere."""
+    """The same start for all: the output of the C++ one came with workspace 2 if the first was still elsewhere.
+    Both have a mouse, as the C++ one also takes that of the session around it, and nothing has the pointer without one."""
     for side in sides:
+        side.mouse = Client(side.dir / side.env["WAYLAND_DISPLAY"])
+        side.mouse.call(side.mouse.bind("zwlr_virtual_pointer_manager_v1"), "create_virtual_pointer", 0)
+        side.mouse.sync()
         side.ctl("dispatch", "hl.dsp.focus({ workspace = 2 })")
         side.ctl("dispatch", "hl.dsp.focus({ workspace = 1 })")
         side.ctl("dispatch", f"hl.dsp.cursor.move({{ x = {size[0] // 2}, y = {size[1] // 2} }})")

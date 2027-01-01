@@ -25,6 +25,8 @@ pub struct Seat {
     pub has_keyboard: bool = false
     /// The same without the devices that clients have made.
     pub real_pointer: bool = false
+    /// Nobody gets keys, although a window has the focus: a layer let go of them while another one kept them from windows.
+    pub mute: bool = false
     pub real_keyboard: bool = false
     /// An XKB keymap in a file, -1 while there is none.
     pub keymap: i32 = -1
@@ -268,16 +270,18 @@ priv fn Server.local_at(s: Server, i: u64, p: hypoland.geom.Point) -> (f64, f64)
     (p.x - x.to_f64(), p.y - y.to_f64())
 }
 
-/// The topmost surface of a tree that takes input at a point.
-priv fn hit(surfaces: Vec<Surface>, i: u64, x: f64, y: f64) -> Option<Hit> {
+/// The topmost surface of a tree that takes input at a point. The regions of the C++ have whole numbers, and pixman cuts
+/// what comes after the point off, so `cut` is that point in the tree: half a pixel before its start is still in it.
+priv fn hit(surfaces: Vec<Surface>, i: u64, x: f64, y: f64, cut: hypoland.geom.Point) -> Option<Hit> {
     let n = surfaces[i].stack.len()
     while n > 0 {
         n -= 1
         let k = surfaces[i].stack[n]
         if k != i {
-            let h = hit(surfaces, k, x - surfaces[k].x.to_f64(), y - surfaces[k].y.to_f64())
+            let (dx, dy) = (surfaces[k].x.to_f64(), surfaces[k].y.to_f64())
+            let h = hit(surfaces, k, x - dx, y - dy, hypoland.geom.Point { x: cut.x - dx, y: cut.y - dy })
             if h.is_some() { return h }
-        } else if surfaces[i].now.takes_input(x, y) {
+        } else if surfaces[i].now.takes_input(cut.x, cut.y) {
             return .Some(Hit { surface: i, x: x, y: y })
         }
     }
@@ -286,7 +290,18 @@ priv fn hit(surfaces: Vec<Surface>, i: u64, x: f64, y: f64) -> Option<Hit> {
 
 priv fn Server.hit_at(s: Server, i: u64) -> Option<Hit> {
     let (x, y) = s.local(i)
-    hit(s.surfaces, i, x, y)
+    hit(s.surfaces, i, x, y, whole(hypoland.geom.Point { x: x, y: y }))
+}
+
+/// The same for a popup, where the C++ cuts the point on the screen instead of that in the surface.
+priv fn Server.popup_hit(s: Server, i: u64, p: hypoland.geom.Point) -> Option<Hit> {
+    let (x, y) = s.local_at(i, p)
+    let (cx, cy) = s.local_at(i, whole(p))
+    hit(s.surfaces, i, x, y, hypoland.geom.Point { x: cx, y: cy })
+}
+
+priv fn whole(p: hypoland.geom.Point) -> hypoland.geom.Point {
+    hypoland.geom.Point { x: p.x.to_i64().to_f64(), y: p.y.to_i64().to_f64() }
 }
 
 /// The topmost surface of the layers of a level that is under the pointer.
@@ -309,7 +324,7 @@ priv fn Server.layer_popup_under(s: Server) -> Option<Hit> {
             n -= 1
             let .Some(k) = s.layer_of(s.popups[n]) else { continue }
             if s.layers[k].level != 3 - down || !s.layers[k].mapped { continue }
-            let h = s.hit_at(s.popups[n])
+            let h = s.popup_hit(s.popups[n], s.pointer)
             if h.is_some() { return h }
         }
     }
@@ -334,9 +349,9 @@ priv fn Server.window_under(s: Server) -> Option<Hit> {
     if popup.is_some() { return popup }
     let .Some(w) = s.window_index(id) else { return .None }
     let i = s.windows[w].surface
-    let (x, y) = s.local(i)
-    let h = hit(s.surfaces, i, x, y)
+    let h = s.hit_at(i)
     if h.is_some() { return h }
+    let (x, y) = s.local(i)
     .Some(Hit { surface: i, x: x, y: y })
 }
 
@@ -347,8 +362,7 @@ priv fn Server.popup_at(s: Server, id: u64, p: hypoland.geom.Point) -> Option<Hi
         n -= 1
         let i = s.popups[n]
         if s.surfaces[s.root_of(i)].window != id { continue }
-        let (x, y) = s.local_at(i, p)
-        let h = hit(s.surfaces, i, x, y)
+        let h = s.popup_hit(i, p)
         if h.is_some() { return h }
     }
     .None
@@ -502,6 +516,8 @@ priv fn Server.enter_pointer(mut s: Server, id: u32, i: u64, x: f64, y: f64) {
 pub fn Server.point_at(mut s: Server, to: Option<u64>) {
     let from = s.seat.over
     if from == to { return }
+    // without a pointer device nothing has the pointer, although it is somewhere
+    if to.is_some() && !s.seat.has_pointer { return }
     if from is .Some(i) {
         let c = s.surfaces[i].client
         for id in s.clients[c].pointers.clone() {
@@ -647,7 +663,9 @@ pub fn Server.scroll(mut s: Server, ms: u32, axes: Vec<Scroll>) {
 /// Gives the keyboard to the focused window, to a layer that took it, or to the last popup that grabbed the input.
 pub fn Server.sync_keyboard(mut s: Server) {
     let to: Option<u64> = .None
-    if s.window_index(s.current) is .Some(w) { to = .Some(s.windows[w].surface) }
+    if s.window_index(s.current) is .Some(w) {
+        if !s.seat.mute { to = .Some(s.windows[w].surface) }
+    }
     if s.seat.layer.is_some() { to = s.seat.layer }
     for i in s.seat.grab {
         if !s.surfaces[i].now.is_empty() { to = .Some(i) }

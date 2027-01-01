@@ -103,6 +103,8 @@ def test(options):
         c = Client(s.run / "wayland-1")
         seat = c.bind("wl_seat")
         pointer = c.call(seat, "get_pointer")
+        # nothing has the pointer without a device for it
+        c.call(c.bind("zwlr_virtual_pointer_manager_v1"), "create_virtual_pointer", 0)
         shapes = c.bind("wp_cursor_shape_manager_v1")
         device = c.call(shapes, "get_pointer", pointer)
         Layer(c, "under", 2, 0xFF101010, anchor=TOP | LEFT, size=(400, 400))

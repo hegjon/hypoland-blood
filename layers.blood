@@ -229,10 +229,17 @@ pub fn Server.commit_layer(mut s: Server, i: u64, ms: u32) fails { ProtoError } 
     let was = s.layers[at].keyboard
     s.layers[at].keyboard = n.keyboard
     if !changed_keyboard { return }
+    let nobody = s.seat.typing.is_none()
     let typing = if s.seat.typing is .Some(k) { s.root_of(k) == i } else { false }
-    if typing && n.keyboard == NO_KEYS {
+    // C++ takes any layer for the one that had the keys if nobody has them
+    if (typing || nobody) && n.keyboard == NO_KEYS {
         s.focus_layer(.None)
-        s.refocus_last(ms)
+        if s.is_keyboard_taken() {
+            s.seat.mute = true
+            s.sync_keyboard()
+        } else {
+            s.refocus_last(ms)
+        }
     } else if typing && was == EXCLUSIVE && n.keyboard == ON_DEMAND {
         s.simulate_motion()
     } else if was != EXCLUSIVE && n.keyboard == EXCLUSIVE {
@@ -359,7 +366,8 @@ pub fn Server.reserved(s: Server) -> Vec<i64> {
 
 /// The keyboard goes to a surface of a layer, or back to the window that has the focus.
 pub fn Server.focus_layer(mut s: Server, to: Option<u64>) {
-    if s.seat.layer == to { return }
+    let was = std.mem.replace(mut s.seat.mute, false)
+    if s.seat.layer == to && !was { return }
     s.seat.layer = to
     // a window is only activated while it has the keyboard
     s.arrange()
@@ -409,6 +417,7 @@ priv fn Server.give_keyboard(mut s: Server, i: u64, ms: u32) {
 /// `CInputManager::refocusLastWindow`.
 priv fn Server.refocus_last(mut s: Server, ms: u32) {
     if s.is_keyboard_taken() {
+        s.seat.mute = true
         s.refocus(ms)
         return
     }
