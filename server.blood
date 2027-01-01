@@ -1402,12 +1402,13 @@ pub fn Server.origin(s: Server, i: u64) -> (i64, i64) {
     (s.windows[w].rect.x.to_i64() - gx, s.windows[w].rect.y.to_i64() - gy)
 }
 
-/// Whether a surface belongs to a layer or to a window on the active workspace.
+/// Whether a surface belongs to a layer or to a window that is drawn.
 pub fn Server.is_shown(s: Server, i: u64) -> bool {
     let root = s.root_of(i)
     if s.layer_index(root) is .Some(k) { return s.layers[k].mapped }
     let .Some(w) = s.window_index(s.surfaces[root].window) else { return false }
-    s.windows[w].workspace == s.active || (s.windows[w].floating && s.is_pinned(w))
+    // what is behind a fullscreen one does not have to draw
+    !s.is_blocked(w) && (s.windows[w].workspace == s.active || (s.windows[w].floating && s.is_pinned(w)))
 }
 
 priv fn draw_tree(mut ops: Vec<hypoland.render.Op>, surfaces: Vec<Surface>, i: u64, x: i64, y: i64, clip: hypoland.render.Clip) {
