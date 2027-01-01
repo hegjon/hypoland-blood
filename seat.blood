@@ -25,7 +25,7 @@ pub struct Seat {
     pub has_keyboard: bool = false
     /// The same without the devices that clients have made.
     pub real_pointer: bool = false
-    /// Nobody gets keys, although a window has the focus: a layer let go of them while another one kept them from windows.
+    /// Nobody gets keys, although a window has the focus: a layer let go of them, and nothing has got the focus since.
     pub mute: bool = false
     pub real_keyboard: bool = false
     /// An XKB keymap in a file, -1 while there is none.

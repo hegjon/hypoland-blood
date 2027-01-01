@@ -234,12 +234,9 @@ pub fn Server.commit_layer(mut s: Server, i: u64, ms: u32) fails { ProtoError } 
     // C++ takes any layer for the one that had the keys if nobody has them
     if (typing || nobody) && n.keyboard == NO_KEYS {
         s.focus_layer(.None)
-        if s.is_keyboard_taken() {
-            s.seat.mute = true
-            s.sync_keyboard()
-        } else {
-            s.refocus_last(ms)
-        }
+        s.seat.mute = true
+        if !s.is_keyboard_taken() { s.refocus_last(ms) }
+        s.sync_keyboard()
     } else if typing && was == EXCLUSIVE && n.keyboard == ON_DEMAND {
         s.simulate_motion()
     } else if was != EXCLUSIVE && n.keyboard == EXCLUSIVE {
@@ -265,9 +262,11 @@ priv fn Server.map_layer(mut s: Server, i: u64, ms: u32) {
 priv fn Server.unmap_layer(mut s: Server, i: u64, ms: u32) {
     let .Some(at) = s.layer_index(i) else { return }
     s.layers[at].mapped = false
-    let had = s.seat.typing == .Some(i) || s.seat.over == .Some(i) || s.seat.layer == .Some(i)
+    let typed = s.seat.typing == .Some(i) || s.seat.layer == .Some(i)
+    let had = typed || s.seat.over == .Some(i)
     s.forget_input(i)
     s.leave_output(i)
+    if typed { s.seat.mute = true }
     if had { s.refocus_last(ms) }
     // before the others move: one that gets under the pointer by that does not take the keyboard
     s.simulate_motion()
@@ -411,13 +410,14 @@ priv fn Server.give_keyboard(mut s: Server, i: u64, ms: u32) {
     s.release_buttons(ms)
     s.focus_layer(.Some(i))
     s.sync_keyboard()
+    // nothing else keeps the pointer, also where follow_mouse would leave it
+    if s.seat.over != .Some(i) { s.point_at(.None) }
 }
 
 /// After a layer has lost the keyboard: another one under the pointer gets it, or the last window:
 /// `CInputManager::refocusLastWindow`.
 priv fn Server.refocus_last(mut s: Server, ms: u32) {
     if s.is_keyboard_taken() {
-        s.seat.mute = true
         s.refocus(ms)
         return
     }
