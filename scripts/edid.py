@@ -64,7 +64,7 @@ PACKAGE = """Package {
     name: "edid"
     version: "0.1.0"
     entry: "hypoland.server.main"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
 }
 """
 
