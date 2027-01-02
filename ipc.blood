@@ -780,7 +780,10 @@ priv fn focus(mut s: hypoland.server.Server, c: hypoland.call.Call) -> str {
     }
     if c.get("window") is .Some(sel) {
         let .Some(id) = select(s, sel) else { return "error: no window matches \"$sel\"" }
-        if s.window_index(id) is .Some(i) { s.go_to(s.windows[i].workspace) }
+        if s.window_index(id) is .Some(i) {
+            // going to the one that is shown would give the pointer to what has the focus now
+            if s.windows[i].workspace != s.active { s.go_to(s.windows[i].workspace) }
+        }
         s.focus(id)
         s.warp(id)
         return OK
