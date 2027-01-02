@@ -355,7 +355,7 @@ priv fn Server.window_under(s: Server) -> Option<Hit> {
     // in the gaps around a maximized one the pointer is on that
     let at = s.window_at(s.pointer, 0, true)
     let floats = false
-    if at is .Some(id) { if s.window_index(id) is .Some(k) { floats = s.windows[k].floating && s.windows[k].over } }
+    if at is .Some(id) { if s.window_index(id) is .Some(k) { floats = s.windows[k].floating && (s.windows[k].over || s.is_pinned(k)) } }
     if at.is_none() || (!floats && s.cover_on(s.active) == Cover.Maximized) { at = s.covering(s.active) }
     let .Some(id) = at else { return .None }
     let .Some(w) = s.window_index(id) else { return .None }

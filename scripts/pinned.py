@@ -109,6 +109,15 @@ def test(options):
         expect("a tiled one is not", (pins("b"), box(s, "b")[4]), ((False, False), False))
         d("hl.dsp.focus({ workspace = 1 })")
         expect("so it stays", (home("b"), focus()), (4, "a"))
+
+        Window(c, "late", 0xFF444444, own=(300, 200), parent=a)
+        d('hl.dsp.focus({ window = "title:a" })')
+        d('hl.dsp.window.fullscreen({ mode = "maximized" })')
+        a.draw()
+        d('hl.dsp.window.pin({ window = "title:late" })')
+        x, y = box(s, "late")[:2]
+        p.click(x + 20, y + 20)
+        expect("one that is pinned above a maximized one gets a click", (pins("late"), focus()), ((True, False), "late"))
         c.close()
         assert s.server.poll() is None
     finally:
