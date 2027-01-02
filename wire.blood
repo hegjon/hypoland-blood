@@ -114,6 +114,9 @@ pub fn put_str(mut out: Vec<u8>, s: str) {
     for _ in 0..1 + padding(n) { out.push(0) }
 }
 
+/// A string that can be null.
+pub fn put_maybe(mut out: Vec<u8>, s: Option<str>) { if s is .Some(text) { put_str(mut out, text) } else { out.push_u32_le(0) } }
+
 pub fn put_array(mut out: Vec<u8>, d: [u8]) {
     out.push_u32_le(d.len().to_u32())
     out.push_bytes(d)

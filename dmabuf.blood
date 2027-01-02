@@ -26,7 +26,6 @@ pub struct Params {
 }
 
 /// Ids from here on are given out by the server.
-const SERVER_IDS: u32 = 0xff000000
 /// `DRM_FORMAT_MOD_INVALID`: the driver knows the layout.
 pub const IMPLICIT: u64 = 0x00ffffffffffffff
 
@@ -175,11 +174,7 @@ priv fn Server.create_dma(
         hypoland.proto.ZwpLinuxBufferParamsV1.send_failed(mut s.clients[c].out, id)
         return
     }
-    let new = buffer
-    if new == 0 {
-        new = SERVER_IDS + s.clients[c].given
-        s.clients[c].given += 1
-    }
+    let new = if buffer == 0 { s.give_id(c) } else { buffer }
     let dma = Dma { client: c, id: new, texture: texture }
     let place = s.dmabufs.len()
     for i in 0..s.dmabufs.len() {

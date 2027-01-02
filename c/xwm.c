@@ -16,6 +16,7 @@
 #include <xcb/composite.h>
 #include <xcb/render.h>
 #include <xcb/res.h>
+#include <xcb/xfixes.h>
 #include <xcb/xcb.h>
 #include <xcb/xcb_icccm.h>
 
@@ -32,7 +33,7 @@ enum {
     TYPE_DROPDOWN_MENU, TYPE_MENU, TYPE_NOTIFICATION, TYPE_COMBO, TYPE_DND, TYPE_DESKTOP,
     /* from here on only used in this file */
     SUPPORTED, SUPPORTING_WM_CHECK, MOVERESIZE, CLIENT_LIST, CLIENT_LIST_STACKING, WORKAREA, STATE, DELETE_WINDOW, TAKE_FOCUS,
-    WM_S0, CM_S0, ATOMS
+    WM_S0, CM_S0, CLIPBOARD, PRIMARY, CLIPBOARD_MANAGER, TARGETS, TIMESTAMP, INCR, TRANSFER, ATOMS
 };
 
 static const char *const NAMES[ATOMS] = {
@@ -48,10 +49,11 @@ static const char *const NAMES[ATOMS] = {
     "_NET_WM_WINDOW_TYPE_COMBO", "_NET_WM_WINDOW_TYPE_DND", "_NET_WM_WINDOW_TYPE_DESKTOP",
     "_NET_SUPPORTED", "_NET_SUPPORTING_WM_CHECK", "_NET_WM_MOVERESIZE", "_NET_CLIENT_LIST", "_NET_CLIENT_LIST_STACKING",
     "_NET_WORKAREA", "WM_STATE", "WM_DELETE_WINDOW", "WM_TAKE_FOCUS", "WM_S0", "_NET_WM_CM_S0",
+    "CLIPBOARD", "PRIMARY", "CLIPBOARD_MANAGER", "TARGETS", "TIMESTAMP", "INCR", "_WL_SELECTION",
 };
 
 /* What hl_xwm_next returns, as in x11.blood. */
-enum { CREATE = 1, DESTROY, CONFIGURE_REQUEST, CONFIGURE, MAP_REQUEST, MAP, UNMAP, PROPERTY, MESSAGE, FOCUS_IN };
+enum { CREATE = 1, DESTROY, CONFIGURE_REQUEST, CONFIGURE, MAP_REQUEST, MAP, UNMAP, PROPERTY, MESSAGE, FOCUS_IN, CONVERTED, REQUESTED, OWNED };
 
 static struct {
     xcb_connection_t        *conn;
@@ -61,6 +63,10 @@ static struct {
     xcb_render_pictformat_t  format;
     xcb_cursor_t             cursor;
     int                      has_res;
+    /* Of the clipboard and of the primary selection: a window of ours that has it for the Wayland side. */
+    xcb_window_t               holders[2];
+    uint8_t                    xfixes;
+    xcb_get_property_reply_t  *fetched;
 } x;
 
 /* ---- the server ---- */
@@ -190,6 +196,7 @@ int32_t hl_x_launch(int32_t display, const int32_t *fds, size_t n_fds, int32_t *
         sigemptyset(&none);
         sigprocmask(SIG_SETMASK, &none, NULL);
         signal(SIGCHLD, SIG_DFL);
+        signal(SIGPIPE, SIG_DFL);
         const int keep[] = {fds[0], fds[1], wl[1], wm[1], ready[1]};
         char      name[16], text[5][16];
         for (size_t i = 0; i < 5; i++) {
@@ -267,9 +274,35 @@ static void find_format(void) {
 }
 
 void hl_xwm_stop(void) {
+    free(x.fetched);
     if (x.conn)
         xcb_disconnect(x.conn);
     memset(&x, 0, sizeof(x));
+}
+
+static xcb_window_t helper(void) {
+    const uint32_t     events = XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY | XCB_EVENT_MASK_PROPERTY_CHANGE;
+    const xcb_window_t w      = xcb_generate_id(x.conn);
+    xcb_create_window(x.conn, XCB_COPY_FROM_PARENT, w, x.screen->root, 0, 0, 10, 10, 0, XCB_WINDOW_CLASS_INPUT_OUTPUT, x.screen->root_visual,
+                      XCB_CW_EVENT_MASK, &events);
+    return w;
+}
+
+static void start_selections(void) {
+    const uint32_t changes = XCB_XFIXES_SELECTION_EVENT_MASK_SET_SELECTION_OWNER | XCB_XFIXES_SELECTION_EVENT_MASK_SELECTION_WINDOW_DESTROY |
+                             XCB_XFIXES_SELECTION_EVENT_MASK_SELECTION_CLIENT_CLOSE;
+    const xcb_query_extension_reply_t *e = xcb_get_extension_data(x.conn, &xcb_xfixes_id);
+    if (!e || !e->present)
+        return;
+    free(xcb_xfixes_query_version_reply(x.conn, xcb_xfixes_query_version(x.conn, XCB_XFIXES_MAJOR_VERSION, XCB_XFIXES_MINOR_VERSION), NULL));
+    x.xfixes = e->first_event;
+    /* there is no manager that keeps things after their program has ended, and who asks is told so */
+    xcb_set_selection_owner(x.conn, helper(), x.atoms[CLIPBOARD_MANAGER], XCB_CURRENT_TIME);
+    for (int i = 0; i < 2; i++) {
+        x.holders[i] = helper();
+        xcb_set_selection_owner(x.conn, x.holders[i], x.atoms[CLIPBOARD + i], XCB_CURRENT_TIME);
+        xcb_xfixes_select_selection_input(x.conn, x.holders[i], x.atoms[CLIPBOARD + i], changes);
+    }
 }
 
 /* Becomes the window manager over the connection that Xwayland was given for it, which is closed with it. */
@@ -323,11 +356,20 @@ int32_t hl_xwm_start(int32_t fd) {
     set_list(x.window, SUPPORTING_WM_CHECK, XCB_ATOM_WINDOW, &x.window, 1);
     xcb_set_selection_owner(x.conn, x.window, x.atoms[WM_S0], XCB_CURRENT_TIME);
     xcb_set_selection_owner(x.conn, x.window, x.atoms[CM_S0], XCB_CURRENT_TIME);
+    start_selections();
     xcb_flush(x.conn);
     return 0;
 }
 
 void hl_xwm_flush(void) { xcb_flush(x.conn); }
+
+/* 0 for the clipboard, 1 for the primary selection, 2 for another one. */
+static int32_t which(xcb_atom_t selection) { return selection == x.atoms[CLIPBOARD] ? 0 : selection == x.atoms[PRIMARY] ? 1 : 2; }
+
+static int is_ours(xcb_window_t window) {
+    const xcb_setup_t *s = xcb_get_setup(x.conn);
+    return (window & ~s->resource_id_mask) == s->resource_id_base;
+}
 
 /* The next event of a kind above, 0 if there is none, -1 if the server is gone. `out` needs 8 places. Errors are mostly about
  * windows that have gone meanwhile, and are left out. */
@@ -340,10 +382,15 @@ int32_t hl_xwm_next(int32_t *out, size_t n) {
             return xcb_connection_has_error(x.conn) ? -1 : 0;
         int32_t kind = 0;
         memset(out, 0, n * sizeof(*out));
+        if (x.xfixes && (any->response_type & 0x7f) == x.xfixes + XCB_XFIXES_SELECTION_NOTIFY) {
+            const xcb_xfixes_selection_notify_event_t *e = (const void *)any;
+            kind                                         = OWNED;
+            out[0] = which(e->selection), out[1] = (int32_t)e->owner, out[2] = (int32_t)e->timestamp, out[3] = is_ours(e->owner);
+        }
         switch (any->response_type & 0x7f) {
             case XCB_CREATE_NOTIFY: {
                 const xcb_create_notify_event_t *e = (const void *)any;
-                if (e->window == x.window)
+                if (is_ours(e->window))
                     break;
                 kind   = CREATE;
                 out[0] = (int32_t)e->window, out[1] = e->x, out[2] = e->y, out[3] = e->width, out[4] = e->height, out[5] = e->override_redirect;
@@ -386,6 +433,20 @@ int32_t hl_xwm_next(int32_t *out, size_t n) {
                 const xcb_property_notify_event_t *e = (const void *)any;
                 kind                                 = PROPERTY;
                 out[0] = (int32_t)e->window, out[1] = known(e->atom);
+                out[2] = e->atom == x.atoms[TRANSFER] && e->state == XCB_PROPERTY_NEW_VALUE;
+                break;
+            }
+            case XCB_SELECTION_NOTIFY: {
+                const xcb_selection_notify_event_t *e = (const void *)any;
+                kind                                  = CONVERTED;
+                out[0] = (int32_t)e->requestor, out[1] = which(e->selection), out[2] = e->property != XCB_ATOM_NONE, out[3] = e->target == x.atoms[TARGETS];
+                break;
+            }
+            case XCB_SELECTION_REQUEST: {
+                const xcb_selection_request_event_t *e = (const void *)any;
+                kind                                   = REQUESTED;
+                out[0] = (int32_t)e->requestor, out[1] = which(e->selection), out[2] = (int32_t)e->target, out[3] = (int32_t)e->property;
+                out[4] = (int32_t)e->time, out[5] = (int32_t)e->selection, out[6] = known(e->target);
                 break;
             }
             case XCB_CLIENT_MESSAGE: {
@@ -619,4 +680,136 @@ void hl_xwm_cursor(int32_t w, int32_t h, int32_t hot_x, int32_t hot_y, const uin
     xcb_free_pixmap(x.conn, pix);
     xcb_render_free_picture(x.conn, pic);
     xcb_change_window_attributes(x.conn, x.screen->root, XCB_CW_CURSOR, &x.cursor);
+}
+
+/* ---- the clipboard (0) and the primary selection (1) ---- */
+
+/* The atom at a place in the list. */
+uint32_t hl_xwm_atom(int32_t place) { return place > 0 && place < ATOMS ? x.atoms[place] : XCB_ATOM_NONE; }
+
+uint32_t hl_xwm_intern(const uint8_t *name, size_t n) {
+    xcb_intern_atom_reply_t *r    = xcb_intern_atom_reply(x.conn, xcb_intern_atom(x.conn, 0, (uint16_t)n, (const char *)name), NULL);
+    const xcb_atom_t         atom = r ? r->atom : XCB_ATOM_NONE;
+    free(r);
+    return atom;
+}
+
+/* The length of an atom's name, -1 if there is no such atom. */
+int32_t hl_xwm_atom_name(uint32_t atom, uint8_t *out, size_t cap) {
+    xcb_get_atom_name_reply_t *r = xcb_get_atom_name_reply(x.conn, xcb_get_atom_name(x.conn, atom), NULL);
+    if (!r)
+        return -1;
+    size_t n = (size_t)xcb_get_atom_name_name_length(r);
+    if (n > cap)
+        n = cap;
+    memcpy(out, xcb_get_atom_name_name(r), n);
+    free(r);
+    return (int32_t)n;
+}
+
+/* Takes a selection for the Wayland side. */
+void hl_xwm_own(int32_t which_one) {
+    if (x.xfixes)
+        xcb_set_selection_owner(x.conn, x.holders[which_one], x.atoms[CLIPBOARD + which_one], XCB_CURRENT_TIME);
+}
+
+/* Asks the program that has a selection what it can give. */
+void hl_xwm_ask_targets(int32_t which_one, uint32_t time) {
+    xcb_convert_selection(x.conn, x.holders[which_one], x.atoms[CLIPBOARD + which_one], x.atoms[TARGETS], x.atoms[TRANSFER], time);
+}
+
+/* Its answer, as atoms; 0 if it is not one. */
+int32_t hl_xwm_targets(int32_t which_one, uint32_t *out, size_t cap) {
+    xcb_get_property_reply_t *r =
+        xcb_get_property_reply(x.conn, xcb_get_property(x.conn, 1, x.holders[which_one], x.atoms[TRANSFER], XCB_GET_PROPERTY_TYPE_ANY, 0, 4096), NULL);
+    if (!r)
+        return 0;
+    size_t n = r->type == XCB_ATOM_ATOM && r->format == 32 ? r->value_len : 0;
+    if (n > cap)
+        n = cap;
+    memcpy(out, xcb_get_property_value(r), n * sizeof(*out));
+    free(r);
+    return (int32_t)n;
+}
+
+/* Asks for a selection's content as one of its targets. It comes to a window of its own, which is returned. */
+uint32_t hl_xwm_convert(int32_t which_one, uint32_t target) {
+    const xcb_window_t w = helper();
+    xcb_convert_selection(x.conn, w, x.atoms[CLIPBOARD + which_one], target, x.atoms[TRANSFER], XCB_CURRENT_TIME);
+    return w;
+}
+
+/* Takes what has come to such a window and returns its length, or -1. With `parts`, more of it follows and this is none. */
+int64_t hl_xwm_fetch(uint32_t window, int32_t *parts) {
+    free(x.fetched);
+    x.fetched = xcb_get_property_reply(x.conn, xcb_get_property(x.conn, 1, window, x.atoms[TRANSFER], XCB_GET_PROPERTY_TYPE_ANY, 0, 0x1fffffff), NULL);
+    *parts    = x.fetched && x.fetched->type == x.atoms[INCR];
+    return x.fetched ? xcb_get_property_value_length(x.fetched) : -1;
+}
+
+void hl_xwm_fetched(uint8_t *out, size_t n) {
+    if (x.fetched && n <= (size_t)xcb_get_property_value_length(x.fetched))
+        memcpy(out, xcb_get_property_value(x.fetched), n);
+    free(x.fetched);
+    x.fetched = NULL;
+}
+
+void hl_xwm_drop(uint32_t window) { xcb_destroy_window(x.conn, window); }
+
+/* The most bytes that a program can be given: more in one request would end the connection. */
+int64_t hl_xwm_most(void) { return (int64_t)xcb_get_maximum_request_length(x.conn) * 4 - 64; }
+
+void hl_xwm_give(uint32_t window, uint32_t prop, uint32_t type, const uint8_t *data, size_t n) {
+    xcb_change_property(x.conn, XCB_PROP_MODE_REPLACE, window, prop, type, 8, (uint32_t)n, data);
+}
+
+/* The same for the targets there are, and for the time since when we have the selection. */
+void hl_xwm_give_numbers(uint32_t window, uint32_t prop, int32_t atoms, const uint32_t *values, size_t n) {
+    xcb_change_property(x.conn, XCB_PROP_MODE_REPLACE, window, prop, atoms ? XCB_ATOM_ATOM : XCB_ATOM_INTEGER, 32, (uint32_t)n, values);
+}
+
+/* Tells a program that what it asked for is there, or with 0 for the property that it does not get it. */
+void hl_xwm_answer(uint32_t window, uint32_t selection, uint32_t target, uint32_t prop, uint32_t time) {
+    union {
+        xcb_selection_notify_event_t e;
+        char                         bytes[32];
+    } u;
+    memset(&u, 0, sizeof(u));
+    u.e.response_type = XCB_SELECTION_NOTIFY;
+    u.e.time          = time;
+    u.e.requestor     = window;
+    u.e.selection     = selection;
+    u.e.target        = target;
+    u.e.property      = prop;
+    xcb_send_event(x.conn, 0, window, XCB_EVENT_MASK_NO_EVENT, u.bytes);
+}
+
+/* A pipe: what comes out of its first end is read without waiting. */
+int32_t hl_xwm_pipe(int32_t *ends, size_t n) {
+    int p[2];
+    if (n < 2)
+        return errno = EINVAL, -1;
+    if (pipe2(p, O_CLOEXEC) < 0)
+        return -1;
+    fcntl(p[0], F_SETFL, O_NONBLOCK);
+    ends[0] = p[0], ends[1] = p[1];
+    return 0;
+}
+
+void hl_xwm_unblock(int32_t fd) { fcntl(fd, F_SETFL, O_WRONLY | O_NONBLOCK); }
+
+int64_t hl_xwm_read(int32_t fd, uint8_t *out, size_t cap) {
+    ssize_t n;
+    do {
+        n = read(fd, out, cap);
+    } while (n < 0 && errno == EINTR);
+    return n;
+}
+
+int64_t hl_xwm_write(int32_t fd, const uint8_t *data, size_t n) {
+    ssize_t done;
+    do {
+        done = write(fd, data, n);
+    } while (done < 0 && errno == EINTR);
+    return done;
 }

@@ -585,6 +585,7 @@ pub fn Server.point_at(mut s: Server, to: Option<u64>) {
             s.send_frame(c, id)
         }
     }
+    s.pointing_moved()
 }
 
 /// Gives the pointer to what has the focus, wherever it is, unless it is on a layer or a popup: `sendMotionEventsToFocused`.
@@ -737,6 +738,7 @@ priv fn Server.type_to(mut s: Server, to: Option<u64>) {
     if to is .Some(i) {
         for id in s.clients[s.surfaces[i].client].keyboards.clone() { s.enter_keyboard(id, i) }
     }
+    s.typing_moved()
 }
 
 priv fn Server.enter_keyboard(mut s: Server, id: u32, i: u64) {

@@ -41,6 +41,7 @@ priv fn set(mut c: hypoland.server.Config, key: str, value: lua.Value) -> Done {
         "general.layout" => if hypoland.script.show(value) == "dwindle" { .Set } else { .Wrong("only dwindle is ported") }
         "misc.background_color" => color(value, |x| c.background = x)
         "misc.focus_on_activate" => boolean(value, |x| c.focus_on_activate = x)
+        "misc.middle_click_paste" => boolean(value, |x| c.middle_click_paste = x)
         "xwayland.enabled" => boolean(value, |x| c.xwayland = x)
         "xwayland.create_abstract_socket" => boolean(value, |x| c.x_abstract = x)
         "xwayland.legacy_fullscreen" => boolean(value, |x| c.x_legacy_full = x)
@@ -144,6 +145,7 @@ pub fn get(c: hypoland.server.Config, key: str) -> lua.Value {
         "xwayland.create_abstract_socket" => .Bool(c.x_abstract)
         "xwayland.legacy_fullscreen" => .Bool(c.x_legacy_full)
         "misc.on_focus_under_fullscreen" => lua.Value.from_i64(c.focus_under)
+        "misc.middle_click_paste" => lua.Value.Bool(c.middle_click_paste)
         "binds.movefocus_cycles_fullscreen" => .Bool(c.full_cycle)
         "binds.allow_pin_fullscreen" => .Bool(c.pin_fullscreen)
         "layers.allow_new_top_layers_over_existing_fullscreen" => .Bool(c.new_top_over)

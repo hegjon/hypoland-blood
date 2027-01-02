@@ -374,9 +374,9 @@ pub fn WlDataSource.decode(opcode: u32, mut r: std.bytes.Reader, mut _fds: hypol
     }
 }
 
-pub fn WlDataSource.send_target(mut out: hypoland.wire.Out, id: u32, mime_type: str) {
+pub fn WlDataSource.send_target(mut out: hypoland.wire.Out, id: u32, mime_type: Option<str>) {
     let at = hypoland.wire.begin(mut out.bytes, id)
-    hypoland.wire.put_str(mut out.bytes, mime_type)
+    hypoland.wire.put_maybe(mut out.bytes, mime_type)
     hypoland.wire.finish(mut out.bytes, at, 0)
 }
 

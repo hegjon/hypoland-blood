@@ -6,7 +6,7 @@ namespace hypoland.server
 pub enum Kind {
     Display, Registry, Compositor, Subcompositor, Shm, Region, Output, Seat, Pointer, Keyboard, Touch
     WmBase, XdgOutputManager, XdgOutput, DecorationManager, ScreencopyManager
-    DataDeviceManager, DataDevice, DataSource, Viewporter, CursorShapes, CursorDevice
+    Viewporter, CursorShapes, CursorDevice
     VirtualPointers, VirtualPointer
     Pool { at: u64 }
     Buffer { at: u64 }
@@ -23,6 +23,11 @@ pub enum Kind {
     Layer { at: u64 }
     Params { at: u64 }
     XwaylandSurface { at: u64 }
+    /// For copying and pasting.
+    CopyManager { via: Via }
+    CopyDevice { via: Via }
+    CopySource { at: u64 }
+    CopyOffer { at: u64 }
 }
 
 @derive(Copy)
@@ -337,8 +342,11 @@ pub struct Config {
     pub xwayland: bool = true
     pub x_abstract: bool = false
     pub x_legacy_full: bool = true
+    /// `misc:middle_click_paste`
+    pub middle_click_paste: bool = true
 }
 
+const SERVER_IDS: u32 = 0xff000000
 pub const MIN_SIZE: i64 = 64
 pub const MAX_SIZE: i64 = 16384
 
@@ -382,6 +390,7 @@ pub struct Server {
     pub drag: Drag = Drag {}
     pub virtual: Virtual = Virtual {}
     pub x: X = X {}
+    pub clip: Clipboard = Clipboard {}
     pub output: str = "HEADLESS-1"
     /// Its size in millimetres, and how often it shows a frame in thousandths of a hertz.
     pub names: Names = Names {}
@@ -459,9 +468,13 @@ pub fn Server.disconnect(mut s: Server, c: u64) needs { hypoland.Sys } {
     s.clients[c].pointers.clear()
     s.clients[c].keyboards.clear()
     s.drop_virtual(c)
+    s.drop_receivers(c)
     for i in 0..s.surfaces.len() {
         if s.surfaces[i].alive && s.surfaces[i].client == c { s.destroy_surface(i) }
     }
+    // after the windows, as what was copied is made later: the next one with the focus gets it, and sees it go
+    s.sync_keyboard()
+    s.drop_sources(c)
     for i in 0..s.buffers.len() {
         if s.buffers[i].alive && s.buffers[i].client == c { s.destroy_buffer(i) }
     }
@@ -496,6 +509,12 @@ pub fn Server.disconnect(mut s: Server, c: u64) needs { hypoland.Sys } {
 pub fn Server.object(s: Server, c: u64, id: u32) -> Option<Object> {
     let .Some(o) = s.clients[c].objects.get_view(id) else { return .None }
     .Some(Object { kind: o.kind, version: o.version })
+}
+
+/// An id for an object that we make for a client.
+pub fn Server.give_id(mut s: Server, c: u64) -> u32 {
+    s.clients[c].given += 1
+    SERVER_IDS + s.clients[c].given - 1
 }
 
 pub fn Server.destroy_buffer(mut s: Server, i: u64) needs { hypoland.Sys } {

@@ -32,6 +32,26 @@ pub extern service Xwm {
     fn close(window: u32) = "hl_xwm_close"
     fn clients(by_age: [u32], by_height: [u32]) = "hl_xwm_clients"
     fn work_area(x: i32, y: i32, w: i32, h: i32) = "hl_xwm_work_area"
+    // the clipboard: 0 for that, 1 for the primary selection
+    fn atom(place: i32) -> u32 = "hl_xwm_atom"
+    fn intern(name: [u8]) -> u32 = "hl_xwm_intern"
+    fn atom_name(atom: u32, mut out: [u8]) -> i32 = "hl_xwm_atom_name"
+    fn own(which: i32) = "hl_xwm_own"
+    fn ask_targets(which: i32, time: u32) = "hl_xwm_ask_targets"
+    fn targets(which: i32, mut out: [u32]) -> i32 = "hl_xwm_targets"
+    fn convert(which: i32, target: u32) -> u32 = "hl_xwm_convert"
+    fn fetch(window: u32, mut parts: i32) -> i64 = "hl_xwm_fetch"
+    fn fetched(mut out: [u8]) = "hl_xwm_fetched"
+    fn drop(window: u32) = "hl_xwm_drop"
+    fn most() -> i64 = "hl_xwm_most"
+    fn give(window: u32, property: u32, kind: u32, data: [u8]) = "hl_xwm_give"
+    fn give_numbers(window: u32, property: u32, atoms: i32, values: [u32]) = "hl_xwm_give_numbers"
+    fn answer(window: u32, selection: u32, target: u32, property: u32, time: u32) = "hl_xwm_answer"
+    fn pipe(mut ends: [i32]) -> i32 fails { std.os.Errno } = "hl_xwm_pipe"
+    fn unblock(fd: i32) = "hl_xwm_unblock"
+    fn read(fd: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "hl_xwm_read"
+    fn write(fd: i32, data: [u8]) -> i64 fails { std.os.Errno } = "hl_xwm_write"
+
     fn cursor(w: i32, h: i32, hot_x: i32, hot_y: i32, px: [u32]) = "hl_xwm_cursor"
 }
 
@@ -85,6 +105,9 @@ const UNMAP: i32 = 7
 const PROPERTY: i32 = 8
 const MESSAGE: i32 = 9
 const FOCUS_IN: i32 = 10
+const CONVERTED: i32 = 11
+const REQUESTED: i32 = 12
+const OWNED: i32 = 13
 
 /// `WM_NORMAL_HINTS`: which of the sizes are given.
 const HAS_MIN: i32 = 16
@@ -188,6 +211,10 @@ pub enum XCall {
     Close { window: u32 }
     WorkArea { area: hypoland.geom.Rect }
     Cursor
+    /// A selection is ours from now on.
+    Own { primary: bool }
+    /// What a program has copied is to go to a descriptor: as `target`, or as one of our list.
+    Convert { primary: bool, known: i32, target: u32, fd: i32 }
 }
 
 pub struct X {
@@ -213,6 +240,12 @@ pub struct X {
     /// The one with the focus in X, and the number of the request that gave it that.
     focused: u32 = 0
     focus_request: u32 = 0
+    /// The clipboard and the primary selection, how often a program has copied, and what is on its way.
+    pub selections: Vec<XSelection> = [XSelection {}, XSelection {}]
+    copies: u64 = 0
+    pub pushes: Vec<Push> = Vec.new<Push>()
+    pub pulls: Vec<Pull> = Vec.new<Pull>()
+    pub spent: Vec<Spent> = Vec.new<Spent>()
     pub todo: Vec<XCall> = Vec.new<XCall>()
     pub log: Vec<str> = Vec.new<str>()
 }
@@ -263,8 +296,10 @@ pub fn Server.close_x(mut s: Server) needs { hypoland.Sys, Xwm } {
     if s.x.ready >= 0 { hypoland.Sys.close(s.x.ready) }
     if s.x.on { Xwm.stop() } else if s.x.wm >= 0 { hypoland.Sys.close(s.x.wm) }
     if s.x.display >= 0 { Xwm.shut(s.x.display) }
+    s.end_selections()
     let log = std.mem.replace(mut s.x.log, Vec.new<str>())
-    s.x = X { log: log }
+    let spent = std.mem.replace(mut s.x.spent, Vec.new<Spent>())
+    s.x = X { log: log, spent: spent, copies: s.x.copies }
 }
 
 /// Whether the options want something else than there is.
@@ -346,6 +381,8 @@ priv fn Server.send_x(mut s: Server) needs { Xwm } {
             .Cursor => if s.arrow() is .Some(c) {
                 Xwm.cursor(c.w.to_i32(), c.h.to_i32(), c.hot_x.to_i32(), c.hot_y.to_i32(), c.px)
             }
+            .Own { primary } => Xwm.own(flag(primary))
+            .Convert { primary, known, target, fd } => s.convert_x(primary, known, target, fd)
         }
     }
     if !s.x.listed {
@@ -379,6 +416,16 @@ pub fn Server.pid_of(s: Server, k: u64) -> i32 {
 }
 
 priv fn Server.on_x_event(mut s: Server, kind: i32, v: Vec<i32>) needs { Xwm } {
+    match kind {
+        CONVERTED => s.on_x_converted(v)
+        REQUESTED => s.on_x_request(v)
+        OWNED => s.on_x_owner(v)
+        PROPERTY => if v[2] == 0 || !s.on_x_part(v[0].cast_unsigned()) { s.on_window_event(kind, v) }
+        _ => s.on_window_event(kind, v)
+    }
+}
+
+priv fn Server.on_window_event(mut s: Server, kind: i32, v: Vec<i32>) needs { Xwm } {
     let id = v[0].cast_unsigned()
     if kind == CREATE {
         let r = hypoland.geom.rect(v[1].to_f64(), v[2].to_f64(), v[3].to_f64(), v[4].to_f64())

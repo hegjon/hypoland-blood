@@ -32,6 +32,9 @@ PROTOCOLS = [
     "wlr-virtual-pointer-unstable-v1",
     "wlr-screencopy-unstable-v1",
     "xwayland-shell-v1",
+    "primary-selection-unstable-v1",
+    "ext-data-control-v1",
+    "wlr-data-control-unstable-v1",
 ]
 CLIENT = {
     "wayland": ["wl_display", "wl_registry", "wl_callback", "wl_compositor", "wl_shm", "wl_shm_pool", "wl_buffer",
@@ -96,6 +99,9 @@ def fields_sent(message):
         if arg.get("type") == "new_id" and arg.get("interface") is None:
             yield "interface", *PUT["string"]
             yield "version", *PUT["uint"]
+        if arg.get("type") == "string" and arg.get("allow-null") == "true":
+            yield ident(arg.get("name")), "Option<str>", W + "put_maybe(mut out.bytes, {})"
+            continue
         yield ident(arg.get("name")), *PUT[arg.get("type")]
 
 

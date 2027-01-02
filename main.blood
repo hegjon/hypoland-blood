@@ -13,8 +13,9 @@ const X_READY: u64 = 6
 const X_WINDOWS: u64 = 7
 const X_FIRST: u64 = 8
 const X_SECOND: u64 = 9
-/// Tokens from here on are clients.
+/// Tokens from here on are clients, and from there on pipes with what is copied, by their descriptors.
 const CLIENTS: u64 = 16
+const PIPES: u64 = 0x100000000
 const FRAME_NS: u64 = 16666667
 /// A client that lets this much pile up is not reading.
 const OUT_LIMIT: u64 = 4194304
@@ -282,7 +283,7 @@ priv fn serve(mut s: hypoland.server.Server, mut script: hypoland.script.Script,
                     _ => x_ended = true
                 }
                 X_WINDOWS => {}
-                token => {
+                token => if token >= PIPES { s.on_pipe((token - PIPES).to_i32()) } else {
                     let c = token - CLIENTS
                     if e.writable { s.clients[c].blocked = false }
                     if e.readable || e.hangup || e.error { read_client(mut s, mut script, c, mut buf, ms) }
@@ -311,6 +312,7 @@ priv fn serve(mut s: hypoland.server.Server, mut script: hypoland.script.Script,
                 wait_for_x(s, mut p)?
             }
         }
+        tend_pipes(mut s, mut p)?
         for line in std.mem.replace(mut s.x.log, Vec.new<str>()) { std.sys.Stdio.eprintln(line) }
         for line in std.mem.replace(mut script.log, Vec.new<str>()) { std.sys.Stdio.eprintln(line) }
         s.sync_keyboard()
@@ -363,6 +365,25 @@ priv fn serve(mut s: hypoland.server.Server, mut script: hypoland.script.Script,
 priv fn wait_for_x(s: hypoland.server.Server, mut p: std.sys.Poller) needs { std.sys.Poll } fails { std.sys.IoError } {
     for n in 0..s.x.listeners.len() {
         std.sys.Poll.register(mut p, s.x.listeners[n], std.sys.Token { raw: X_FIRST + n }, readable())?
+    }
+}
+
+/// Closes the pipes that are done with, and has the poller look after the others.
+priv fn tend_pipes(mut s: hypoland.server.Server, mut p: std.sys.Poller)
+    needs { Sys, hypoland.server.Xwm, std.sys.Poll } fails { std.sys.IoError } {
+    for w in s.watches() {
+        match w {
+            .Read { fd } => std.sys.Poll.register(mut p, fd, std.sys.Token { raw: PIPES + fd.to_u64() }, readable())?
+            .Write { fd } => {
+                let taken = try std.sys.Poll.register(mut p, fd, std.sys.Token { raw: PIPES + fd.to_u64() }, std.sys.Interest.of(.Writable))
+                if taken is .Err(_) { s.give_up_pipe(fd) }
+            }
+            .Stop { fd } => std.sys.Poll.deregister(mut p, fd)?
+        }
+    }
+    for e in std.mem.replace(mut s.x.spent, Vec.new<hypoland.server.Spent>()) {
+        if e.polled { std.sys.Poll.deregister(mut p, e.fd)? }
+        Sys.close(e.fd)
     }
 }
 

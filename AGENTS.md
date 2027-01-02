@@ -24,6 +24,8 @@ Quickshell code is not ported, only used as a client. README.md lists which file
   pinned when its parent is not any more: that is what Hypoland does.
 - `scripts/x11.py` after a change to `x11.blood`, `c/xwm.c`, the focus or what opens and closes windows, and `scripts/compare_x11.py` in
   `scripts/apart.sh`. What looks odd in `x11.blood` is mostly what Hypoland does, and was found with that.
+- `scripts/clipboard.py` after a change to `clipboard.blood`, `xclip.blood`, `c/xwm.c` or the focus, and `scripts/compare_clipboard.py` in
+  `scripts/apart.sh`.
 - `scripts/binds.py` after a change to `keys.blood` or `seat.blood`, and `scripts/compare_binds.py` on a lab machine.
 - `scripts/lua.py` after a change to `script.blood`, `prelude.blood` or `config.blood`. Never load a real config
   in a live session: it starts programs. A container without network will do.

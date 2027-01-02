@@ -20,7 +20,10 @@ pub fn Server.globals(s: Server, c: u64) -> Vec<Global> {
         Global { kind: Kind.XdgOutputManager, version: 3 }
         Global { kind: Kind.DecorationManager, version: 2 }
         Global { kind: Kind.ScreencopyManager, version: 3 }
-        Global { kind: Kind.DataDeviceManager, version: 3 }
+        Global { kind: Kind.CopyManager { via: .Core }, version: 3 }
+        Global { kind: Kind.CopyManager { via: .Primary }, version: 1 }
+        Global { kind: Kind.CopyManager { via: .Ext }, version: 1 }
+        Global { kind: Kind.CopyManager { via: .Wlr }, version: 2 }
         Global { kind: Kind.Viewporter, version: 1 }
         Global { kind: Kind.LayerShell, version: 5 }
         Global { kind: Kind.CursorShapes, version: 2 }
@@ -43,7 +46,12 @@ pub fn interface_of(k: Kind) -> str {
         .XdgOutputManager => hypoland.proto.ZXDG_OUTPUT_MANAGER_V1
         .DecorationManager => hypoland.proto.ZXDG_DECORATION_MANAGER_V1
         .ScreencopyManager => hypoland.proto.ZWLR_SCREENCOPY_MANAGER_V1
-        .DataDeviceManager => hypoland.proto.WL_DATA_DEVICE_MANAGER
+        .CopyManager { via } => match via {
+            .Core => hypoland.proto.WL_DATA_DEVICE_MANAGER
+            .Primary => hypoland.proto.ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1
+            .Ext => hypoland.proto.EXT_DATA_CONTROL_MANAGER_V1
+            .Wlr => hypoland.proto.ZWLR_DATA_CONTROL_MANAGER_V1
+        }
         .Viewporter => hypoland.proto.WP_VIEWPORTER
         .Dmabuf => hypoland.proto.ZWP_LINUX_DMABUF_V1
         .LayerShell => hypoland.proto.ZWLR_LAYER_SHELL_V1
@@ -166,14 +174,75 @@ priv fn Server.dispatch(mut s: Server, c: u64, h: hypoland.wire.Header, body: [u
             let _ = hypoland.proto.WlTouch.decode(op, mut r, mut fds)?
             s.forget(c, id)
         }
-        .DataDeviceManager => match hypoland.proto.WlDataDeviceManager.decode(op, mut r, mut fds)? {
-            .CreateDataSource { id_ } => s.add(c, id_, Kind.DataSource, o.version)?
-            .GetDataDevice { id_, .. } => s.add(c, id_, Kind.DataDevice, o.version)?
-            _ => s.forget(c, id)
+        .CopyManager { via } => match via {
+            .Core => match hypoland.proto.WlDataDeviceManager.decode(op, mut r, mut fds)? {
+                .CreateDataSource { id_ } => s.new_source(c, id_, via, o.version)?
+                .GetDataDevice { id_, seat } => s.new_receiver(c, id, id_, seat, via, o.version)?
+                .Release => s.forget(c, id)
+            }
+            .Primary => match hypoland.proto.ZwpPrimarySelectionDeviceManagerV1.decode(op, mut r, mut fds)? {
+                .CreateSource { id_ } => s.new_source(c, id_, via, o.version)?
+                .GetDevice { id_, seat } => s.new_receiver(c, id, id_, seat, via, o.version)?
+                .Destroy => s.forget(c, id)
+            }
+            .Ext => match hypoland.proto.ExtDataControlManagerV1.decode(op, mut r, mut fds)? {
+                .CreateDataSource { id_ } => s.new_source(c, id_, via, o.version)?
+                .GetDataDevice { id_, seat } => s.new_receiver(c, id, id_, seat, via, o.version)?
+                .Destroy => s.forget(c, id)
+            }
+            .Wlr => match hypoland.proto.ZwlrDataControlManagerV1.decode(op, mut r, mut fds)? {
+                .CreateDataSource { id_ } => s.new_source(c, id_, via, o.version)?
+                .GetDataDevice { id_, seat } => s.new_receiver(c, id, id_, seat, via, o.version)?
+                .Destroy => s.forget(c, id)
+            }
         }
-        // copying and dragging are not ported yet
-        .DataDevice => if hypoland.proto.WlDataDevice.decode(op, mut r, mut fds)? is .Release { s.forget(c, id) }
-        .DataSource => if hypoland.proto.WlDataSource.decode(op, mut r, mut fds)? is .Destroy { s.forget(c, id) }
+        .CopyDevice { via } => match via {
+            .Core => s.on_data_device(c, id, hypoland.proto.WlDataDevice.decode(op, mut r, mut fds)?)?
+            .Primary => match hypoland.proto.ZwpPrimarySelectionDeviceV1.decode(op, mut r, mut fds)? {
+                .SetSelection { source, .. } => s.select(c, id, via, source, true)?
+                .Destroy => s.drop_receiver(c, id)
+            }
+            .Ext => match hypoland.proto.ExtDataControlDeviceV1.decode(op, mut r, mut fds)? {
+                .SetSelection { source } => s.select(c, id, via, source, false)?
+                .SetPrimarySelection { source } => s.select(c, id, via, source, true)?
+                .Destroy => s.drop_receiver(c, id)
+            }
+            .Wlr => match hypoland.proto.ZwlrDataControlDeviceV1.decode(op, mut r, mut fds)? {
+                .SetSelection { source } => s.select(c, id, via, source, false)?
+                .SetPrimarySelection { source } => s.select(c, id, via, source, true)?
+                .Destroy => s.drop_receiver(c, id)
+            }
+        }
+        .CopySource { at } => match s.clip.sources[at].via {
+            .Core => s.on_data_source(c, id, at, hypoland.proto.WlDataSource.decode(op, mut r, mut fds)?)
+            .Primary => match hypoland.proto.ZwpPrimarySelectionSourceV1.decode(op, mut r, mut fds)? {
+                .Offer { mime_type } => s.add_mime(at, mime_type)
+                .Destroy => s.end_source(c, id, at)
+            }
+            .Ext => match hypoland.proto.ExtDataControlSourceV1.decode(op, mut r, mut fds)? {
+                .Offer { mime_type } => s.add_mime(at, mime_type)
+                .Destroy => s.end_source(c, id, at)
+            }
+            .Wlr => match hypoland.proto.ZwlrDataControlSourceV1.decode(op, mut r, mut fds)? {
+                .Offer { mime_type } => s.add_mime(at, mime_type)
+                .Destroy => s.end_source(c, id, at)
+            }
+        }
+        .CopyOffer { at } => match s.clip.offers[at].via {
+            .Core => s.on_data_offer(c, id, at, hypoland.proto.WlDataOffer.decode(op, mut r, mut fds)?)
+            .Primary => match hypoland.proto.ZwpPrimarySelectionOfferV1.decode(op, mut r, mut fds)? {
+                .Receive { mime_type, fd } => s.paste(at, mime_type, fd)
+                .Destroy => s.end_offer(c, id, at)
+            }
+            .Ext => match hypoland.proto.ExtDataControlOfferV1.decode(op, mut r, mut fds)? {
+                .Receive { mime_type, fd } => s.paste(at, mime_type, fd)
+                .Destroy => s.end_offer(c, id, at)
+            }
+            .Wlr => match hypoland.proto.ZwlrDataControlOfferV1.decode(op, mut r, mut fds)? {
+                .Receive { mime_type, fd } => s.paste(at, mime_type, fd)
+                .Destroy => s.end_offer(c, id, at)
+            }
+        }
         .Viewporter => match hypoland.proto.WpViewporter.decode(op, mut r, mut fds)? {
             .Destroy => s.forget(c, id)
             .GetViewport { id_, surface } => {

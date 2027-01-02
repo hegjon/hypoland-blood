@@ -123,6 +123,8 @@ int32_t hl_signals(void) {
     if (sigprocmask(SIG_BLOCK, &set, NULL) < 0)
         return -1;
     signal(SIGCHLD, SIG_IGN);
+    /* a program that asked for the clipboard can be gone before it has it */
+    signal(SIGPIPE, SIG_IGN);
     return signalfd(-1, &set, SFD_CLOEXEC | SFD_NONBLOCK);
 }
 
@@ -143,6 +145,7 @@ int32_t hl_spawn(const char *command) {
     sigemptyset(&none);
     sigprocmask(SIG_SETMASK, &none, NULL);
     signal(SIGCHLD, SIG_DFL);
+    signal(SIGPIPE, SIG_DFL);
     setsid();
     execl("/bin/sh", "sh", "-c", command, (char *)NULL);
     _exit(127);
@@ -180,7 +183,9 @@ int64_t hl_output(const char *command, uint8_t *out, size_t len) {
     sigset_t none, was;
     sigemptyset(&none);
     sigprocmask(SIG_SETMASK, &none, &was);
+    void (*pipes)(int) = signal(SIGPIPE, SIG_DFL);
     FILE *f = popen(command, "re");
+    signal(SIGPIPE, pipes);
     sigprocmask(SIG_SETMASK, &was, NULL);
     if (!f)
         return -1;

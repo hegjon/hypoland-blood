@@ -43,6 +43,8 @@ in the `DISPLAY` of what is started from here. `xwayland.enabled = false` turns 
 | `drag.blood` | `src/layout/supplementary/DragController.cpp`, and snapping to edges from `src/layout/LayoutManager.cpp` |
 | `virtual.blood` | `src/protocols/VirtualPointer.cpp` |
 | `x11.blood`, `c/xwm.c` | `src/xwayland`, `src/protocols/XWaylandShell.cpp`, `src/desktop/view/window/X11Backend.cpp`, and what is for X11 in `Window.cpp`, `WindowTarget.cpp`, `FocusState.cpp` and `ViewHitTester.cpp` |
+| `clipboard.blood` | `src/protocols/core/DataDevice.cpp` without dragging, `PrimarySelection.cpp`, `ExtDataDevice.cpp`, `DataDeviceWlr.cpp`, and the selections of `SeatManager.cpp` |
+| `xclip.blood` | the clipboard and the primary selection between X11 and Wayland: `src/xwayland/XDataSource.cpp`, and `SXSelection` and `SXTransfer` of `XWM.cpp` |
 | `layers.blood` | `src/protocols/LayerShell.cpp`, `src/desktop/view/LayerSurface.cpp`, and from `src/render/Renderer.cpp` where layers go |
 | `popup.blood` | the positioner of `src/protocols/XDGShell.cpp` |
 | `keys.blood` | `src/keybinds`, with the parts of `tests/keybinds` that apply |
@@ -84,12 +86,12 @@ HDR and VRR, showing a client's buffer directly, and frames for a card from the 
 atomic commits. Explicit sync, YUV buffers, screenshots into GPU memory and drawing only
 what has changed; gestures, tablets, lid switches, options for one device (`hl.device`), a state for each keyboard
 and `emulate_discrete_scroll`; touch,
-the clipboard, dragging, pointer locks and themes of hyprcursor; focus going to what ends up under the pointer
+dragging things from one window to another, pointer locks and themes of hyprcursor; focus going to what ends up under the pointer
 when the layout changes;
 resizing windows at their borders; grouped and special-workspace windows; the master, scrolling and
 monocle layouts; more than one output, scaling and
 transforms; layer rules; animations, blur, shadows and rounding; window and workspace rules; session
-lock; of X11, the clipboard and dragging between it and Wayland, pings, and its options for scaling; the event socket (`.socket2.sock`); plugins.
+lock; of X11, dragging between it and Wayland, pings, and its options for scaling; the event socket (`.socket2.sock`); plugins.
 
 ## Tests
 
@@ -117,6 +119,8 @@ lock; of X11, the clipboard and dragging between it and Wayland, pings, and its 
 - `scripts/pinned.py`: pinned windows: that they stay on the screen and above all others, the focus, fullscreen, and dialogs.
 - `scripts/x11.py`: X11 windows, made by hand with `scripts/x.py`: Xwayland starting, ending and coming back, sizes, dialogs,
   menus, the focus, what programs ask for, and closing them.
+- `scripts/clipboard.py`: copying and pasting, with programs made by hand in `scripts/copier.py`, wl-clipboard and foot: the clipboard
+  and the primary selection, programs that watch both, and X11 in both directions, also in parts and when Xwayland ends.
 - `scripts/drag.py`: moving and resizing windows with the pointer, by binds and as clients ask for it, with a virtual pointer.
 - `scripts/lua.py`: configs with modules, errors and commands, and Lua from hyprctl.
 - `scripts/fuzz.py`: many clients sending well-formed messages with random contents. The server must
@@ -152,6 +156,9 @@ lock; of X11, the clipboard and dragging between it and Wayland, pings, and its 
   its workspace is hidden is in the layout of one workspace and on the other; one that closes below a fullscreen window does
   not take input when it is shown again; and when a program ends the fullscreen state of a window that is maximized too or is
   below another one, others stay covered by nothing or a tile keeps the size of the screen.
+- `scripts/compare_clipboard.py`: the same Wayland and X11 programs copy, paste, get the focus and the pointer, and end at random
+  on both, and what each of them is told and gets is compared after each step. One X11 program pastes at a time: with several,
+  0.4.0 can give one what another asked for, and forgets the rest of a part that a slow reader did not take. The port does not.
 - `scripts/apart.sh COMMAND`: a sandbox for the scripts that compare, with a headless one of these as the session outside. In there the
   C++ one can not get to the seat or the session of the machine, and many can run at once. It needs bubblewrap. Only
   `compare_binds.py` does not work in there.

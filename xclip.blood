@@ -1,0 +1,406 @@
+/// The clipboard and the primary selection between X11 programs and the others: `SXSelection` and `SXTransfer` of
+/// `src/xwayland/XWM.cpp`, and `XDataSource.cpp`.
+///
+/// What a Wayland client copies belongs to a window of ours in X. An X11 program that asks for it gets it through a pipe that
+/// the client writes to (`Push`), and what an X11 program has copied is written to the client's pipe (`Pull`).
+///
+/// The C++ goes wrong where several of these run at once, or where a program sends in parts to a client that reads slowly:
+/// it takes the first one that waits instead of the one meant, and forgets a part that is not written yet. That is not
+/// copied.
+namespace hypoland.server
+
+/// What an X11 program has copied, and the atoms that it knows this by.
+pub struct XCopy {
+    pub number: u64 = 0
+    pub mimes: Vec<str> = Vec.new<str>()
+    atoms: Vec<u32> = Vec.new<u32>()
+}
+
+/// Of the clipboard or of the primary selection.
+pub struct XSelection {
+    pub copy: XCopy = XCopy {}
+    /// The window that has it is ours, since this time of the X server.
+    ours: bool = false
+    time: u32 = 0
+    /// To be taken again when an X11 program gets the keyboard, in case that another one took it meanwhile.
+    again: bool = false
+}
+
+/// What an X11 program asked for.
+@derive(Copy)
+pub struct XRequest {
+    window: u32
+    selection: u32
+    target: u32
+    property: u32
+    time: u32
+}
+
+/// From a Wayland client to an X11 program.
+pub struct Push {
+    pub fd: i32
+    polled: bool = false
+    request: XRequest
+    data: Vec<u8> = Vec.new<u8>()
+}
+
+/// From an X11 program to a Wayland client.
+pub struct Pull {
+    pub fd: i32
+    polled: bool = false
+    /// The window of ours that it comes to.
+    window: u32
+    data: Vec<u8> = Vec.new<u8>()
+    written: u64 = 0
+    /// It comes in parts, and the next one is there.
+    parts: bool = false
+    more: bool = false
+}
+
+/// A descriptor to be closed once the poller has let go of it.
+@derive(Copy)
+pub struct Spent {
+    pub fd: i32
+    pub polled: bool = false
+}
+
+const TEXT_MIME: str = "text/plain"
+const UTF8_MIME: str = "text/plain;charset=utf-8"
+/// Places in the list of atoms.
+const TARGETS: i32 = 56
+const TIMESTAMP: i32 = 57
+const CHUNK: u64 = 65536
+
+priv fn place(primary: bool) -> u64 { if primary { 1 } else { 0 } }
+
+priv fn number(primary: bool) -> i32 { if primary { 1 } else { 0 } }
+
+// ---- what an X11 program copied ----
+
+/// `copy` is not the latest one of its kind any more.
+priv fn Server.x_copy(s: Server, copy: u64) -> Option<u64> {
+    for k in 0..2u64 { if s.x.selections[k].copy.number == copy { return .Some(k) } }
+    .None
+}
+
+pub fn Server.x_mimes(s: Server, copy: u64) -> Vec<str> {
+    let .Some(k) = s.x_copy(copy) else { return Vec.new<str>() }
+    s.x.selections[k].copy.mimes.clone()
+}
+
+/// Has an X11 program send what it has copied. False if it has nothing like that.
+pub fn Server.fetch_from_x(mut s: Server, copy: u64, primary: bool, mime: str, fd: i32) -> bool {
+    let .Some(k) = s.x_copy(copy) else { return false }
+    if mime != TEXT_MIME && mime != UTF8_MIME && !s.x.selections[k].copy.mimes.contains(mime) { return false }
+    let atom = 0u32
+    for i in 0..s.x.selections[k].copy.mimes.len() {
+        if atom == 0 && s.x.selections[k].copy.mimes[i] == mime { atom = s.x.selections[k].copy.atoms[i] }
+    }
+    // also if its program has targets that are called like this
+    let known = if mime == TEXT_MIME { TEXT } else if mime == UTF8_MIME { UTF8_STRING } else { 0i32 }
+    s.x.todo.push(XCall.Convert { primary: primary, known: known, target: atom, fd: fd })
+    true
+}
+
+pub fn Server.convert_x(mut s: Server, primary: bool, known: i32, target: u32, fd: i32) needs { Xwm } {
+    Xwm.unblock(fd)
+    let window = Xwm.convert(number(primary), if known != 0 { Xwm.atom(known) } else { target })
+    s.x.pulls.push(Pull { fd: fd, window: window })
+}
+
+/// The name of an atom as a type of content.
+priv fn mime_of(atom: u32) -> Option<str> needs { Xwm } {
+    if atom == Xwm.atom(UTF8_STRING) { return .Some(UTF8_MIME) }
+    if atom == Xwm.atom(TEXT) { return .Some(TEXT_MIME) }
+    let buf: Vec<u8> = Vec.filled(1024, 0u8)
+    let n = Xwm.atom_name(atom, mut buf)
+    if n < 0 { .None } else { .Some(std.text.from_utf8_lossy(buf[0..n.to_u64()])) }
+}
+
+priv fn atom_of(mime: str) -> u32 needs { Xwm } {
+    if mime == UTF8_MIME { Xwm.atom(UTF8_STRING) } else if mime == TEXT_MIME { Xwm.atom(TEXT) } else { Xwm.intern(std.bytes.of_str(mime)) }
+}
+
+/// The program that has a selection said what it can give: `setClipboardToWayland`.
+priv fn Server.take_copy(mut s: Server, k: u64) needs { Xwm } {
+    let found: Vec<u32> = Vec.filled(4096, 0u32)
+    let n = Xwm.targets(k.to_i32(), mut found)
+    let copy = XCopy {}
+    for i in 0..n.to_u64() {
+        if found[i] == Xwm.atom(TARGETS) || found[i] == Xwm.atom(TIMESTAMP) { continue }
+        let .Some(mime) = mime_of(found[i]) else { continue }
+        copy.mimes.push(mime)
+        copy.atoms.push(found[i])
+    }
+    if copy.mimes.is_empty() { return }
+    s.x.copies += 1
+    copy.number = s.x.copies
+    s.x.selections[k].copy = copy
+    s.hand_over(k == 1, Holder.X11 { copy: s.x.copies })
+}
+
+// ---- who has the selections in X ----
+
+/// Something was copied. If it was a Wayland client, then a window of ours has it in X: `onSelection`.
+pub fn Server.own_in_x(mut s: Server, primary: bool) {
+    if !s.x.on || !(s.holder(primary) is .Client { .. }) { return }
+    s.x.todo.push(XCall.Own { primary: primary })
+    s.x.selections[place(primary)].again = true
+}
+
+/// The keyboard has gone somewhere else: `onKeyboardFocus`.
+pub fn Server.own_again(mut s: Server) {
+    if !s.x.on || s.clip.typing.is_none() || s.clip.typing != s.x.client { return }
+    for primary in [false, true] {
+        if !s.x.selections[place(primary)].again { continue }
+        s.own_in_x(primary)
+        s.x.selections[place(primary)].again = false
+    }
+}
+
+/// `handleSelectionXFixesNotify`
+pub fn Server.on_x_owner(mut s: Server, v: Vec<i32>) needs { Xwm } {
+    if v[0] > 1 { return }
+    let k = v[0].to_u64()
+    if v[1] == 0 {
+        if !s.x.selections[k].ours { s.hand_over(k == 1, .Nobody) }
+        s.x.selections[k].ours = false
+        return
+    }
+    s.x.selections[k].ours = v[3] != 0
+    if v[3] != 0 { s.x.selections[k].time = v[2].cast_unsigned() } else { Xwm.ask_targets(v[0], v[2].cast_unsigned()) }
+}
+
+/// Something that was asked for is there, or not to be had: `handleSelectionNotify`.
+pub fn Server.on_x_converted(mut s: Server, v: Vec<i32>) needs { Xwm } {
+    if v[1] > 1 { return }
+    if v[3] != 0 {
+        // only a program that has the focus may copy
+        if v[2] != 0 && s.x.focused != 0 { s.take_copy(v[1].to_u64()) }
+        return
+    }
+    let .Some(n) = s.pull_of(v[0].cast_unsigned()) else { return }
+    if v[2] == 0 { s.end_pull(n) } else { s.read_pull(n) }
+}
+
+// ---- X11 to Wayland ----
+
+priv fn Server.pull_of(s: Server, window: u32) -> Option<u64> {
+    for n in 0..s.x.pulls.len() { if s.x.pulls[n].window == window { return .Some(n) } }
+    .None
+}
+
+priv fn Server.end_pull(mut s: Server, n: u64) needs { Xwm } {
+    Xwm.drop(s.x.pulls[n].window)
+    s.x.spent.push(Spent { fd: s.x.pulls[n].fd, polled: s.x.pulls[n].polled })
+    let _ = s.x.pulls.try_remove(n)
+}
+
+/// The next part has come, if this window is one that waits for such. It is fetched once the last one is written, and only
+/// then the program sends another.
+pub fn Server.on_x_part(mut s: Server, window: u32) -> bool needs { Xwm } {
+    let .Some(n) = s.pull_of(window) else { return false }
+    if s.x.pulls[n].parts {
+        if s.x.pulls[n].data.is_empty() { s.read_pull(n) } else { s.x.pulls[n].more = true }
+    }
+    true
+}
+
+priv fn Server.read_pull(mut s: Server, n: u64) needs { Xwm } {
+    let parts = 0i32
+    let size = Xwm.fetch(s.x.pulls[n].window, mut parts)
+    if parts != 0 && size >= 0 {
+        s.x.pulls[n].parts = true
+        return
+    }
+    if size <= 0 {
+        s.end_pull(n)
+        return
+    }
+    let data: Vec<u8> = Vec.filled(size.to_u64(), 0u8)
+    Xwm.fetched(mut data)
+    s.x.pulls[n].data = data
+    s.x.pulls[n].written = 0
+    s.write_pull(n)
+}
+
+/// Writes as much as there is room for.
+priv fn Server.write_pull(mut s: Server, n: u64) needs { Xwm } {
+    while s.x.pulls[n].written < s.x.pulls[n].data.len() {
+        let done = Xwm.write(s.x.pulls[n].fd, s.x.pulls[n].data[s.x.pulls[n].written..]) catch {
+            std.os.Errno { code } => {
+                // the client does not read it any more
+                if code != std.os.EAGAIN { s.end_pull(n) }
+                return
+            }
+        }
+        s.x.pulls[n].written += done.to_u64()
+    }
+    s.x.pulls[n].data = Vec.new<u8>()
+    if !s.x.pulls[n].parts {
+        s.end_pull(n)
+    } else if s.x.pulls[n].more {
+        s.x.pulls[n].more = false
+        s.read_pull(n)
+    }
+}
+
+// ---- Wayland to X11 ----
+
+/// An X11 program wants something that we have: `handleSelectionRequest`.
+pub fn Server.on_x_request(mut s: Server, v: Vec<i32>) needs { Xwm } {
+    let r = XRequest {
+        window: v[0].cast_unsigned(), target: v[2].cast_unsigned(), property: v[3].cast_unsigned(), time: v[4].cast_unsigned()
+        selection: v[5].cast_unsigned()
+    }
+    if !s.give(v[1], r, v[6]) { refuse(r) }
+}
+
+priv fn refuse(r: XRequest) needs { Xwm } { Xwm.answer(r.window, r.selection, r.target, 0, r.time) }
+
+priv fn grant(r: XRequest) needs { Xwm } { Xwm.answer(r.window, r.selection, r.target, r.property, r.time) }
+
+priv fn Server.give(mut s: Server, selection: i32, r: XRequest, target: i32) -> bool needs { Xwm } {
+    if selection > 1 { return false }
+    // others may not look at what is copied
+    if s.clip.typing.is_none() || s.clip.typing != s.x.client { return false }
+    let primary = selection == 1
+    let from = s.holder(primary)
+    match target {
+        TARGETS => {
+            let atoms = [Xwm.atom(TIMESTAMP), Xwm.atom(TARGETS)].to_vec()
+            // of the primary selection they are not said, which is what the C++ does
+            if !primary { for m in s.mimes_of(from) { atoms.push(atom_of(m)) } }
+            Xwm.give_numbers(r.window, r.property, 1, atoms)
+            grant(r)
+            return true
+        }
+        TIMESTAMP => {
+            Xwm.give_numbers(r.window, r.property, 0, [s.x.selections[selection.to_u64()].time])
+            grant(r)
+            return true
+        }
+        _ => {}
+    }
+    let .Some(wanted) = mime_of(r.target) else { return false }
+    if wanted == "DELETE" {
+        grant(r)
+        return true
+    }
+    // what a program of this X server has copied is not ours to give
+    if !(from is .Client { .. }) { return false }
+    let .Some(mime) = nearest(s.mimes_of(from), wanted) else { return false }
+    let ends: Vec<i32> = Vec.filled(2, -1i32)
+    let _ = Xwm.pipe(mut ends) catch { _ => return false }
+    s.fetch_from(from, primary, mime, ends[1])
+    s.x.pushes.push(Push { fd: ends[0], request: r })
+    true
+}
+
+/// The type that was asked for, or else the first that starts with the same kind, or has it in it, or any.
+priv fn nearest(mimes: Vec<str>, wanted: str) -> Option<str> {
+    if mimes.is_empty() { return .None }
+    if mimes.contains(wanted) { return .Some(wanted.clone()) }
+    let kind = std.text.split(wanted, "/")[0]
+    for m in mimes { if std.text.starts_with(m, kind) { return .Some(m.clone()) } }
+    for m in mimes { if std.text.contains(m, kind) { return .Some(m.clone()) } }
+    .Some(mimes[0].clone())
+}
+
+/// Something has come through the pipe of a client, or the client has closed it.
+priv fn Server.read_push(mut s: Server, n: u64) needs { Xwm } {
+    let buf: Vec<u8> = Vec.filled(CHUNK, 0u8)
+    let got = Xwm.read(s.x.pushes[n].fd, mut buf) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EAGAIN { return }
+            -1i64
+        }
+    }
+    if got > 0 {
+        s.x.pushes[n].data.push_bytes(buf[0..got.to_u64()])
+        // the C++ loses its connection to the X server with so much
+        if s.x.pushes[n].data.len().to_i64() <= Xwm.most() { return }
+    }
+    let r = s.x.pushes[n].request
+    if got == 0 && !s.x.pushes[n].data.is_empty() {
+        Xwm.give(r.window, r.property, r.target, s.x.pushes[n].data)
+        grant(r)
+    } else { refuse(r) }
+    s.x.spent.push(Spent { fd: s.x.pushes[n].fd, polled: s.x.pushes[n].polled })
+    let _ = s.x.pushes.try_remove(n)
+}
+
+// ---- the pipes ----
+
+/// The poller says that a pipe is ready. It may be one that has ended since.
+pub fn Server.on_pipe(mut s: Server, fd: i32) needs { Xwm } {
+    if !s.x.on { return }
+    for n in 0..s.x.pushes.len() {
+        if s.x.pushes[n].fd == fd {
+            s.read_push(n)
+            return
+        }
+    }
+    for n in 0..s.x.pulls.len() {
+        if s.x.pulls[n].fd == fd {
+            s.write_pull(n)
+            return
+        }
+    }
+}
+
+/// What the poller has to do for a pipe.
+@derive(Copy, Eq, Show)
+pub enum Watch {
+    Read { fd: i32 }
+    Write { fd: i32 }
+    Stop { fd: i32 }
+}
+
+/// Pipes that it is to look after from now on, or not any more. Those that are closed are in `spent`.
+pub fn Server.watches(mut s: Server) -> Vec<Watch> {
+    let all: Vec<Watch> = []
+    for n in 0..s.x.pushes.len() {
+        if s.x.pushes[n].polled { continue }
+        s.x.pushes[n].polled = true
+        all.push(Watch.Read { fd: s.x.pushes[n].fd })
+    }
+    for n in 0..s.x.pulls.len() {
+        let waits = !s.x.pulls[n].data.is_empty()
+        if s.x.pulls[n].polled == waits { continue }
+        s.x.pulls[n].polled = waits
+        all.push(if waits { Watch.Write { fd: s.x.pulls[n].fd } } else { Watch.Stop { fd: s.x.pulls[n].fd } })
+    }
+    all
+}
+
+/// The poller does not take a descriptor, which a client can make up: there is no telling when that has room.
+pub fn Server.give_up_pipe(mut s: Server, fd: i32) needs { Xwm } {
+    for n in 0..s.x.pulls.len() {
+        if s.x.pulls[n].fd == fd {
+            s.x.pulls[n].polled = false
+            s.end_pull(n)
+            return
+        }
+    }
+}
+
+/// X11 has ended, and all that was under way with it. What a program had copied can not be pasted any more.
+pub fn Server.end_selections(mut s: Server) {
+    for p in s.x.pushes { s.x.spent.push(Spent { fd: p.fd, polled: p.polled }) }
+    for p in s.x.pulls { s.x.spent.push(Spent { fd: p.fd, polled: p.polled }) }
+    for call in s.x.todo { if call is .Convert { fd, .. } { s.x.spent.push(Spent { fd: fd }) } }
+    // nobody is told
+    if s.clip.copied is .X11 { .. } { s.clip.copied = Holder.Nobody }
+    if s.clip.marked is .X11 { .. } { s.clip.marked = Holder.Nobody }
+}
+
+test "the type that is given for another one" {
+    let mimes: Vec<str> = ["image/png", "text/html", "text/plain", "UTF8_STRING"]
+    assert nearest(mimes, "text/plain") == .Some("text/plain")
+    assert nearest(mimes, "text/uri-list") == .Some("text/html")
+    assert nearest(mimes, "STRING") == .Some("UTF8_STRING")
+    assert nearest(mimes, "audio/ogg") == .Some("image/png")
+    let none: Vec<str> = []
+    assert nearest(none, "text/plain") == .None
+}

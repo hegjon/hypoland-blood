@@ -7,7 +7,7 @@ Package {
         common: Link {
             c_sources: ["c/sock.c", "c/sys.c", "c/gpu.c", "c/drm.c", "c/input.c", "c/xwm.c"]
             include_dirs: ["c/include"]
-            libs: ["xkbcommon", "gbm", "EGL", "GLESv2", "drm", "seat", "udev", "input", "xcb", "xcb-composite", "xcb-icccm", "xcb-render", "xcb-res"]
+            libs: ["xkbcommon", "gbm", "EGL", "GLESv2", "drm", "seat", "udev", "input", "xcb", "xcb-composite", "xcb-icccm", "xcb-render", "xcb-res", "xcb-xfixes"]
         }
     }
     toolchain: "0.0.30"

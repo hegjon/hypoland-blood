@@ -1,0 +1,379 @@
+/// Copying and pasting: `setCurrentSelection` of `src/managers/SeatManager.cpp`, `src/protocols/core/DataDevice.cpp` without
+/// dragging, `PrimarySelection.cpp`, `ExtDataDevice.cpp` and `DataDeviceWlr.cpp`.
+///
+/// There are two of them: the clipboard, and the primary selection for what is marked and pasted with the middle button.
+/// The protocols only differ in who is told: the client with the keyboard, the one under the pointer, or all.
+/// What X11 programs copy is in `xclip.blood`.
+namespace hypoland.server
+
+@derive(Copy, Eq, Show)
+pub enum Via { Core, Primary, Ext, Wlr }
+
+/// Who has something to paste.
+@derive(Copy, Eq, Show)
+pub enum Holder {
+    Nobody
+    Client { source: u64 }
+    /// An X11 program, with a number that tells this time from the others.
+    X11 { copy: u64 }
+}
+
+pub struct Source {
+    pub alive: bool = true
+    pub client: u64
+    pub id: u32
+    pub via: Via
+    pub mimes: Vec<str> = Vec.new<str>()
+    /// Of dragging, but a selection tells them too. Sources of the other protocols are for all.
+    pub actions: u32 = 0
+}
+
+/// What a client was told that it can paste.
+@derive(Copy)
+pub struct Offer {
+    pub alive: bool = true
+    pub client: u64
+    pub id: u32
+    pub via: Via
+    pub primary: bool
+    pub from: Holder
+    /// There is a newer one, or its client does not have the focus any more.
+    pub dead: bool = false
+    pub accepted: bool = false
+}
+
+@derive(Copy)
+pub struct Receiver {
+    pub client: u64
+    pub id: u32
+    pub via: Via
+    pub version: u32
+}
+
+pub struct Clipboard {
+    pub copied: Holder = Holder.Nobody
+    pub marked: Holder = Holder.Nobody
+    pub sources: Vec<Source> = Vec.new<Source>()
+    pub offers: Vec<Offer> = Vec.new<Offer>()
+    /// The data devices, the oldest first. Only the first one of a client counts where not all are told.
+    pub receivers: Vec<Receiver> = Vec.new<Receiver>()
+    /// The clients that have the keyboard and the pointer, if they knew the seat when they got them: `keyboardFocusResource`.
+    pub typing: Option<u64> = Option.None
+    pub pointing: Option<u64> = Option.None
+}
+
+const ALL_ACTIONS: u32 = 7
+const LONGEST_MIME: u64 = 60000
+
+pub fn Server.holder(s: Server, primary: bool) -> Holder { if primary { s.clip.marked } else { s.clip.copied } }
+
+// ---- requests ----
+
+pub fn Server.new_source(mut s: Server, c: u64, id: u32, via: Via, version: u32) fails { ProtoError } {
+    let at = s.clip.sources.len()
+    for i in 0..s.clip.sources.len() {
+        if !s.clip.sources[i].alive {
+            at = i
+            break
+        }
+    }
+    s.add(c, id, Kind.CopySource { at: at }, version)?
+    let f = Source { client: c, id: id, via: via }
+    if at == s.clip.sources.len() { s.clip.sources.push(f) } else { s.clip.sources[at] = f }
+}
+
+pub fn Server.new_receiver(mut s: Server, c: u64, on: u32, id: u32, seat: u32, via: Via, version: u32) fails { ProtoError } {
+    let .Some(o) = s.object(c, seat) else { fail no_such(on, seat) }
+    if !(o.kind is .Seat) { fail no_such(on, seat) }
+    s.add(c, id, Kind.CopyDevice { via: via }, version)?
+    let d = Receiver { client: c, id: id, via: via, version: version }
+    s.clip.receivers.push(d)
+    // the others wait until they get the focus the next time
+    if via is .Ext | .Wlr {
+        s.offer(d, s.clip.copied, false)
+        s.offer(d, s.clip.marked, true)
+    }
+}
+
+priv fn no_such(on: u32, id: u32) -> ProtoError { ProtoError { object: on, code: 0, message: "invalid object $id" } }
+
+/// A client copies something, or with 0 for the source nothing. The serial does not matter, and neither does it that a source
+/// was used before.
+pub fn Server.select(mut s: Server, c: u64, on: u32, via: Via, source: u32, primary: bool) fails { ProtoError } {
+    let to = Holder.Nobody
+    if source != 0 {
+        let .Some(o) = s.object(c, source) else { fail no_such(on, source) }
+        let .CopySource { at } = o.kind else { fail no_such(on, source) }
+        if s.clip.sources[at].via != via { fail no_such(on, source) }
+        to = Holder.Client { source: at }
+    }
+    if via is .Primary && !s.config.middle_click_paste { to = Holder.Nobody }
+    s.hand_over(primary, to)
+}
+
+pub fn Server.on_data_device(mut s: Server, c: u64, id: u32, q: hypoland.proto.WlDataDevice) fails { ProtoError } {
+    match q {
+        .SetSelection { source, .. } => s.select(c, id, .Core, source, false)?
+        .Release => s.drop_receiver(c, id)
+        // dragging is not ported yet
+        .StartDrag { .. } => {}
+    }
+}
+
+pub fn Server.on_data_source(mut s: Server, c: u64, id: u32, at: u64, q: hypoland.proto.WlDataSource) {
+    match q {
+        .Offer { mime_type } => s.add_mime(at, mime_type)
+        .SetActions { dnd_actions } => s.clip.sources[at].actions = dnd_actions
+        .Destroy => s.end_source(c, id, at)
+    }
+}
+
+/// Names that are not UTF-8 get longer, and then may not fit in a message to another client any more.
+pub fn Server.add_mime(mut s: Server, at: u64, mime: str) {
+    if mime.len() <= LONGEST_MIME { s.clip.sources[at].mimes.push(mime.clone()) }
+}
+
+pub fn Server.end_source(mut s: Server, c: u64, id: u32, at: u64) {
+    s.drop_source(at)
+    s.forget(c, id)
+}
+
+/// Its content can not be had any more.
+priv fn Server.drop_source(mut s: Server, at: u64) {
+    let gone = Holder.Client { source: at }
+    if s.clip.copied == gone { s.hand_over(false, .Nobody) }
+    if s.clip.marked == gone { s.hand_over(true, .Nobody) }
+    for k in 0..s.clip.offers.len() { if s.clip.offers[k].from == gone { s.clip.offers[k].from = Holder.Nobody } }
+    s.clip.sources[at].alive = false
+    s.clip.sources[at].mimes.clear()
+}
+
+pub fn Server.drop_receiver(mut s: Server, c: u64, id: u32) {
+    s.clip.receivers.retain { d => d.client != c || d.id != id }
+    s.forget(c, id)
+}
+
+pub fn Server.on_data_offer(mut s: Server, c: u64, id: u32, at: u64, q: hypoland.proto.WlDataOffer) {
+    match q {
+        .Accept { mime_type, .. } => {
+            if s.clip.offers[at].dead || s.clip.offers[at].from is .Nobody { return }
+            s.accept(s.clip.offers[at].from, mime_type ?? "")
+            s.clip.offers[at].accepted = mime_type.is_some()
+        }
+        .Receive { mime_type, fd } => s.paste(at, mime_type, fd)
+        // both are of dragging
+        .Finish => s.clip.offers[at].dead = true
+        .SetActions { .. } => {}
+        .Destroy => s.end_offer(c, id, at)
+    }
+}
+
+pub fn Server.end_offer(mut s: Server, c: u64, id: u32, at: u64) {
+    s.clip.offers[at].alive = false
+    s.forget(c, id)
+}
+
+/// Passes on what a client would take, which only sources of the core protocol hear.
+priv fn Server.accept(mut s: Server, from: Holder, mime: str) {
+    let .Client { source } = from else { return }
+    let (c, id) = (s.clip.sources[source].client, s.clip.sources[source].id)
+    if !(s.clip.sources[source].via is .Core) { return }
+    if mime.is_empty() { hypoland.proto.WlDataSource.send_target(mut s.clients[c].out, id, .None) }
+    else if s.clip.sources[source].mimes.contains(mime) { hypoland.proto.WlDataSource.send_target(mut s.clients[c].out, id, .Some(mime.clone())) }
+}
+
+/// A client wants the content of an offer written to a descriptor, which is closed if there is none.
+pub fn Server.paste(mut s: Server, at: u64, mime: str, fd: i32) {
+    let o = s.clip.offers[at]
+    if o.dead {
+        s.x.spent.push(Spent { fd: fd })
+        return
+    }
+    if o.via is .Core && !o.accepted { s.accept(o.from, mime) }
+    s.fetch_from(o.from, o.primary, mime, fd)
+}
+
+/// Has the one who copied write to a descriptor.
+pub fn Server.fetch_from(mut s: Server, from: Holder, primary: bool, mime: str, fd: i32) {
+    if from is .Client { source } {
+        let (c, id) = (s.clip.sources[source].client, s.clip.sources[source].id)
+        if s.clip.sources[source].mimes.contains(mime) {
+            match s.clip.sources[source].via {
+                .Core => hypoland.proto.WlDataSource.send_send(mut s.clients[c].out, id, mime, fd)
+                .Primary => hypoland.proto.ZwpPrimarySelectionSourceV1.send_send(mut s.clients[c].out, id, mime, fd)
+                .Ext => hypoland.proto.ExtDataControlSourceV1.send_send(mut s.clients[c].out, id, mime, fd)
+                .Wlr => hypoland.proto.ZwlrDataControlSourceV1.send_send(mut s.clients[c].out, id, mime, fd)
+            }
+            return
+        }
+    }
+    if from is .X11 { copy } {
+        if s.fetch_from_x(copy, primary, mime, fd) { return }
+    }
+    s.x.spent.push(Spent { fd: fd })
+}
+
+// ---- who has it ----
+
+/// What can be pasted as.
+pub fn Server.mimes_of(s: Server, from: Holder) -> Vec<str> {
+    match from {
+        .Nobody => Vec.new<str>()
+        .Client { source } => s.clip.sources[source].mimes.clone()
+        .X11 { copy } => s.x_mimes(copy)
+    }
+}
+
+/// Something else can be pasted from now on: `setCurrentSelection` and `setCurrentPrimarySelection`.
+pub fn Server.hand_over(mut s: Server, primary: bool, to: Holder) {
+    let from = s.holder(primary)
+    if from == to { return }
+    if from is .Client { source } {
+        let (c, id) = (s.clip.sources[source].client, s.clip.sources[source].id)
+        match s.clip.sources[source].via {
+            .Core => hypoland.proto.WlDataSource.send_cancelled(mut s.clients[c].out, id)
+            .Primary => hypoland.proto.ZwpPrimarySelectionSourceV1.send_cancelled(mut s.clients[c].out, id)
+            .Ext => hypoland.proto.ExtDataControlSourceV1.send_cancelled(mut s.clients[c].out, id)
+            .Wlr => hypoland.proto.ZwlrDataControlSourceV1.send_cancelled(mut s.clients[c].out, id)
+        }
+    }
+    if primary { s.clip.marked = to } else { s.clip.copied = to }
+    if primary { s.tell_pointing(to) } else { s.tell_typing(to) }
+    for via in [Via.Wlr, Via.Ext] {
+        s.kill_offers(via, primary)
+        for d in s.clip.receivers.clone() { if d.via == via { s.offer(d, to, primary) } }
+    }
+    s.own_in_x(primary)
+}
+
+/// Offers that are out of date can not be pasted from any more.
+priv fn Server.kill_offers(mut s: Server, via: Via, primary: bool) {
+    for k in 0..s.clip.offers.len() {
+        if s.clip.offers[k].via == via && s.clip.offers[k].primary == primary { s.clip.offers[k].dead = true }
+    }
+}
+
+priv fn Server.receiver_of(s: Server, c: u64, via: Via) -> Option<Receiver> {
+    for d in s.clip.receivers { if d.client == c && d.via == via { return .Some(d) } }
+    .None
+}
+
+/// Of the clipboard, only the client with the keyboard is told.
+priv fn Server.tell_typing(mut s: Server, from: Holder) {
+    s.kill_offers(.Core, false)
+    let .Some(c) = s.clip.typing else { return }
+    if s.receiver_of(c, .Core) is .Some(d) { s.offer(d, from, false) }
+}
+
+/// And of the primary selection, the one under the pointer. If that does not know the protocol, which goes for every X11
+/// program, then what was marked is lost, except for the clients that are told of everything.
+priv fn Server.tell_pointing(mut s: Server, from: Holder) {
+    s.kill_offers(.Primary, true)
+    let .Some(c) = s.clip.pointing else { return }
+    if s.receiver_of(c, .Primary) is .Some(d) { s.offer(d, from, true) } else { s.clip.marked = Holder.Nobody }
+}
+
+/// The keyboard has gone to another surface, or to none.
+pub fn Server.typing_moved(mut s: Server) {
+    s.clip.typing = s.seated(s.seat.typing)
+    s.tell_typing(s.clip.copied)
+    s.own_again()
+}
+
+/// The same for the pointer. That there is nothing is not said here.
+pub fn Server.pointing_moved(mut s: Server) {
+    s.clip.pointing = s.seated(s.seat.over)
+    s.kill_offers(.Primary, true)
+    let .Some(c) = s.clip.pointing else { return }
+    if s.clip.marked is .Nobody { return }
+    if s.receiver_of(c, .Primary) is .Some(d) { s.offer(d, s.clip.marked, true) }
+}
+
+priv fn Server.seated(s: Server, i: Option<u64>) -> Option<u64> {
+    let .Some(at) = i else { return .None }
+    let c = s.surfaces[at].client
+    if s.objects_of(c, Kind.Seat).is_empty() { .None } else { .Some(c) }
+}
+
+/// Tells a client what it can paste: `sendSelectionToDevice`.
+priv fn Server.offer(mut s: Server, d: Receiver, from: Holder, primary: bool) {
+    if primary && d.via is .Wlr && d.version < 2 { return }
+    let c = d.client
+    let id = 0u32
+    if !(from is .Nobody) {
+        id = s.give_id(c)
+        let at = s.clip.offers.len()
+        for i in 0..s.clip.offers.len() {
+            if !s.clip.offers[i].alive {
+                at = i
+                break
+            }
+        }
+        let o = Offer { client: c, id: id, via: d.via, primary: primary, from: from }
+        if at == s.clip.offers.len() { s.clip.offers.push(o) } else { s.clip.offers[at] = o }
+        s.clients[c].objects.insert(id, Object { kind: Kind.CopyOffer { at: at }, version: d.version })
+        let mimes = s.mimes_of(from)
+        match d.via {
+            .Core => {
+                hypoland.proto.WlDataDevice.send_data_offer(mut s.clients[c].out, d.id, id)
+                let actions = s.actions_of(from)
+                if d.version >= 3 && actions != 0 {
+                    hypoland.proto.WlDataOffer.send_source_actions(mut s.clients[c].out, id, actions)
+                    hypoland.proto.WlDataOffer.send_action(mut s.clients[c].out, id, preferred(actions))
+                }
+                for m in mimes { hypoland.proto.WlDataOffer.send_offer(mut s.clients[c].out, id, m) }
+            }
+            .Primary => {
+                hypoland.proto.ZwpPrimarySelectionDeviceV1.send_data_offer(mut s.clients[c].out, d.id, id)
+                for m in mimes { hypoland.proto.ZwpPrimarySelectionOfferV1.send_offer(mut s.clients[c].out, id, m) }
+            }
+            .Ext => {
+                hypoland.proto.ExtDataControlDeviceV1.send_data_offer(mut s.clients[c].out, d.id, id)
+                for m in mimes { hypoland.proto.ExtDataControlOfferV1.send_offer(mut s.clients[c].out, id, m) }
+            }
+            .Wlr => {
+                hypoland.proto.ZwlrDataControlDeviceV1.send_data_offer(mut s.clients[c].out, d.id, id)
+                for m in mimes { hypoland.proto.ZwlrDataControlOfferV1.send_offer(mut s.clients[c].out, id, m) }
+            }
+        }
+    }
+    match d.via {
+        .Core => hypoland.proto.WlDataDevice.send_selection(mut s.clients[c].out, d.id, id)
+        .Primary => hypoland.proto.ZwpPrimarySelectionDeviceV1.send_selection(mut s.clients[c].out, d.id, id)
+        .Ext => if primary { hypoland.proto.ExtDataControlDeviceV1.send_primary_selection(mut s.clients[c].out, d.id, id) }
+            else { hypoland.proto.ExtDataControlDeviceV1.send_selection(mut s.clients[c].out, d.id, id) }
+        .Wlr => if primary { hypoland.proto.ZwlrDataControlDeviceV1.send_primary_selection(mut s.clients[c].out, d.id, id) }
+            else { hypoland.proto.ZwlrDataControlDeviceV1.send_selection(mut s.clients[c].out, d.id, id) }
+    }
+}
+
+priv fn Server.actions_of(s: Server, from: Holder) -> u32 {
+    let .Client { source } = from else { return ALL_ACTIONS }
+    if s.clip.sources[source].via is .Core { s.clip.sources[source].actions } else { ALL_ACTIONS }
+}
+
+/// Moving comes before copying, and it is also what a source gets that can do neither.
+priv fn preferred(actions: u32) -> u32 {
+    let (copy, move_) = (hypoland.proto.WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY, hypoland.proto.WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE)
+    if actions & move_ == 0 && actions & copy != 0 { copy } else { move_ }
+}
+
+/// A client has gone and is told nothing more.
+pub fn Server.drop_receivers(mut s: Server, c: u64) {
+    if s.clip.typing == .Some(c) { s.clip.typing = .None }
+    if s.clip.pointing == .Some(c) { s.clip.pointing = .None }
+    s.clip.receivers.retain { d => d.client != c }
+    for i in 0..s.clip.offers.len() { if s.clip.offers[i].client == c { s.clip.offers[i].alive = false } }
+}
+
+/// What a client that has gone had copied.
+pub fn Server.drop_sources(mut s: Server, c: u64) {
+    for i in 0..s.clip.sources.len() { if s.clip.sources[i].alive && s.clip.sources[i].client == c { s.drop_source(i) } }
+}
+
+test "which action a selection tells" {
+    assert preferred(7) == 2
+    assert preferred(1) == 1
+    assert preferred(3) == 2
+    assert preferred(4) == 2
+}
