@@ -50,7 +50,7 @@ pub struct Seat {
     pub inside: bool = false
     /// Where on its surface the pointer was said to be.
     pub at: hypoland.geom.Point = hypoland.geom.Point { x: 0.0, y: 0.0 }
-    /// When the pointer last moved by our clock, how far it has since it started to, and the pixel it is on.
+    /// When the pointer last moved by our clock or a mouse was new, how far it has since it started to, and the pixel it is on.
     pub moved_at: u32 = 0
     pub scrolled_at: u32 = 0
     pub moved: f64 = 0.0
@@ -100,6 +100,7 @@ pub fn Server.send_seat(mut s: Server, c: u64, id: u32) {
 
 /// Which real devices there are now.
 pub fn Server.set_devices(mut s: Server, pointer: bool, keyboard: bool) {
+    if pointer && !s.seat.real_pointer { s.seat.moved_at = s.seat.now }
     s.seat.real_pointer = pointer
     s.seat.real_keyboard = keyboard
     s.update_devices()

@@ -79,6 +79,11 @@ def test(options):
         full = box(s, "a")
         dialog = Window(c, "dialog", 0xFF00AA00, parent=a)
         x, y, w, h, _ = box(s, "dialog")
+        # the first movement after a pause does not take the focus along, but that of a new one does
+        mouse.to(x + 10, y + 20)
+        time.sleep(0.6)
+        Pointer(s, c).to(full[0] + 5, full[1] + 5)
+        expect("a new pointer takes the focus along at once", s.json("activewindow")["title"], "a")
         mouse.drag(LEFT, (x + 10, y + 20), (x + 50, y + 60), (x + 110, y - 30))
         expect("a floating window goes along", box(s, "dialog"), (x + 100, y - 50, w, h, True))
         expect("and does not get the click", c.last(pointer, "button"), None)

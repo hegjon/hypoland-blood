@@ -38,6 +38,8 @@ pub struct Virtual {
 pub fn Server.new_virtual_pointer(mut s: Server, c: u64, id: u32, version: u32) fails { ProtoError } {
     s.add(c, id, Kind.VirtualPointer, version)?
     s.virtual.pointers.push(VirtualPointer { client: c, id: id })
+    // as if it had moved already: its first movement takes the focus along
+    s.seat.moved_at = s.seat.now
     s.update_devices()
 }
 
